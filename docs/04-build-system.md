@@ -189,6 +189,62 @@ project and verify a single shared action cache.
 Test evidence: after clearing the local cache, rebuilding the same project
 reports `remote_hits == 2`, `compiled == 0`.
 
+## Remote worker execution
+
+`BuildOptions.remote` (CLI `--remote`) switches cache misses from local codegen
+to the server's distributed action queue.
+
+For each module the client submits a self-contained action:
+
+```text
+RemoteCompileAction {
+  key, module,
+  units: [{module, path, source}, ...],   # entire checked program
+  options, source_hash, interface_hash, dependencies, compiler_version
+}
+```
+
+The worker does not read the client filesystem:
+
+1. register/heartbeat at `/v1/workers/register`, `/v1/workers/<id>/heartbeat`;
+2. `POST /v1/compile/actions/claim` atomically marks the next queued action
+   running for that worker;
+3. rebuild the program with `compile_units`, verify the module interface hash,
+   run `generate_module`, and compile the object with clang;
+4. upload the object with `PUT /v1/artifacts/<action-key>` and
+   `X-Saq-Deps: <direct action keys>`;
+5. `POST /v1/compile/actions/<key>/complete` updates the action record, clears
+   the worker's current action, and inserts the artifact into the submitting
+   client's dependency set;
+6. the client polls `GET /v1/compile/actions/<key>`, downloads the object, and
+   places it in the normal local module cache/CAS before linking.
+
+Failures call `/fail` with compiler diagnostics. If a worker stops heartbeating
+for `lease_seconds + lease_grace_seconds`, the next claim requeues the running
+action (`attempts` is preserved). The queue is priority-ordered (higher first,
+then oldest), and `max_concurrent_compiles` caps global running actions.
+
+Action queue state is persisted in `state.json`; artifacts remain in the normal
+artifact/CAS store. `GET /v1/compile/actions` exposes queued/running/completed
+records, and `/v1/status` includes queue counters. This keeps remote execution
+compatible with the existing reference graph, pin/trash and GC behavior.
+
+CLI:
+
+```bash
+saq worker --server http://127.0.0.1:7878 --id worker-1
+saq worker --server http://127.0.0.1:7878 --once
+saq build examples/project --server http://127.0.0.1:7878 --remote
+```
+
+A remote worker needs the same compiler version and a working `clang`; mismatched
+compiler versions, source hashes or interface hashes are rejected before upload.
+
+Security boundary: a worker runs the compiler and clang over source supplied by
+the submitting client. The HTTP protocol currently has no authentication/TLS,
+so workers must run on a trusted network or inside an isolated sandbox. Add
+TLS/auth and per-client authorization before exposing a worker publicly.
+
 ## CLI
 
 ```bash
@@ -198,6 +254,8 @@ saq build examples/project --server http://127.0.0.1:7878
 saq run examples/project
 saq test .                            # runs tests/cases/**
 saq vendor examples/project           # copy registry deps to vendor/
+saq worker --server URL --id w1       # remote compile worker
+saq build examples/project --server URL --remote
 saq abi examples/project
 ```
 
@@ -208,6 +266,8 @@ saq abi examples/project
 - Duplicate modules → `B104`.
 - Import cycles → `B107`.
 - Compiler/link failures → `B111`/`B112` with raw clang stderr.
+- Remote action compile/upload/wait failure → `B123`; `--remote` without a
+  server → `B124`.
 - Registry no matching version → `B115`; fetch/index/download failures →
   `B114`; invalid checksum/signature/bundle → `B116`; conflicting registry
   sources → `B118`; path dependencies inside registry packages → `B119`.

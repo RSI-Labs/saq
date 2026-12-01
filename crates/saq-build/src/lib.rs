@@ -1,6 +1,7 @@
 //! Saq build system: manifest, module graph, content-addressed incremental
 //! artifacts, action locks and native linking.
 
+use saq_common::protocol::{RemoteCompileAction, RemoteSourceUnit};
 use saq_common::{
     hash_bytes, hash_parts, CompileOptions, ContractMode, Diagnostic, Optimization, Target,
 };
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 pub mod cas;
 pub mod manifest;
 pub mod registry;
+pub mod remote;
 pub mod server_client;
 pub mod tests;
 
@@ -28,6 +30,10 @@ pub struct BuildOptions {
     pub force: bool,
     pub keep_ir: bool,
     pub server: Option<String>,
+    /// Submit cache misses to the server's remote worker queue instead of
+    /// compiling locally.
+    pub remote: bool,
+    pub remote_timeout_secs: u64,
 }
 
 impl BuildOptions {
@@ -43,6 +49,8 @@ impl BuildOptions {
             force: false,
             keep_ir: true,
             server: None,
+            remote: false,
+            remote_timeout_secs: 120,
         }
     }
 }
@@ -66,6 +74,7 @@ pub struct BuildResult {
     pub compiled: usize,
     pub cache_hits: usize,
     pub remote_hits: usize,
+    pub remote_executions: usize,
     pub interface_dir: Option<PathBuf>,
 }
 
@@ -463,6 +472,7 @@ impl Project {
             compiled: 0,
             cache_hits: 0,
             remote_hits: 0,
+            remote_executions: 0,
             interface_dir: None,
         }
     }
@@ -480,6 +490,7 @@ impl Project {
                 compiled: 0,
                 cache_hits: 0,
                 remote_hits: 0,
+                remote_executions: 0,
                 interface_dir: None,
             };
         }
@@ -492,6 +503,7 @@ impl Project {
                 compiled: 0,
                 cache_hits: 0,
                 remote_hits: 0,
+                remote_executions: 0,
                 interface_dir: None,
             };
         };
@@ -529,6 +541,7 @@ impl Project {
         let mut compiled = 0;
         let mut cache_hits = 0;
         let mut remote_hits = 0;
+        let mut remote_executions = 0;
         let server_client = options
             .server
             .as_ref()
@@ -654,6 +667,80 @@ impl Project {
                     }
                 }
             }
+            if options.remote {
+                let Some(server) = &server_client else {
+                    diagnostics.push(Diagnostic::error(
+                        "B124",
+                        format!(
+                            "module `{module}` needs remote execution but no `--server` was configured"
+                        ),
+                    ));
+                    continue;
+                };
+                let mut action = self.remote_action(
+                    module,
+                    interface,
+                    &source_hashes[module],
+                    &dependency_action_keys,
+                    &compile_options,
+                );
+                action.key = action_key.clone();
+                match execute_remote_action(
+                    server,
+                    &client_id,
+                    &action,
+                    options.remote_timeout_secs,
+                ) {
+                    Ok(bytes) => {
+                        let object_path = cache.object_path();
+                        if let Some(parent) = object_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Err(error) = fs::write(&object_path, &bytes) {
+                            diagnostics.push(Diagnostic::error(
+                                "B123",
+                                format!(
+                                    "module `{module}`: cannot materialize remote object: {error}"
+                                ),
+                            ));
+                            continue;
+                        }
+                        let stored =
+                            cas::store(&options.cache_dir, &object_path).unwrap_or(object_path);
+                        cache.write_metadata(&ActionMetadata {
+                            action_key: action_key.clone(),
+                            module: module.clone(),
+                            source_hash: source_hashes[module].clone(),
+                            interface_hash: interface_hash.clone(),
+                            object_hash: saq_common::hash_bytes(&bytes),
+                            optimization: compile_options.optimization.as_str().into(),
+                            target: compile_options.target.triple.clone(),
+                            contracts: compile_options.contracts.as_str().into(),
+                            compiler_version: saq_common::compiler_version().into(),
+                        });
+                        modules.push(ModuleBuildInfo {
+                            module: module.clone(),
+                            source_hash: source_hashes[module].clone(),
+                            interface_hash,
+                            action_key: action_key.clone(),
+                            object: stored.clone(),
+                            from_cache: false,
+                            imports: self.imports.get(module).cloned().unwrap_or_default(),
+                        });
+                        objects.push(stored);
+                        remote_executions += 1;
+                        let _ = server.add_dependency(&client_id, module, &action_key);
+                        continue;
+                    }
+                    Err(message) => {
+                        diagnostics.push(Diagnostic::error(
+                            "B123",
+                            format!("module `{module}` remote execution failed: {message}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
             let codegen = saq_codegen::generate_module(&program, &compile_options, Some(module));
             if codegen.has_errors() {
                 diagnostics.extend(codegen.diagnostics);
@@ -718,6 +805,7 @@ impl Project {
                 compiled,
                 cache_hits,
                 remote_hits,
+                remote_executions,
                 interface_dir: Some(interface_dir),
             };
         }
@@ -742,7 +830,40 @@ impl Project {
             compiled,
             cache_hits,
             remote_hits,
+            remote_executions,
             interface_dir: Some(interface_dir),
+        }
+    }
+
+    fn remote_action(
+        &self,
+        module: &str,
+        interface: &ModuleInterface,
+        source_hash: &str,
+        dependencies: &[String],
+        options: &CompileOptions,
+    ) -> RemoteCompileAction {
+        let units = self
+            .order
+            .iter()
+            .filter_map(|name| {
+                Some(RemoteSourceUnit {
+                    module: name.clone(),
+                    path: self.module_files.get(name)?.to_string_lossy().to_string(),
+                    source: self.sources.get(name)?.clone(),
+                })
+            })
+            .collect();
+        RemoteCompileAction {
+            key: String::new(),
+            module: module.to_string(),
+            units,
+            options: options.clone(),
+            source_hash: source_hash.to_string(),
+            interface_hash: interface.hash(),
+            dependencies: dependencies.to_vec(),
+            compiler_version: saq_common::compiler_version().into(),
+            priority: 0,
         }
     }
 
@@ -792,6 +913,33 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn execute_remote_action(
+    server: &server_client::ServerClient,
+    client: &str,
+    action: &RemoteCompileAction,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let mut status = server.submit_remote_action(client, action)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match status.status.as_str() {
+            "completed" => return server.get(&action.key),
+            "failed" => {
+                return Err(status.error.unwrap_or_else(|| "worker failed".into()));
+            }
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for action `{}`",
+                action.key
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        status = server.remote_action_status(&action.key)?;
+    }
 }
 
 fn module_action_key(

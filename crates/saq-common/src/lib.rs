@@ -3,6 +3,8 @@
 //! Everything in this crate is deliberately dependency-light so that every
 //! compiler stage can share spans, diagnostics, hashes and target metadata.
 
+pub mod protocol;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};

@@ -65,7 +65,6 @@ publishing policy, not the local resolution/download/vendor path.
   implicit imports (excluded by the draft).
 - Trait inheritance, associated types, default methods, specialization.
 - Full NLL region solver and Polonius-style reborrows.
-- Remote worker execution loop, distributed scheduler, TLS/auth.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.
@@ -79,8 +78,8 @@ publishing policy, not the local resolution/download/vendor path.
 2. **Backend**: extend await lowering to nested expressions and multiple awaits;
    add bitcode/LTO;
    add drop glue; improve vtable deduplication.
-3. **Build**: function-granular object splitting, remote worker loop, hosted
-   registry/TLS/mirrors, Windows.
+3. **Build**: function-granular object splitting, multi-host scheduler policy,
+   TLS/auth, hosted registry/mirrors, Windows.
 4. **Tooling**: LSP diagnostics/completion/definition, formatter, docs,
    coverage of @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface

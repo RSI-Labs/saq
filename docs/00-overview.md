@@ -59,7 +59,8 @@ input/output boundary and can be cached independently.
 | Server config/log/metrics/dashboard | `ServerConfig`, `/v1/config`, `/metrics`, `/`, `/v1/logs` |
 | Native/local Docker/remote modes | client `mode` recorded; lease expiry handles unreachable clients |
 | Compile queue dedup | `/v1/actions/claim` per-key ownership |
-| Workers | worker registration + action claim surface; local execution is the current worker |
+| Remote compile workers | action queue + worker claim/execute/complete/fail + lease requeue |
+| Distributed build execution | `saq build --remote` submits self-contained actions and fetches uploaded objects |
 
 ## Deliberate v0.1 choices
 

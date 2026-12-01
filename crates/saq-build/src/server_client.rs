@@ -1,5 +1,6 @@
 //! Small HTTP client used to consult the global build server.
 
+use saq_common::protocol::{RemoteActionStatus, RemoteCompileAction};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -113,6 +114,132 @@ impl ServerClient {
         }
     }
 
+    fn post_json(&self, path: &str, value: serde_json::Value) -> Result<serde_json::Value, String> {
+        let (host, port) = parse_host(&self.base)?;
+        let body = value.to_string();
+        let response = request(&host, port, "POST", path, Some(&body))?;
+        serde_json::from_str(&response).map_err(|error| error.to_string())
+    }
+
+    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        let (host, port) = parse_host(&self.base)?;
+        let response = request(&host, port, "GET", path, None)?;
+        serde_json::from_str(&response).map_err(|error| error.to_string())
+    }
+
+    pub fn register_worker(
+        &self,
+        id: &str,
+        capabilities: &[String],
+    ) -> Result<serde_json::Value, String> {
+        self.post_json(
+            "/v1/workers/register",
+            serde_json::json!({"id": id, "capabilities": capabilities}),
+        )
+    }
+
+    pub fn worker_heartbeat(&self, id: &str) -> Result<(), String> {
+        let response = self.post_json(
+            &format!("/v1/workers/{id}/heartbeat"),
+            serde_json::json!({}),
+        )?;
+        if response.get("error").is_some() {
+            Err(response.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn submit_remote_action(
+        &self,
+        client: &str,
+        action: &RemoteCompileAction,
+    ) -> Result<RemoteActionStatus, String> {
+        let response = self.post_json(
+            "/v1/compile/actions",
+            serde_json::json!({"client": client, "action": action}),
+        )?;
+        response
+            .get("action")
+            .cloned()
+            .ok_or_else(|| format!("invalid submit response: {response}"))
+            .and_then(|action| {
+                serde_json::from_value::<RemoteActionStatus>(action)
+                    .map_err(|error| error.to_string())
+            })
+    }
+
+    pub fn claim_remote_action(&self, worker: &str) -> Result<Option<RemoteCompileAction>, String> {
+        let response = self.post_json(
+            "/v1/compile/actions/claim",
+            serde_json::json!({"worker": worker}),
+        )?;
+        match response.get("action") {
+            Some(serde_json::Value::Null) | None => Ok(None),
+            Some(action) => serde_json::from_value::<RemoteCompileAction>(action.clone())
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    pub fn remote_action_status(&self, key: &str) -> Result<RemoteActionStatus, String> {
+        let response = self.get_json(&format!("/v1/compile/actions/{key}"))?;
+        response
+            .get("action")
+            .cloned()
+            .ok_or_else(|| format!("invalid action response: {response}"))
+            .and_then(|action| {
+                serde_json::from_value::<RemoteActionStatus>(action)
+                    .map_err(|error| error.to_string())
+            })
+    }
+
+    pub fn complete_remote_action(
+        &self,
+        key: &str,
+        worker: &str,
+        deps: &[String],
+    ) -> Result<RemoteActionStatus, String> {
+        let response = self.post_json(
+            &format!("/v1/compile/actions/{key}/complete"),
+            serde_json::json!({"worker": worker, "deps": deps}),
+        )?;
+        if let Some(error) = response.get("error") {
+            return Err(error.to_string());
+        }
+        response
+            .get("action")
+            .cloned()
+            .ok_or_else(|| format!("invalid complete response: {response}"))
+            .and_then(|action| {
+                serde_json::from_value::<RemoteActionStatus>(action)
+                    .map_err(|error| error.to_string())
+            })
+    }
+
+    pub fn fail_remote_action(
+        &self,
+        key: &str,
+        worker: &str,
+        error: &str,
+    ) -> Result<RemoteActionStatus, String> {
+        let response = self.post_json(
+            &format!("/v1/compile/actions/{key}/fail"),
+            serde_json::json!({"worker": worker, "error": error}),
+        )?;
+        if let Some(error) = response.get("error") {
+            return Err(error.to_string());
+        }
+        response
+            .get("action")
+            .cloned()
+            .ok_or_else(|| format!("invalid fail response: {response}"))
+            .and_then(|action| {
+                serde_json::from_value::<RemoteActionStatus>(action)
+                    .map_err(|error| error.to_string())
+            })
+    }
+
     pub fn get(&self, key: &str) -> Result<Vec<u8>, String> {
         let (host, port) = parse_host(&self.base)?;
         request_bytes(
@@ -152,6 +279,21 @@ fn request(
         body.map(str::len).unwrap_or(0),
         body.unwrap_or("")
     );
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match request_once(host, port, &request) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            Ok(_) => last = "empty server response".into(),
+            Err(error) => last = error,
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last)
+}
+
+fn request_once(host: &str, port: u16, request: &str) -> Result<String, String> {
     let mut stream = connect(host, port)?;
     stream
         .write_all(request.as_bytes())
@@ -185,7 +327,6 @@ fn request_bytes_with_deps(
     body: &[u8],
     deps: &[String],
 ) -> Result<Vec<u8>, String> {
-    let mut stream = connect(host, port)?;
     let deps = if deps.is_empty() {
         String::new()
     } else {
@@ -196,6 +337,28 @@ fn request_bytes_with_deps(
         deps,
         body.len()
     );
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match request_bytes_once(host, port, method, &header, body) {
+            Ok(response) if !response.is_empty() => return Ok(response),
+            Ok(_) => last = "empty server response".into(),
+            Err(error) => last = error,
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last)
+}
+
+fn request_bytes_once(
+    host: &str,
+    port: u16,
+    method: &str,
+    header: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut stream = connect(host, port)?;
     stream
         .write_all(header.as_bytes())
         .map_err(|error| error.to_string())?;

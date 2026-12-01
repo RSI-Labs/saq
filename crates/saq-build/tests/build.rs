@@ -7,6 +7,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn write(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
@@ -802,5 +804,63 @@ fn registry_reports_missing_versions_and_bad_signatures() {
                 && diagnostic.message.contains("signature")),
         "{error:?}"
     );
+    handle.stop();
+}
+
+#[test]
+fn remote_worker_executes_actions_and_updates_reference_graph() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = server_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr.to_string();
+    let handle = server.serve().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let mut worker_options =
+        saq_build::remote::WorkerOptions::new(format!("http://{addr}"), "worker-test");
+    worker_options.poll_interval = std::time::Duration::from_millis(10);
+    worker_options.work_dir = server_dir.path().join("worker");
+    let worker =
+        std::thread::spawn(move || saq_build::remote::run_worker(worker_options, worker_stop));
+
+    let dir = make_project();
+    let root = dir.path();
+    let mut project = Project::load(root).unwrap();
+    let mut options = local_options(root);
+    options.server = Some(format!("http://{addr}"));
+    options.remote = true;
+    options.remote_timeout_secs = 30;
+    let executable = root.join("demo-remote");
+    let result = project.build(Some(executable.clone()), &options);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(result.remote_executions, 2);
+    assert_eq!(result.compiled, 0);
+    assert_eq!(run(&executable), "42\n");
+
+    let response = registry_request(&addr, "GET", "/v1/compile/actions", None);
+    let actions: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    let actions = actions["actions"].as_object().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert!(actions
+        .values()
+        .all(|action| action["status"] == "completed" && action["artifact"].is_string()));
+
+    let status = registry_request(&addr, "GET", "/v1/status", None);
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status["compile_actions"], 2);
+    assert_eq!(status["queued_actions"], 0);
+    assert_eq!(status["running_actions"], 0);
+    assert_eq!(status["workers"], 1);
+
+    stop.store(true, Ordering::SeqCst);
+    let completed = worker.join().unwrap().unwrap();
+    assert_eq!(completed, 2);
     handle.stop();
 }

@@ -79,6 +79,12 @@ cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
   vendors for offline builds after stopping the server;
 - registry failure modes: no matching version (`B115`) and bad Ed25519
   signature (`B116`);
+- remote worker execution: start a real worker thread against the server,
+  build two modules with `--remote` (`remote_executions=2`, `compiled=0`), run
+  the linked executable, verify both actions are `completed`, objects were
+  uploaded, queue counters are zero, and the worker reports two completions;
+- remote worker lease expiry: a claimed action is requeued after the worker
+  lease expires, another worker can claim it, and the attempt count increments;
 - cross-module generic dictionary ABI: opaque `identity<T>` and
   `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
   private dictionary and no erased definition, interface JSON exposes
@@ -107,7 +113,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 93 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 95 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -138,7 +144,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (32 programs + @test file, via `saq test`) + errors (33 cases) + 3 stress |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 94 Rust test functions (93 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
+| **Total test functions** | 96 Rust test functions (95 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -70,14 +70,28 @@ stores the detached Ed25519 signature without needing the private key.
 
 ### Actions / workers
 
-- `POST /v1/actions/claim` `{key, client}` → `{acquired}`
+- `POST /v1/actions/claim` `{key, client}` → `{acquired}` (legacy single-flight)
 - `POST /v1/actions/<key>/complete`
 - `GET /v1/actions`
 - `POST /v1/workers/register`
+- `POST /v1/workers/<id>/heartbeat`
 - `GET /v1/workers`
 
-Per-key action claims provide single-flight compilation across agents. The
-server does not execute local actions itself; workers/agents claim and run them.
+### Remote compile queue
+
+- `POST /v1/compile/actions` `{client, action}` → queued/completed record
+- `GET /v1/compile/actions` → queue snapshot
+- `POST /v1/compile/actions/claim` `{worker}` → next action or null
+- `GET /v1/compile/actions/<key>` → status (`queued/running/completed/failed`)
+- `POST /v1/compile/actions/<key>/complete` `{worker, deps}`
+- `POST /v1/compile/actions/<key>/fail` `{worker, error}`
+
+Actions carry the full source-unit set and compiler options, so workers execute
+without client filesystem access. A successful complete verifies the uploaded
+artifact, clears the worker's lease, and inserts the artifact into the submitting
+client's dependency set. Running actions whose worker lease expires are requeued
+automatically on the next claim. The queue is capped by `max_concurrent_compiles`
+and ordered by priority then submission time.
 
 ### Operations
 

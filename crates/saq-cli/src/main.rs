@@ -2,6 +2,8 @@ use clap::{Parser, Subcommand};
 use saq_common::{CompileOptions, ContractMode, Optimization, Target};
 use saq_driver::{compile_file, compile_units, render_diagnostics, SourceUnit};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "saq", version, about = "Saq compiler and build tool")]
@@ -31,6 +33,8 @@ enum Command {
         contracts: String,
         #[arg(long)]
         server: Option<String>,
+        #[arg(long)]
+        remote: bool,
     },
     /// Compile and run a Saq source file.
     Run {
@@ -41,6 +45,8 @@ enum Command {
         contracts: String,
         #[arg(long)]
         server: Option<String>,
+        #[arg(long)]
+        remote: bool,
     },
     /// Print the checked HIR of a file as JSON-like debug output.
     Hir { file: PathBuf },
@@ -61,6 +67,19 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Run a remote compile worker against a global server.
+    Worker {
+        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        server: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        poll_ms: u64,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
     },
     /// Run the global build manager (cache server).
     Server {
@@ -118,6 +137,7 @@ fn main() {
             emit_ir,
             contracts,
             server,
+            remote,
         } => {
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
@@ -129,6 +149,7 @@ fn main() {
                 let mut options = saq_build::BuildOptions::for_project(&project.root);
                 options.force = false;
                 options.server = server.clone();
+                options.remote = remote;
                 let output =
                     output.or_else(|| Some(project.root.join(&project.manifest.package.name)));
                 let result = project.build(output, &options);
@@ -137,11 +158,12 @@ fn main() {
                 }
                 if let Some(executable) = &result.executable {
                     println!(
-                        "{} ({} compiled, {} cached, {} remote)",
+                        "{} ({} compiled, {} cached, {} remote, {} remote-exec)",
                         executable.display(),
                         result.compiled,
                         result.cache_hits,
-                        result.remote_hits
+                        result.remote_hits,
+                        result.remote_executions
                     );
                 }
                 return;
@@ -185,6 +207,7 @@ fn main() {
             opt,
             contracts,
             server,
+            remote,
         } => {
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
@@ -198,6 +221,7 @@ fn main() {
                 let mut options = saq_build::BuildOptions::for_project(&project.root);
                 options.force = false;
                 options.server = server.clone();
+                options.remote = remote;
                 let result = project.build(Some(executable.clone()), &options);
                 if result.has_errors() {
                     fail(&result.diagnostics, &project.units());
@@ -224,6 +248,33 @@ fn main() {
                     std::process::exit(1);
                 });
             std::process::exit(status.code().unwrap_or(1));
+        }
+        Command::Worker {
+            server,
+            id,
+            poll_ms,
+            once,
+            work_dir,
+        } => {
+            let id = id.unwrap_or_else(|| {
+                format!(
+                    "worker-{}",
+                    &saq_common::hash_bytes(server.as_bytes())[..12]
+                )
+            });
+            let mut options = saq_build::remote::WorkerOptions::new(server, id);
+            options.poll_interval = std::time::Duration::from_millis(poll_ms.max(1));
+            options.max_actions = once.then_some(1);
+            if let Some(work_dir) = work_dir {
+                options.work_dir = work_dir;
+            }
+            match saq_build::remote::run_worker(options, Arc::new(AtomicBool::new(false))) {
+                Ok(completed) => println!("worker completed {completed} action(s)"),
+                Err(error) => {
+                    eprintln!("worker failed: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::Vendor { path, output } => {
             let project = match saq_build::Project::load(&path) {

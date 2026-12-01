@@ -2,6 +2,7 @@
 //! trash, cost-aware GC, action deduplication and an operable web dashboard.
 
 use saq_common::hash_bytes;
+use saq_common::protocol::RemoteCompileAction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -163,6 +164,27 @@ pub struct ActionClaim {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteActionRecord {
+    pub key: String,
+    pub action: RemoteCompileAction,
+    pub status: String,
+    pub submitted_by: String,
+    pub submitted_at: u64,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worker {
     pub id: String,
     pub capabilities: Vec<String>,
@@ -196,6 +218,8 @@ pub struct State {
     pub artifacts: BTreeMap<String, Artifact>,
     pub trash: BTreeMap<String, TrashEntry>,
     pub actions: BTreeMap<String, ActionClaim>,
+    #[serde(default)]
+    pub compile_queue: BTreeMap<String, RemoteActionRecord>,
     pub workers: BTreeMap<String, Worker>,
     pub config: ServerConfig,
     pub logs: Vec<LogEntry>,
@@ -212,6 +236,7 @@ impl Default for State {
             artifacts: BTreeMap::new(),
             trash: BTreeMap::new(),
             actions: BTreeMap::new(),
+            compile_queue: BTreeMap::new(),
             workers: BTreeMap::new(),
             config: ServerConfig::default(),
             logs: Vec::new(),
@@ -621,14 +646,271 @@ impl Manager {
         Ok(())
     }
 
-    pub fn register_worker(&mut self, id: String, capabilities: Vec<String>) -> Worker {
-        let worker = Worker {
-            id: id.clone(),
-            capabilities,
-            last_seen: now(),
-            current_action: None,
+    pub fn submit_remote_action(
+        &mut self,
+        mut action: RemoteCompileAction,
+        client: &str,
+    ) -> RemoteActionRecord {
+        action.key = safe_key(&action.key);
+        if let Some(existing) = self.state.compile_queue.get(&action.key) {
+            return existing.clone();
+        }
+        let key = action.key.clone();
+        let record = RemoteActionRecord {
+            key,
+            action,
+            status: "queued".into(),
+            submitted_by: client.to_string(),
+            submitted_at: now(),
+            started_at: None,
+            finished_at: None,
+            worker: None,
+            attempts: 0,
+            artifact: None,
+            error: None,
         };
-        self.state.workers.insert(id, worker.clone());
+        self.state
+            .compile_queue
+            .insert(record.action.key.clone(), record.clone());
+        self.state.log(
+            "info",
+            format!("remote action `{}` queued by `{client}`", record.action.key),
+        );
+        self.save();
+        record
+    }
+
+    pub fn remote_action_record(&self, key: &str) -> Option<RemoteActionRecord> {
+        self.state.compile_queue.get(&safe_key(key)).cloned()
+    }
+
+    fn requeue_stale_actions(&mut self) {
+        let current = now();
+        let timeout = self
+            .state
+            .config
+            .lease_seconds
+            .saturating_add(self.state.config.lease_grace_seconds);
+        let stale = self
+            .state
+            .compile_queue
+            .iter()
+            .filter(|(_, record)| record.status == "running")
+            .filter(|(_, record)| {
+                record
+                    .worker
+                    .as_ref()
+                    .and_then(|worker| self.state.workers.get(worker))
+                    .map(|worker| current.saturating_sub(worker.last_seen) > timeout)
+                    .unwrap_or(true)
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in stale {
+            if let Some(record) = self.state.compile_queue.get_mut(&key) {
+                if let Some(worker) = record.worker.clone() {
+                    if let Some(worker) = self.state.workers.get_mut(&worker) {
+                        worker.current_action = None;
+                    }
+                }
+                record.status = "queued".into();
+                record.worker = None;
+                record.started_at = None;
+                record.error = Some("worker lease expired; action requeued".into());
+                self.state.log(
+                    "warn",
+                    format!("remote action `{key}` requeued after worker lease"),
+                );
+            }
+        }
+    }
+
+    pub fn claim_next_remote_action(&mut self, worker_id: &str) -> Option<RemoteCompileAction> {
+        self.requeue_stale_actions();
+        let Some(worker) = self.state.workers.get(worker_id) else {
+            return None;
+        };
+        if let Some(current) = worker.current_action.clone() {
+            if let Some(record) = self.state.compile_queue.get(&current) {
+                if record.status == "running" && record.worker.as_deref() == Some(worker_id) {
+                    return Some(record.action.clone());
+                }
+            }
+        }
+        let running = self
+            .state
+            .compile_queue
+            .values()
+            .filter(|record| record.status == "running")
+            .count();
+        if running >= self.state.config.max_concurrent_compiles {
+            return None;
+        }
+        if let Some(worker) = self.state.workers.get_mut(worker_id) {
+            worker.last_seen = now();
+        }
+        let selected = self
+            .state
+            .compile_queue
+            .iter()
+            .filter(|(_, record)| record.status == "queued")
+            .min_by(|(_, a), (_, b)| {
+                b.action
+                    .priority
+                    .cmp(&a.action.priority)
+                    .then(a.submitted_at.cmp(&b.submitted_at))
+            })
+            .map(|(key, _)| key.clone())?;
+        let current = now();
+        let action = {
+            let record = self.state.compile_queue.get_mut(&selected)?;
+            record.status = "running".into();
+            record.worker = Some(worker_id.to_string());
+            record.started_at = Some(current);
+            record.attempts += 1;
+            record.error = None;
+            record.action.clone()
+        };
+        if let Some(worker) = self.state.workers.get_mut(worker_id) {
+            worker.current_action = Some(selected.clone());
+            worker.last_seen = current;
+        }
+        self.state.metrics.compiles_claimed += 1;
+        self.state.log(
+            "info",
+            format!("remote action `{selected}` claimed by worker `{worker_id}`"),
+        );
+        self.save();
+        Some(action)
+    }
+
+    pub fn worker_heartbeat(&mut self, worker_id: &str) -> Result<(), String> {
+        let Some(worker) = self.state.workers.get_mut(worker_id) else {
+            return Err(format!("unknown worker `{worker_id}`"));
+        };
+        worker.last_seen = now();
+        self.save();
+        Ok(())
+    }
+
+    pub fn complete_remote_action(
+        &mut self,
+        key: &str,
+        worker_id: &str,
+        deps: &[String],
+    ) -> Result<RemoteActionRecord, String> {
+        let key = safe_key(key);
+        let artifact_key = key.clone();
+        if !self.state.artifacts.contains_key(&artifact_key)
+            && !self.artifact_file(&artifact_key).is_file()
+        {
+            return Err("action artifact has not been uploaded".into());
+        }
+        let record = self
+            .state
+            .compile_queue
+            .get_mut(&key)
+            .ok_or_else(|| format!("unknown remote action `{key}`"))?;
+        if record.status == "completed" {
+            return Ok(record.clone());
+        }
+        if record.status != "running" {
+            return Err(format!("action `{key}` is not running"));
+        }
+        if record.worker.as_deref() != Some(worker_id) {
+            return Err(format!("action `{key}` is owned by another worker"));
+        }
+        record.status = "completed".into();
+        record.finished_at = Some(now());
+        record.artifact = Some(artifact_key.clone());
+        record.error = None;
+        let module = record.action.module.clone();
+        let submitted_by = record.submitted_by.clone();
+        let worker = record.worker.clone();
+        if let Some(worker) = worker {
+            if let Some(worker) = self.state.workers.get_mut(&worker) {
+                worker.current_action = None;
+                worker.last_seen = now();
+            }
+        }
+        if let Some(artifact) = self.state.artifacts.get_mut(&artifact_key) {
+            artifact.deps.extend(deps.iter().cloned());
+        }
+        if let Some(client) = self.state.clients.get_mut(&submitted_by) {
+            client.dependencies.insert(
+                module.clone(),
+                ClientDependency {
+                    name: module,
+                    checksum: artifact_key.clone(),
+                    version: None,
+                    optimization: None,
+                    target: None,
+                    kind: "module".into(),
+                },
+            );
+        }
+        let record = record.clone();
+        self.state.log(
+            "info",
+            format!("remote action `{key}` completed by worker `{worker_id}`"),
+        );
+        self.save();
+        Ok(record)
+    }
+
+    pub fn fail_remote_action(
+        &mut self,
+        key: &str,
+        worker_id: &str,
+        error: impl Into<String>,
+    ) -> Result<RemoteActionRecord, String> {
+        let key = safe_key(key);
+        let record = self
+            .state
+            .compile_queue
+            .get_mut(&key)
+            .ok_or_else(|| format!("unknown remote action `{key}`"))?;
+        if record.status == "failed" {
+            return Ok(record.clone());
+        }
+        if record.worker.as_deref() != Some(worker_id) {
+            return Err(format!("action `{key}` is owned by another worker"));
+        }
+        record.status = "failed".into();
+        record.finished_at = Some(now());
+        record.error = Some(error.into());
+        if let Some(worker) = record.worker.clone() {
+            if let Some(worker) = self.state.workers.get_mut(&worker) {
+                worker.current_action = None;
+                worker.last_seen = now();
+            }
+        }
+        let record = record.clone();
+        self.state.log(
+            "warn",
+            format!("remote action `{key}` failed by `{worker_id}`"),
+        );
+        self.save();
+        Ok(record)
+    }
+
+    pub fn register_worker(&mut self, id: String, capabilities: Vec<String>) -> Worker {
+        let worker = if let Some(worker) = self.state.workers.get_mut(&id) {
+            worker.capabilities = capabilities;
+            worker.last_seen = now();
+            worker.clone()
+        } else {
+            let worker = Worker {
+                id: id.clone(),
+                capabilities,
+                last_seen: now(),
+                current_action: None,
+            };
+            self.state.workers.insert(id, worker.clone());
+            worker
+        };
+        self.state
+            .log("info", format!("worker `{}` registered", worker.id));
         self.save();
         worker
     }
@@ -769,6 +1051,19 @@ impl Manager {
             "artifacts": self.state.artifacts.len(),
             "trash": self.state.trash.len(),
             "actions": self.state.actions.len(),
+            "compile_actions": self.state.compile_queue.len(),
+            "queued_actions": self
+                .state
+                .compile_queue
+                .values()
+                .filter(|record| record.status == "queued")
+                .count(),
+            "running_actions": self
+                .state
+                .compile_queue
+                .values()
+                .filter(|record| record.status == "running")
+                .count(),
             "workers": self.state.workers.len(),
             "cache_bytes": self.state.cache_bytes(),
             "cache_limit": self.state.config.cache_size_bytes,
@@ -1169,6 +1464,96 @@ fn route(
             .unwrap_or_default();
         let worker = state.register_worker(id, capabilities);
         return Response::Json(200, serde_json::json!({ "worker": worker }));
+    }
+
+    if method == "POST" && path == "/v1/compile/actions" {
+        let value = serde_json::from_slice::<serde_json::Value>(body)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let client = value
+            .get("client")
+            .and_then(|value| value.as_str())
+            .unwrap_or("anonymous");
+        let Some(action) = value
+            .get("action")
+            .cloned()
+            .and_then(|action| serde_json::from_value::<RemoteCompileAction>(action).ok())
+        else {
+            return Response::Json(400, serde_json::json!({"error":"invalid compile action"}));
+        };
+        let record = state.submit_remote_action(action, client);
+        return Response::Json(200, serde_json::json!({ "action": record }));
+    }
+    if method == "GET" && path == "/v1/compile/actions" {
+        return Response::Json(
+            200,
+            serde_json::json!({ "actions": state.state.compile_queue }),
+        );
+    }
+    if method == "POST" && path == "/v1/compile/actions/claim" {
+        let value = serde_json::from_slice::<serde_json::Value>(body)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let worker = value
+            .get("worker")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let action = state.claim_next_remote_action(worker);
+        return Response::Json(200, serde_json::json!({ "action": action }));
+    }
+    if let Some(rest) = path.strip_prefix("/v1/compile/actions/") {
+        let mut parts = rest.split('/');
+        let key = percent_decode(parts.next().unwrap_or(""));
+        if let Some(action) = parts.next() {
+            let value = serde_json::from_slice::<serde_json::Value>(body)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let worker = value
+                .get("worker")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            match (method, action) {
+                ("POST", "complete") => {
+                    let deps = value
+                        .get("deps")
+                        .and_then(|value| value.as_array())
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(|value| value.as_str().map(ToString::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    return match state.complete_remote_action(&key, worker, &deps) {
+                        Ok(record) => Response::Json(200, serde_json::json!({ "action": record })),
+                        Err(error) => Response::Json(409, serde_json::json!({"error":error})),
+                    };
+                }
+                ("POST", "fail") => {
+                    let error = value
+                        .get("error")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("worker failed");
+                    return match state.fail_remote_action(&key, worker, error) {
+                        Ok(record) => Response::Json(200, serde_json::json!({ "action": record })),
+                        Err(error) => Response::Json(409, serde_json::json!({"error":error})),
+                    };
+                }
+                _ => {}
+            }
+        } else if method == "GET" {
+            return match state.remote_action_record(&key) {
+                Some(record) => Response::Json(200, serde_json::json!({ "action": record })),
+                None => Response::Json(404, serde_json::json!({"error":"unknown action"})),
+            };
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/v1/workers/") {
+        if let Some(id) = rest.strip_suffix("/heartbeat") {
+            if method == "POST" {
+                return match state.worker_heartbeat(id) {
+                    Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+                };
+            }
+        }
     }
 
     if let Some(rest) = path.strip_prefix("/v1/clients/") {

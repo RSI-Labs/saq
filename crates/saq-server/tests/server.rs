@@ -35,20 +35,29 @@ impl TestServer {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> (u16, Vec<u8>) {
-        let mut stream = TcpStream::connect(self.addr).unwrap();
         let body = body.unwrap_or(&[]);
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.write_all(body).unwrap();
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
+        for attempt in 0..3 {
+            let mut stream = TcpStream::connect(self.addr).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            response.clear();
+            stream.read_to_end(&mut response).unwrap();
+            if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+            }
+        }
         let split = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
-            .unwrap();
+            .unwrap_or_else(|| panic!("empty server response after retries"));
         let header = String::from_utf8_lossy(&response[..split]);
         let status = header
             .split_whitespace()
@@ -349,4 +358,63 @@ fn state_survives_server_restart() {
     assert_eq!(lookup["hit"], true);
     let (_, clients) = helper.json("GET", "/v1/clients", None);
     assert_eq!(clients["clients"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn expired_worker_lease_requeues_remote_action() {
+    let server = TestServer::start(|config| {
+        config.lease_seconds = 0;
+        config.lease_grace_seconds = 0;
+    });
+    register(&server, "c1");
+    let (status, _) = server.json(
+        "POST",
+        "/v1/workers/register",
+        Some(json!({"id":"worker-1","capabilities":["native"]})),
+    );
+    assert_eq!(status, 200);
+    let action = saq_common::protocol::RemoteCompileAction {
+        key: "lease-action".into(),
+        module: "app.main".into(),
+        units: Vec::new(),
+        options: saq_common::CompileOptions::default(),
+        source_hash: "source".into(),
+        interface_hash: "interface".into(),
+        dependencies: Vec::new(),
+        compiler_version: saq_common::compiler_version().into(),
+        priority: 0,
+    };
+    let (status, submitted) = server.json(
+        "POST",
+        "/v1/compile/actions",
+        Some(json!({"client":"c1","action":action})),
+    );
+    assert_eq!(status, 200, "{submitted}");
+    let (status, claim) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-1"})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(claim["action"]["key"], "lease-action");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let (status, _) = server.json(
+        "POST",
+        "/v1/workers/register",
+        Some(json!({"id":"worker-2","capabilities":["native"]})),
+    );
+    assert_eq!(status, 200);
+    let (status, reclaimed) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-2"})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(reclaimed["action"]["key"], "lease-action");
+    let (status, record) = server.json("GET", "/v1/compile/actions/lease-action", None);
+    assert_eq!(status, 200);
+    assert_eq!(record["action"]["status"], "running");
+    assert_eq!(record["action"]["worker"], "worker-2");
+    assert_eq!(record["action"]["attempts"], 2);
 }
