@@ -2528,8 +2528,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             self.br(&merge);
             self.label(&other_label);
             let right = self.gen_expr(rhs)?;
-            self.emit(&format!("store i8 {}, ptr {result_slot}", right.repr));
-            self.br(&merge);
+            if !self.terminated {
+                self.emit(&format!("store i8 {}, ptr {result_slot}", right.repr));
+                self.br(&merge);
+            }
             self.label(&merge);
             let value = self.temp();
             self.emit(&format!("{value} = load i8, ptr {result_slot}"));

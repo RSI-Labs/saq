@@ -142,6 +142,8 @@ pub fn check_effects(program: &mut HirProgram, options: &CompileOptions) -> Vec<
                 && !function.effects_explicit
                 && !function.effects.is_empty()
                 && function.name != "main"
+                && function.self_ty.is_none()
+                && !function.id.contains("::impl")
             {
                 diagnostics.push(with_path(
                     Diagnostic::error(

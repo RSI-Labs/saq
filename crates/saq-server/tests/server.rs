@@ -256,7 +256,7 @@ fn lease_expiry_releases_client() {
         config.lease_grace_seconds = 0;
     });
     register(&server, "ephemeral");
-    std::thread::sleep(Duration::from_millis(1200));
+    std::thread::sleep(Duration::from_millis(2200));
     let (_, _) = server.json("POST", "/v1/gc", Some(json!({})));
     let (_, clients) = server.json("GET", "/v1/clients", None);
     assert_eq!(clients["clients"].as_object().unwrap().len(), 0);

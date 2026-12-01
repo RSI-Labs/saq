@@ -181,8 +181,9 @@ Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
 `time`, `random`, `ffi`.
 
 - Private functions may omit effects and are inferred from the call graph.
-- Public functions with effectful behavior must declare them. `main` is exempt
-  because it is the process entry point.
+- Public module-level functions with effectful behavior must declare them. `main`
+  and trait/inherent method implementations are inferred because their ABI
+  effect set is fixed by the trait signature/implementation.
 - `pure` means no effects.
 - Contracts and effect policy are included in interface metadata.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
