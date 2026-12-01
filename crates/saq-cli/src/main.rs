@@ -1,0 +1,324 @@
+use clap::{Parser, Subcommand};
+use saq_common::{CompileOptions, ContractMode, Optimization, Target};
+use saq_driver::{compile_file, compile_units, render_diagnostics, SourceUnit};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "saq", version, about = "Saq compiler and build tool")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Type-check a Saq source file.
+    Check {
+        file: PathBuf,
+        #[arg(long, default_value = "O2")]
+        opt: String,
+    },
+    /// Compile a Saq source file to a native executable.
+    Build {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value = "O2")]
+        opt: String,
+        #[arg(long)]
+        emit_ir: bool,
+        #[arg(long, default_value = "runtime")]
+        contracts: String,
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Compile and run a Saq source file.
+    Run {
+        file: PathBuf,
+        #[arg(long, default_value = "O2")]
+        opt: String,
+        #[arg(long, default_value = "runtime")]
+        contracts: String,
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Print the checked HIR of a file as JSON-like debug output.
+    Hir { file: PathBuf },
+    /// Print stable module interface metadata (ABI view).
+    Abi { file: PathBuf },
+    /// Run tests in tests/ and examples/.
+    Test {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value = "O2")]
+        opt: String,
+    },
+    /// Run the global build manager (cache server).
+    Server {
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+fn options(opt: &str, contracts: &str) -> CompileOptions {
+    let mut options = CompileOptions::default();
+    options.optimization = Optimization::parse(opt).unwrap_or(Optimization::O2);
+    options.contracts = ContractMode::parse(contracts).unwrap_or(ContractMode::Runtime);
+    options.target = Target::host();
+    options
+}
+
+fn fail(diagnostics: &[saq_common::Diagnostic], units: &[SourceUnit]) -> ! {
+    eprint!("{}", render_diagnostics(units, diagnostics));
+    std::process::exit(1);
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Check { file, opt } => {
+            if file.is_dir() {
+                let project = match saq_build::Project::load(&file) {
+                    Ok(project) => project,
+                    Err(diagnostics) => fail(&diagnostics, &[]),
+                };
+                let result = project.check();
+                if result.has_errors() {
+                    fail(&result.diagnostics, &project.units());
+                }
+                println!("ok: {} module(s)", project.order.len());
+                return;
+            }
+            let options = options(&opt, "runtime");
+            let result = compile_file(&file, &options);
+            if result.has_errors() {
+                let unit =
+                    SourceUnit::new(&file, std::fs::read_to_string(&file).unwrap_or_default());
+                fail(&result.diagnostics, &[unit]);
+            }
+            println!("ok: {}", file.display());
+        }
+        Command::Build {
+            file,
+            output,
+            opt,
+            emit_ir,
+            contracts,
+            server,
+        } => {
+            if file.is_dir() {
+                let mut project = match saq_build::Project::load(&file) {
+                    Ok(project) => project,
+                    Err(diagnostics) => fail(&diagnostics, &[]),
+                };
+                project.build.optimization = Some(opt.clone());
+                project.build.contracts = Some(contracts.clone());
+                let mut options = saq_build::BuildOptions::for_project(&project.root);
+                options.force = false;
+                options.server = server.clone();
+                let output =
+                    output.or_else(|| Some(project.root.join(&project.manifest.package.name)));
+                let result = project.build(output, &options);
+                if result.has_errors() {
+                    fail(&result.diagnostics, &project.units());
+                }
+                if let Some(executable) = &result.executable {
+                    println!(
+                        "{} ({} compiled, {} cached, {} remote)",
+                        executable.display(),
+                        result.compiled,
+                        result.cache_hits,
+                        result.remote_hits
+                    );
+                }
+                return;
+            }
+            let options = options(&opt, &contracts);
+            let output = output.unwrap_or_else(|| {
+                file.with_file_name(
+                    file.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            });
+            let source = std::fs::read_to_string(&file).unwrap_or_else(|error| {
+                eprintln!("cannot read {}: {error}", file.display());
+                std::process::exit(1);
+            });
+            let units = vec![SourceUnit::new(&file, source)];
+            if emit_ir {
+                let result = compile_units(units.clone(), &options);
+                if result.has_errors() {
+                    fail(&result.diagnostics, &units);
+                }
+                if let Some(ir) = &result.ir {
+                    let ir_path = output.with_extension("ll");
+                    std::fs::write(&ir_path, ir).unwrap();
+                    println!("{}", ir_path.display());
+                }
+                return;
+            }
+            let work = tempfile::tempdir().expect("temp dir");
+            let result =
+                saq_driver::build_executable(units.clone(), &output, &options, work.path());
+            if result.has_errors() {
+                fail(&result.diagnostics, &units);
+            }
+            println!("{}", output.display());
+        }
+        Command::Run {
+            file,
+            opt,
+            contracts,
+            server,
+        } => {
+            if file.is_dir() {
+                let mut project = match saq_build::Project::load(&file) {
+                    Ok(project) => project,
+                    Err(diagnostics) => fail(&diagnostics, &[]),
+                };
+                project.build.optimization = Some(opt.clone());
+                project.build.contracts = Some(contracts.clone());
+                let work = tempfile::tempdir().expect("temp dir");
+                let executable = work.path().join("program");
+                let mut options = saq_build::BuildOptions::for_project(&project.root);
+                options.force = false;
+                options.server = server.clone();
+                let result = project.build(Some(executable.clone()), &options);
+                if result.has_errors() {
+                    fail(&result.diagnostics, &project.units());
+                }
+                let status = std::process::Command::new(&executable).status().unwrap();
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            let options = options(&opt, &contracts);
+            let source = std::fs::read_to_string(&file).unwrap_or_else(|error| {
+                eprintln!("cannot read {}: {error}", file.display());
+                std::process::exit(1);
+            });
+            let units = vec![SourceUnit::new(&file, source)];
+            let work = tempfile::tempdir().expect("temp dir");
+            let exe = work.path().join("program");
+            let result = saq_driver::build_executable(units.clone(), &exe, &options, work.path());
+            if result.has_errors() {
+                fail(&result.diagnostics, &units);
+            }
+            let status = std::process::Command::new(&exe)
+                .status()
+                .unwrap_or_else(|error| {
+                    eprintln!("cannot run {}: {error}", exe.display());
+                    std::process::exit(1);
+                });
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Command::Test { path, filter, opt } => {
+            let options = options(&opt, "runtime");
+            let outcomes = if path.is_dir() {
+                saq_build::tests::run_all(&path, filter.as_deref(), &options)
+            } else {
+                let case = saq_build::tests::TestCase {
+                    name: path
+                        .file_stem()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "test".into()),
+                    path: path.clone(),
+                    expected_stdout: String::new(),
+                    expected_exit: 0,
+                };
+                vec![saq_build::tests::run_case(&case, &options)]
+            };
+            let mut failures = 0;
+            for outcome in &outcomes {
+                if outcome.passed {
+                    println!("test {} ... ok ({:?})", outcome.name, outcome.duration);
+                } else {
+                    failures += 1;
+                    println!("test {} ... FAILED", outcome.name);
+                    if !outcome.message.is_empty() {
+                        println!("  {}", outcome.message);
+                    }
+                    if !outcome.stderr.is_empty() {
+                        println!("  stderr: {}", outcome.stderr.trim_end());
+                    }
+                }
+            }
+            println!(
+                "{} passed, {} failed ({} total)",
+                outcomes.len().saturating_sub(failures),
+                failures,
+                outcomes.len()
+            );
+            if failures > 0 {
+                std::process::exit(1);
+            }
+        }
+        Command::Server { bind, root, config } => {
+            let mut settings = if let Some(config) = config {
+                saq_server::ServerConfig::load_or_default(&config).unwrap_or_default()
+            } else {
+                saq_server::ServerConfig::default()
+            };
+            if let Some(bind) = bind {
+                settings.bind = bind;
+            }
+            if let Some(root) = root {
+                settings.root = root;
+            }
+            let server = match saq_server::Server::bind(settings) {
+                Ok(server) => server,
+                Err(error) => {
+                    eprintln!("cannot start server: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let addr = server.addr;
+            let _handle = server.serve().unwrap();
+            println!("saq global manager listening on http://{addr}");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        Command::Abi { file } => {
+            let options = options("O2", "runtime");
+            let units = if file.is_dir() {
+                match saq_build::Project::load(&file) {
+                    Ok(project) => project.units(),
+                    Err(diagnostics) => fail(&diagnostics, &[]),
+                }
+            } else {
+                vec![SourceUnit::new(
+                    &file,
+                    std::fs::read_to_string(&file).unwrap_or_default(),
+                )]
+            };
+            let result = compile_units(units, &options);
+            let Some(program) = result.program else {
+                fail(&result.diagnostics, &[]);
+            };
+            for module in &program.modules {
+                let interface =
+                    saq_semantic::interface::ModuleInterface::from_program(&program, module);
+                println!("{}", interface.to_json());
+            }
+        }
+        Command::Hir { file } => {
+            let options = options("O2", "runtime");
+            let result = compile_file(&file, &options);
+            if result.has_errors() {
+                let unit =
+                    SourceUnit::new(&file, std::fs::read_to_string(&file).unwrap_or_default());
+                fail(&result.diagnostics, &[unit]);
+            }
+            if let Some(program) = result.program {
+                println!("{program:#?}");
+            }
+        }
+    }
+}

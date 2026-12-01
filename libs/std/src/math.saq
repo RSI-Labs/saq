@@ -1,0 +1,25 @@
+module std.math;
+
+export fn abs_i64(value: i64) -> i64 effect pure {
+    return abs(value);
+}
+
+export fn min_i64(a: i64, b: i64) -> i64 effect pure {
+    return min(a, b);
+}
+
+export fn max_i64(a: i64, b: i64) -> i64 effect pure {
+    return max(a, b);
+}
+
+export fn sqrt_f64(value: f64) -> f64 effect pure {
+    return sqrt(value);
+}
+
+export fn floor_f64(value: f64) -> f64 effect pure {
+    return floor(value);
+}
+
+export fn ceil_f64(value: f64) -> f64 effect pure {
+    return ceil(value);
+}

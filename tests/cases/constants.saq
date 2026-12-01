@@ -1,0 +1,9 @@
+// expect: 42
+module test.constants;
+const BASE: i64 = 40;
+const ANSWER: i64 = BASE + 2;
+fn main() -> i64 {
+    print(ANSWER);
+    print("\n");
+    return 0;
+}

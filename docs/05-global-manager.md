@@ -1,0 +1,109 @@
+# 05 — Global build manager
+
+The manager is a zero-dependency Rust HTTP server backed by a JSON state file
+and content-addressed artifact directory. It is intentionally operable from a
+browser and from agents.
+
+## Start
+
+```bash
+saq server --bind 127.0.0.1:7878 --root ~/.saq/global
+# or
+saq server --config ~/.saq/server.toml
+```
+
+`ServerConfig` fields:
+
+| Field | Meaning |
+|---|---|
+| `bind` | listen address |
+| `root` | artifact/state root |
+| `cache_size_bytes` | GC high-water mark |
+| `log_size` | maximum retained log entries |
+| `default_optimization` | advertised default profile |
+| `pin_enabled` | whether pins protect artifacts |
+| `trash_enabled` | move evicted artifacts to trash vs delete |
+| `lease_seconds` / `lease_grace_seconds` | client heartbeat lifetime |
+| `max_concurrent_compiles` | action claim limit |
+
+## HTTP API
+
+### Clients
+
+- `POST /v1/clients/register` → `{client, lease_seconds}`
+- `POST /v1/clients/<id>/heartbeat`
+- `DELETE /v1/clients/<id>` → releases dependencies and GCs
+- `GET /v1/clients`
+- `POST /v1/clients/<id>/dependencies` (dependency/checksum metadata)
+- `DELETE /v1/clients/<id>/dependencies/<name>`
+
+Clients have `mode` (`native`, `local_docker`, `remote`), repo path, host and
+capabilities. Expired leases release references and pins owned by that client.
+
+### Artifacts and references
+
+- `POST /v1/artifacts/lookup` → `{hit, size}`
+- `PUT /v1/artifacts/<key>` (binary body; optional `X-Saq-Deps` header)
+- `GET /v1/artifacts/<key>/data`
+- `GET /v1/artifacts/<key>/metadata`
+- `POST /v1/artifacts/<key>/deps`
+- `POST /v1/artifacts/<key>/pin` `{client}`
+- `POST /v1/artifacts/<key>/unpin` `{client}`
+- `GET /v1/artifacts`, `GET /v1/references`
+- `GET /v1/trash`, `POST /v1/trash/restore/<key>`
+
+### Actions / workers
+
+- `POST /v1/actions/claim` `{key, client}` → `{acquired}`
+- `POST /v1/actions/<key>/complete`
+- `GET /v1/actions`
+- `POST /v1/workers/register`
+- `GET /v1/workers`
+
+Per-key action claims provide single-flight compilation across agents. The
+server does not execute local actions itself; workers/agents claim and run them.
+
+### Operations
+
+- `GET /v1/status`
+- `GET /v1/config`, `PUT /v1/config`
+- `GET /v1/logs?limit=N`
+- `POST /v1/gc` `{dry_run}`
+- `GET /metrics` (Prometheus text)
+- `GET /` dashboard
+
+## Reference graph and GC
+
+Roots are:
+
+1. client dependency checksums/names;
+2. pinned artifacts when `pin_enabled`;
+3. all artifacts transitively reachable through `Artifact.deps`.
+
+GC candidates are unreferenced artifacts or, when cache bytes exceed
+`cache_size_bytes`, unreferenced/unprotected or lower-score artifacts. Score:
+
+```text
+hits * 100 + fetch_cost * 10 - age_seconds / 60
+```
+
+Eviction moves to `trash/` if enabled (restorable) or deletes. Pin ownership is
+per client; removing a client removes its pins.
+
+Cost-aware behavior is intentionally transparent in metadata: `hits`,
+`last_access`, `fetch_cost`, `pinned_by`, `deps`. A future extension can add
+rarity/network-fetch estimates without changing the HTTP shape.
+
+## Dashboard
+
+`GET /` serves a self-contained dashboard with status cards and live views of
+clients, artifacts, trash, actions and logs. It supports GC (including dry run),
+refresh, and (through the JSON API) pin/unpin, dependency edits, config changes.
+
+## Security posture
+
+- Key names are sanitized to prevent path traversal.
+- The default bind is loopback.
+- No TLS/auth in v0.1; deploy behind a reverse proxy or trust boundary.
+- Untrusted binaries must still run under OS sandboxing; effect metadata is a
+  contract, not a proof.

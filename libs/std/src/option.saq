@@ -1,0 +1,20 @@
+module std.option;
+
+export enum Option<T> {
+    Some(T),
+    None,
+}
+
+export fn unwrap<T>(value: Option<T>) -> T effect [process] {
+    match value {
+        Option.Some(item) => { return item; },
+        Option.None => { panic("attempted to unwrap None"); },
+    }
+}
+
+export fn unwrap_or<T>(value: Option<T>, fallback: T) -> T effect pure {
+    match value {
+        Option.Some(item) => { return item; },
+        Option.None => { return fallback; },
+    }
+}

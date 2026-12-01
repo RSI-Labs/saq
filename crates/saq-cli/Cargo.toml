@@ -1,0 +1,19 @@
+[package]
+name = "saq-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "saq"
+path = "src/main.rs"
+
+[dependencies]
+saq-common = { path = "../saq-common" }
+saq-driver = { path = "../saq-driver" }
+saq-semantic = { path = "../saq-semantic" }
+saq-build = { path = "../saq-build" }
+saq-server = { path = "../saq-server" }
+clap.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,274 @@
+# 01 — Language reference (Saq v0.1)
+
+This document describes the language as implemented. The original design
+constraints are in `draft/language_specs.md`; commands in this repository are
+the executable specification.
+
+## Modules and imports
+
+```saq
+module app.main;
+
+import app.math;
+import std.io as io;
+
+export fn main() -> i64 {
+    io.println_i64(app.math.add(20, 22));
+    return 0;
+}
+```
+
+- Every file has exactly one `module path;` declaration at the top.
+- `import path;` binds the last path segment as an alias. `as name` overrides it.
+- `import package.vector as vector;` uses the same mechanism.
+- `export` (and `pub`) marks public API. Private items are only visible in the
+  declaring module.
+- A module may also be referenced by its full name (`std.io.println`).
+- Imported types can be used by their short name if unambiguous; otherwise use
+  the module-qualified path.
+
+## Values and types
+
+```saq
+let x: i64 = 100;
+let mut counter: i64 = 0;
+let inferred = 100;              // i32
+const LIMIT: usize = 1024;
+
+let values: [i64; 4] = [1, 2, 3, 4];
+let slice: []i64 = cast<[]i64>(&values);
+let reference: &i64 = &x;
+let mutable_reference: &mut i64 = &mut counter;
+let raw: *i64 = alloc<i64>();
+```
+
+- No implicit conversions. Use `cast<T>(value)`.
+- Literal suffixes select integer/float types: `1i64`, `3u8`, `2.5f32`.
+- Integer literals default to `i32` when no suffix or expected type is present;
+  floats default to `f64`.
+- Unary minus on a literal is range-checked (`-9223372036854775808i64` works).
+- Arrays are fixed-size; slices are `{ data pointer, length }`.
+- `char` is a Unicode scalar (32-bit); char literals are `'a'`, `'\n'`,
+  `'\u{1F600}'`. Type annotations use `char`.
+- Type aliases: `type Bin = fn(i64, i64) -> i64;`.
+
+## Structs and enums
+
+```saq
+struct Point {
+    x: f64;
+    y: f64;
+}
+
+enum Status {
+    Idle,
+    Value(i64),
+    Pair { a: i64, b: i64 },
+}
+```
+
+Struct construction requires every field exactly once:
+
+```saq
+let p = Point { x: 1.0, y: 2.0 };
+```
+
+Struct invariants run at construction and after assignments that touch fields:
+
+```saq
+struct Account { balance: i64; }
+invariant { balance >= 0; }
+```
+
+`enum` is a tagged union. Unit, tuple and struct variants are supported.
+
+## Functions, generics and traits
+
+```saq
+fn add(a: i64, b: i64) -> i64 effect pure {
+    return a + b;
+}
+
+fn identity<T>(value: T) -> T effect pure { return value; }
+
+struct Pair<T> { first: T; second: T; }
+
+trait Comparable {
+    fn compare(a: &Self, b: &Self) -> i64;
+}
+
+impl Comparable for i64 {
+    fn compare(a: &i64, b: &i64) -> i64 effect pure {
+        if *a < *b { return -1; }
+        if *a > *b { return 1; }
+        return 0;
+    }
+}
+
+fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
+    if Comparable.compare(&a, &b) > 0 { return a; }
+    return b;
+}
+```
+
+- Generic functions/structs/enums are monomorphized at concrete call sites.
+- Const generics: `fn first<const N: usize>(values: [i64; N]) -> i64`.
+- Trait method calls can be written `Trait.method(receiver, ...)` or
+  `receiver.method(...)`.
+- Static generic bounds require a matching `impl`.
+- Dynamic dispatch is explicit:
+
+```saq
+let item = cast<dyn Comparable>(&x);
+let result = item.compare(&y);
+```
+
+`dyn Trait` values are `{ data pointer, vtable pointer }`. Multiple traits
+(`dyn A + B`) are supported by concatenating method slots in declaration order.
+
+## Control flow and pattern matching
+
+```saq
+for i in 0i64..10i64 { print(i); }
+
+while counter < 10 { counter += 1; }
+
+let label = if x > 0 { "positive" } else { "other" };
+
+match status {
+    Status.Idle => { print("idle"); },
+    Status.Value(v) => { print(v); },
+    Status.Pair { a: width, b: height } => { print(width + height); },
+}
+```
+
+- `for` iterates integer ranges, arrays, slices and strings (UTF-8 bytes as
+  `char` values).
+- `match` must be exhaustive. Guards (`n if n > 0`) and or-patterns are
+  supported; or-patterns cannot bind variables in v0.1.
+- `if` is an expression. `match` is an expression; `return` and `panic` diverge.
+
+## Ownership and references
+
+- Primitive values, pointers, references, function values and arrays of copy
+  values are `Copy`.
+- Structs, enums, `string` and slices are move-only.
+- Borrows are checked with a last-use/loan model: a loan held by a reference
+  local ends after that local's last use.
+- Rules enforced:
+  - use after move;
+  - move while borrowed;
+  - mutable and shared borrow conflicts;
+  - assignment to immutable locals;
+  - `&mut` of an immutable place;
+  - writing through `&`.
+  - returning a reference to a local;
+  - moving out of a reference when the value is not Copy.
+- `unsafe { ... }` is required for raw pointer dereference and FFI calls.
+- `alloc<T>()`/`free(ptr)` are explicit; no hidden allocation/GC.
+
+## Effects
+
+Effects are part of the function ABI:
+
+```saq
+fn read_file(path: string) -> string effect [io] { ... }
+fn fetch() -> Bytes effect [network, io] { ... }
+fn add(a: i64, b: i64) -> i64 effect pure { return a + b; }
+```
+
+Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
+`time`, `random`, `ffi`.
+
+- Private functions may omit effects and are inferred from the call graph.
+- Public functions with effectful behavior must declare them. `main` is exempt
+  because it is the process entry point.
+- `pure` means no effects.
+- Contracts and effect policy are included in interface metadata.
+- Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
+
+## Contracts
+
+```saq
+fn divide(a: i64, b: i64) -> i64
+    effect pure
+    contract {
+        requires b != 0;
+        ensures result == a / b;
+    }
+{
+    return a / b;
+}
+
+fn increment(value: &mut i64) -> i64
+    effect pure
+    contract { ensures result == old(*value) + 1; }
+{
+    *value += 1;
+    return *value;
+}
+```
+
+- `requires` runs at entry; `ensures` runs before every return.
+- `result` is the return value; `old(expr)` snapshots at entry.
+- Contract mode: `runtime` (default), `off` via `--contracts off`, or `static`
+  (constant checks only; no theorem prover).
+- Struct invariants run at construction and after field assignment.
+
+## Async and closures
+
+```saq
+async fn compute(x: i64, y: i64) -> i64 effect pure { return x + y; }
+
+async fn main() -> i64 {
+    let task = compute(20, 22);
+    let value = await task;
+    print(value);
+    return 0;
+}
+```
+
+- `async fn` is callable from sync or async code; it returns an opaque `Task<T>`.
+- `await` is allowed only in async functions.
+- Task ABI is `ptr`; body/runner/wrapper functions are module-private.
+- Closures use explicit capture lists:
+
+```saq
+let factor = 10;
+let mul = fn[factor](x: i64) -> i64 { return x * factor; };
+
+let mut count = 0;
+let inc = fn[&mut count]() -> void { count += 1; };
+inc();
+inc();
+print(count); // 2
+```
+
+Captures are by value unless prefixed with `&`/`&mut`. A `mut` capture copies a
+mutable value into the environment. A `&mut` capture stores a pointer to the
+outer local, so mutations are visible after the closure call. Task handles are
+non-Copy; `task.cancel()` cancels a running task.
+
+## FFI
+
+```saq
+extern "C" {
+    fn labs(value: i64) -> i64;
+}
+
+fn main() -> i64 {
+    let value = unsafe { labs(-42) };
+    print(value);
+    return 0;
+}
+```
+
+FFI functions default to `effect [ffi]`; calls require `unsafe`.
+
+## Attributes
+
+`@inline`, `@noinline`, `@cold`, `@deprecated("...")`, `@test` (`saq test`
+synthesizes a main for `@test fn` declarations when a file has no `main`),
+`@abi(frozen)`, `@abi(resilient)` are parsed and retained on declarations.
+`@inline`/attributes do not change semantics yet; they are available to future
+optimization passes and tooling.

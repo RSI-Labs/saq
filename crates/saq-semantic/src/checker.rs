@@ -1,0 +1,4880 @@
+//! Type checking and HIR construction.
+
+use crate::hir::*;
+use crate::program::{FnEntry, ProgramContext};
+use crate::ty::{ArraySize, Inference, Subst, Ty, TypePath, UnifyResult};
+use saq_ast::*;
+use saq_common::{CompileOptions, Diagnostic, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn check_program(ctx: &mut ProgramContext, options: &CompileOptions) {
+    // Functions with bodies.
+    let entries: Vec<FnEntry> = ctx
+        .fn_entries
+        .values()
+        .filter(|entry| entry.decl.body.is_some())
+        .cloned()
+        .collect();
+    for entry in entries {
+        if let Some(function) = ctx.hir.functions.get(&entry.id).cloned() {
+            let info = FunctionInfo::from_hir(&function, ctx.entry.as_deref() == Some(&entry.id));
+            let mut checker = FunctionChecker::new(ctx, options, info);
+            checker.check_function(&entry.decl);
+        }
+    }
+
+    // Top-level constants.
+    check_constants(ctx);
+
+    // Struct invariants.
+    check_invariants(ctx, options);
+
+    // Trait/impl signature conformance.
+    check_impl_signatures(ctx);
+
+    // Effects (inference, propagation and policy).
+    let effects_diagnostics = crate::effects::check_effects(&mut ctx.hir, options);
+    ctx.diagnostics.extend(effects_diagnostics);
+
+    // Ownership and borrow checking.
+    let borrow_diagnostics = crate::borrow::check_program(&ctx.hir);
+    ctx.diagnostics.extend(borrow_diagnostics);
+}
+
+#[derive(Clone, Debug)]
+struct FunctionInfo {
+    id: FunctionId,
+    module: String,
+    ret: Ty,
+    is_async: bool,
+    is_unsafe: bool,
+    #[allow(dead_code)]
+    is_entry: bool,
+    generics: Vec<GenericInfo>,
+    self_ty: Option<Ty>,
+    params: Vec<HirParam>,
+    captures: Vec<HirCaptureSlot>,
+    #[allow(dead_code)]
+    is_closure: bool,
+}
+
+impl FunctionInfo {
+    fn from_hir(function: &HirFunction, is_entry: bool) -> Self {
+        Self {
+            id: function.id.clone(),
+            module: function.module.clone(),
+            ret: function.ret.clone(),
+            is_async: function.is_async,
+            is_unsafe: function.is_unsafe,
+            is_entry,
+            generics: function.generics.clone(),
+            self_ty: None,
+            params: function.params.clone(),
+            captures: function.captures.clone(),
+            is_closure: function.is_closure,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LocalInfo {
+    id: LocalId,
+    name: String,
+    ty: Ty,
+    mutable: bool,
+    #[allow(dead_code)]
+    is_self: bool,
+    auto_deref: bool,
+    #[allow(dead_code)]
+    span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContractPhase {
+    Requires,
+    Ensures,
+    Body,
+}
+
+struct FunctionChecker<'a> {
+    ctx: &'a mut ProgramContext,
+    options: &'a CompileOptions,
+    info: FunctionInfo,
+    scopes: Vec<BTreeMap<String, LocalInfo>>,
+    next_local: LocalId,
+    inference: Inference,
+    loop_depth: usize,
+    unsafe_depth: usize,
+    contract_phase: ContractPhase,
+    result_slot: Option<LocalId>,
+    invariant_self: Option<(LocalId, Ty, StructId)>,
+}
+
+impl<'a> FunctionChecker<'a> {
+    fn new(ctx: &'a mut ProgramContext, options: &'a CompileOptions, info: FunctionInfo) -> Self {
+        let next_local = info
+            .captures
+            .iter()
+            .map(|capture| capture.slot + 1)
+            .chain(info.params.iter().map(|param| param.slot + 1))
+            .max()
+            .unwrap_or(0);
+        let unsafe_depth = if info.is_unsafe { 1 } else { 0 };
+        let mut checker = Self {
+            ctx,
+            options,
+            info,
+            scopes: vec![BTreeMap::new()],
+            next_local,
+            inference: Inference::default(),
+            loop_depth: 0,
+            unsafe_depth,
+            contract_phase: ContractPhase::Body,
+            result_slot: None,
+            invariant_self: None,
+        };
+        for capture in checker.info.captures.clone() {
+            let (local_ty, auto_deref) = if capture.by_ref {
+                match &capture.ty {
+                    Ty::Ref { inner, .. } => ((**inner).clone(), true),
+                    other => (other.clone(), false),
+                }
+            } else {
+                (capture.ty.clone(), false)
+            };
+            checker.declare_local(LocalInfo {
+                id: capture.slot,
+                name: capture.name.clone(),
+                ty: local_ty,
+                mutable: capture.mutable,
+                is_self: false,
+                auto_deref,
+                span: Span::empty(0),
+            });
+        }
+        for param in checker.info.params.clone() {
+            checker.declare_local(LocalInfo {
+                id: param.slot,
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                mutable: param.mutable,
+                is_self: param.is_self,
+                auto_deref: false,
+                span: param.span,
+            });
+        }
+        checker
+    }
+
+    fn module(&self) -> &str {
+        &self.info.module
+    }
+
+    fn generic_names(&self) -> Vec<String> {
+        self.info
+            .generics
+            .iter()
+            .map(|generic| generic.name.clone())
+            .collect()
+    }
+
+    fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        let mut diagnostic = Diagnostic::error(code, message).at(span);
+        if let Some(path) = self
+            .ctx
+            .modules
+            .get(self.module())
+            .and_then(|module| module.path.clone())
+        {
+            diagnostic = diagnostic.in_file(path);
+        }
+        self.ctx.diagnostics.push(diagnostic);
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare_local(&mut self, local: LocalInfo) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(local.name.clone(), local);
+        }
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalInfo> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(local) = scope.get(name) {
+                return Some(local.clone());
+            }
+        }
+        None
+    }
+
+    fn fresh_local(&mut self) -> LocalId {
+        let id = self.next_local;
+        self.next_local += 1;
+        id
+    }
+
+    fn resolve_ty(&self, ty: &Ty) -> Ty {
+        self.inference.resolve(ty)
+    }
+
+    fn unify(&mut self, expected: &Ty, actual: &Ty, span: Span) -> bool {
+        match self.inference.unify(expected, actual) {
+            UnifyResult::Ok => true,
+            UnifyResult::Error(message) => {
+                self.error("T001", message, span);
+                false
+            }
+        }
+    }
+
+    fn resolve_type_ast(&mut self, ty: &Type) -> Ty {
+        let generics = self.generic_names();
+        let module = self.module().to_string();
+        let self_ty = self.info.self_ty.clone();
+        match self
+            .ctx
+            .resolve_type(&module, ty, &generics, self_ty.as_ref(), 0)
+        {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.ctx.diagnostics.push(diagnostic);
+                Ty::Error
+            }
+        }
+    }
+
+    fn coerce(&mut self, mut expr: HirExpr, expected: &Ty, span: Span) -> HirExpr {
+        let expected = self.resolve_ty(expected);
+        let actual = self.resolve_ty(&expr.ty);
+        if expected == actual || expected.is_error() || actual.is_error() {
+            expr.ty = actual;
+            return expr;
+        }
+        if matches!(actual, Ty::Never) {
+            return expr;
+        }
+        if matches!(actual, Ty::Infer(_)) || matches!(expected, Ty::Infer(_)) {
+            self.unify(&expected, &actual, span);
+            expr.ty = self.resolve_ty(&expected);
+            return expr;
+        }
+        match (&expected, &actual) {
+            (Ty::Array(e_elem, ArraySize::Param(_)), Ty::Array(a_elem, ArraySize::Const(_))) => {
+                let _ = self.unify(e_elem, a_elem, span);
+                expr.ty = actual;
+                return expr;
+            }
+            (
+                Ty::Ref {
+                    mutable: false,
+                    inner: e_inner,
+                },
+                Ty::Ref {
+                    mutable: true,
+                    inner: a_inner,
+                },
+            ) if self.resolve_ty(e_inner) == self.resolve_ty(a_inner) => {
+                expr.ty = expected.clone();
+                expr
+            }
+            (
+                Ty::Slice(e_elem),
+                Ty::Ref {
+                    mutable: _,
+                    inner: a_inner,
+                },
+            ) if matches!(a_inner.as_ref(), Ty::Array(..)) => {
+                let Ty::Array(a_elem, _) = a_inner.as_ref() else {
+                    unreachable!()
+                };
+                if self.unify(e_elem, a_elem, span) {
+                    expr.ty = expected.clone();
+                    HirExpr::new(
+                        HirExprKind::Cast {
+                            expr: Box::new(expr),
+                        },
+                        expected,
+                        span,
+                    )
+                } else {
+                    expr
+                }
+            }
+            (
+                Ty::Ref {
+                    mutable: _,
+                    inner: e_inner,
+                },
+                Ty::Ref {
+                    mutable: _,
+                    inner: a_inner,
+                },
+            ) if matches!(e_inner.as_ref(), Ty::Slice(_))
+                && matches!(a_inner.as_ref(), Ty::Array(..)) =>
+            {
+                let (Ty::Slice(e_elem), Ty::Array(a_elem, _)) =
+                    (e_inner.as_ref(), a_inner.as_ref())
+                else {
+                    unreachable!()
+                };
+                if self.unify(e_elem, a_elem, span) {
+                    expr.ty = expected.clone();
+                    HirExpr::new(
+                        HirExprKind::Cast {
+                            expr: Box::new(expr),
+                        },
+                        expected,
+                        span,
+                    )
+                } else {
+                    expr
+                }
+            }
+            _ => {
+                if !self.unify(&expected, &actual, span) {
+                    // Keep a typed node so downstream stages do not cascade.
+                }
+                expr.ty = self.resolve_ty(&expected);
+                expr
+            }
+        }
+    }
+
+    fn expect_bool(&mut self, expr: HirExpr, span: Span) -> HirExpr {
+        self.coerce(expr, &Ty::Bool, span)
+    }
+
+    // ------------------------------------------------------------------
+    // functions
+
+    fn check_function(&mut self, decl: &FnDecl) {
+        let Some(body) = &decl.body else {
+            return;
+        };
+        let ret = self.info.ret.clone();
+
+        // `requires` clauses are checked in the parameter scope.
+        self.contract_phase = ContractPhase::Requires;
+        let mut requires = Vec::new();
+        for expr in &decl.contract.requires {
+            let hir = self.check_expr(expr, Some(&Ty::Bool));
+            let hir = self.expect_bool(hir, expr.span);
+            if self.options.contracts == saq_common::ContractMode::Static {
+                if let HirExprKind::Bool(false) = hir.kind {
+                    self.error(
+                        "T124",
+                        "static contract check proved this precondition false",
+                        expr.span,
+                    );
+                }
+            }
+            requires.push(hir);
+        }
+
+        // `ensures` clauses see a synthetic `result` binding.
+        self.push_scope();
+        let mut ensures = Vec::new();
+        let mut result_slot = None;
+        if !matches!(self.resolve_ty(&ret), Ty::Void) {
+            let slot = self.fresh_local();
+            result_slot = Some(slot);
+            self.declare_local(LocalInfo {
+                id: slot,
+                name: "result".into(),
+                ty: ret.clone(),
+                mutable: false,
+                is_self: false,
+                auto_deref: false,
+                span: decl.span,
+            });
+        }
+        self.contract_phase = ContractPhase::Ensures;
+        self.result_slot = result_slot;
+        for expr in &decl.contract.ensures {
+            let hir = self.check_expr(expr, Some(&Ty::Bool));
+            let hir = self.expect_bool(hir, expr.span);
+            ensures.push(hir);
+        }
+        self.pop_scope();
+        self.contract_phase = ContractPhase::Body;
+
+        let body_hir = self.check_block(body, Some(&ret));
+        if !matches!(self.resolve_ty(&ret), Ty::Void)
+            && body_hir.tail.is_none()
+            && !block_always_returns(&body_hir)
+        {
+            self.error(
+                "T003",
+                format!(
+                    "function `{}` must return a value of type `{}` on every path",
+                    self.info.id, ret
+                ),
+                body.span,
+            );
+        }
+
+        let contract = HirContract {
+            requires,
+            ensures,
+            result_slot,
+            span: decl.contract.span,
+        };
+        if let Some(function) = self.ctx.hir.functions.get_mut(&self.info.id) {
+            function.body = Some(body_hir);
+            function.contract = contract;
+        }
+    }
+
+    fn check_block(&mut self, block: &Block, expected: Option<&Ty>) -> HirBlock {
+        self.push_scope();
+        let mut statements = Vec::new();
+        for stmt in &block.statements {
+            if let Some(stmt) = self.check_stmt(stmt) {
+                statements.push(stmt);
+            }
+        }
+        let tail = match &block.tail {
+            Some(expr) => {
+                let hir = if let Some(expected) = expected {
+                    self.check_expr(expr, Some(expected))
+                } else {
+                    self.check_expr(expr, None)
+                };
+                Some(Box::new(hir))
+            }
+            None => None,
+        };
+        self.pop_scope();
+        HirBlock {
+            statements,
+            tail,
+            span: block.span,
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Option<HirStmt> {
+        let span = stmt.span;
+        let kind = match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                init,
+            } => {
+                let annotated = ty.as_ref().map(|ty| self.resolve_type_ast(ty));
+                let (value, ty) = match init {
+                    Some(expr) => {
+                        let hir = if let Some(ty) = &annotated {
+                            self.check_expr(expr, Some(ty))
+                        } else {
+                            self.check_expr(expr, None)
+                        };
+                        (Some(hir.clone()), self.resolve_ty(&hir.ty))
+                    }
+                    None => {
+                        let ty = annotated.clone().unwrap_or(Ty::Error);
+                        if annotated.is_none() {
+                            self.error(
+                                "T004",
+                                "a variable without an initializer needs a type annotation",
+                                span,
+                            );
+                        }
+                        (None, ty)
+                    }
+                };
+                let slot = self.fresh_local();
+                self.declare_local(LocalInfo {
+                    id: slot,
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    mutable: *mutable,
+                    is_self: false,
+                    auto_deref: false,
+                    span,
+                });
+                HirStmtKind::Let {
+                    slot,
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty,
+                    init: value,
+                }
+            }
+            StmtKind::Const { name, ty, value } => {
+                let annotated = ty.as_ref().map(|ty| self.resolve_type_ast(ty));
+                let hir = if let Some(ty) = &annotated {
+                    self.check_expr(value, Some(ty))
+                } else {
+                    self.check_expr(value, None)
+                };
+                let ty = self.resolve_ty(&hir.ty);
+                let slot = self.fresh_local();
+                self.declare_local(LocalInfo {
+                    id: slot,
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    mutable: false,
+                    is_self: false,
+                    auto_deref: false,
+                    span,
+                });
+                HirStmtKind::Let {
+                    slot,
+                    name: name.clone(),
+                    mutable: false,
+                    ty,
+                    init: Some(hir),
+                }
+            }
+            StmtKind::Expr(expr) => HirStmtKind::Expr(self.check_expr(expr, None)),
+            StmtKind::Return(value) => {
+                let ret = self.info.ret.clone();
+                let value = match value {
+                    Some(expr) => Some(self.check_expr(expr, Some(&ret))),
+                    None => {
+                        if !matches!(self.resolve_ty(&ret), Ty::Void) {
+                            self.error(
+                                "T005",
+                                format!("`return;` is not valid in a function returning `{ret}`"),
+                                span,
+                            );
+                        }
+                        None
+                    }
+                };
+                HirStmtKind::Return(value)
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    self.error("T006", "`break` outside of a loop", span);
+                }
+                HirStmtKind::Break
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.error("T007", "`continue` outside of a loop", span);
+                }
+                HirStmtKind::Continue
+            }
+            StmtKind::While { condition, body } => {
+                let cond = self.check_expr(condition, Some(&Ty::Bool));
+                let cond = self.expect_bool(cond, condition.span);
+                self.loop_depth += 1;
+                let body = self.check_block(body, None);
+                self.loop_depth -= 1;
+                HirStmtKind::While {
+                    condition: cond,
+                    body,
+                }
+            }
+            StmtKind::For {
+                name,
+                mutable,
+                ty,
+                iter,
+                body,
+            } => {
+                let iter_hir = self.check_expr(iter, None);
+                let iter_ty = self.resolve_ty(&iter_hir.ty);
+                let (element, kind) = match &iter_ty {
+                    Ty::Range(element) => (
+                        (**element).clone(),
+                        ForKind::Range {
+                            inclusive: matches!(
+                                iter_hir.kind,
+                                HirExprKind::Range {
+                                    inclusive: true,
+                                    ..
+                                }
+                            ),
+                        },
+                    ),
+                    Ty::Array(element, _) => ((**element).clone(), ForKind::Array),
+                    Ty::Slice(element) => ((**element).clone(), ForKind::Slice),
+                    Ty::String => (Ty::Char, ForKind::String),
+                    Ty::Error => (Ty::Error, ForKind::Array),
+                    other => {
+                        self.error(
+                            "T008",
+                            format!("`for` cannot iterate over a value of type `{other}`"),
+                            iter.span,
+                        );
+                        (Ty::Error, ForKind::Array)
+                    }
+                };
+                let annotated = ty.as_ref().map(|ty| self.resolve_type_ast(ty));
+                let element = annotated.unwrap_or(element);
+                self.push_scope();
+                let slot = self.fresh_local();
+                self.declare_local(LocalInfo {
+                    id: slot,
+                    name: name.clone(),
+                    ty: element.clone(),
+                    mutable: *mutable,
+                    is_self: false,
+                    auto_deref: false,
+                    span,
+                });
+                self.loop_depth += 1;
+                let body = self.check_block(body, None);
+                self.loop_depth -= 1;
+                self.pop_scope();
+                HirStmtKind::For {
+                    slot,
+                    name: name.clone(),
+                    mutable: *mutable,
+                    element_ty: element,
+                    iter: iter_hir,
+                    kind,
+                    body,
+                }
+            }
+            StmtKind::Loop { body } => {
+                self.loop_depth += 1;
+                let body = self.check_block(body, None);
+                self.loop_depth -= 1;
+                HirStmtKind::Loop { body }
+            }
+        };
+        Some(HirStmt { kind, span })
+    }
+
+    // ------------------------------------------------------------------
+    // expressions
+
+    fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> HirExpr {
+        let span = expr.span;
+        let hir = match &expr.kind {
+            ExprKind::Int { value, suffix } => {
+                self.check_int(*value, suffix.as_deref(), expected, span)
+            }
+            ExprKind::Float { value, suffix } => {
+                self.check_float(*value, suffix.as_deref(), expected, span)
+            }
+            ExprKind::Bool(value) => HirExpr::new(HirExprKind::Bool(*value), Ty::Bool, span),
+            ExprKind::Str(value) => HirExpr::new(HirExprKind::Str(value.clone()), Ty::String, span),
+            ExprKind::Char(value) => HirExpr::new(HirExprKind::Char(*value), Ty::Char, span),
+            ExprKind::Unit => HirExpr::new(HirExprKind::Unit, Ty::Void, span),
+            ExprKind::Name { path, type_args } => self.check_name(path, type_args, expected, span),
+            ExprKind::StructLit {
+                path,
+                type_args,
+                fields,
+            } => self.check_struct_lit(path, type_args, fields, expected, span),
+            ExprKind::Array(values) => self.check_array(values, None, expected, span),
+            ExprKind::RepeatArray { value, count } => {
+                self.check_repeat_array(value, count, expected, span)
+            }
+            ExprKind::Unary { op, expr } => self.check_unary(*op, expr, expected, span),
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, span),
+            ExprKind::Assign { op, target, value } => self.check_assign(*op, target, value, span),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => self.check_call(callee, args, type_args, expected, span),
+            ExprKind::Field { base, name } => {
+                let base = self.check_expr(base, None);
+                self.check_field(base, name, span)
+            }
+            ExprKind::Index { base, index } => {
+                let base = self.check_expr(base, None);
+                self.check_index(base, index, span)
+            }
+            ExprKind::Cast { ty, expr } => {
+                let target = self.resolve_type_ast(ty);
+                let value = self.check_expr(expr, None);
+                self.check_cast(value, target, span)
+            }
+            ExprKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => self.check_if(
+                condition,
+                then_block,
+                else_branch.as_deref(),
+                expected,
+                span,
+            ),
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match(scrutinee, arms, expected, span)
+            }
+            ExprKind::Block(block) => {
+                let hir = self.check_block(block, expected);
+                let ty = if hir.tail.is_none() && block_always_returns(&hir) {
+                    Ty::Never
+                } else {
+                    hir.ty()
+                };
+                HirExpr::new(HirExprKind::Block(hir), ty, span)
+            }
+            ExprKind::FnLit {
+                params,
+                ret,
+                captures,
+                body,
+                is_async,
+            } => self.check_closure(
+                params,
+                ret.as_ref(),
+                captures,
+                body,
+                *is_async,
+                expected,
+                span,
+            ),
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let start = start.as_ref().map(|expr| self.check_expr(expr, None));
+                let end = end.as_ref().map(|expr| self.check_expr(expr, None));
+                let element = match (&start, &end) {
+                    (Some(start), _) => self.resolve_ty(&start.ty),
+                    (_, Some(end)) => self.resolve_ty(&end.ty),
+                    (None, None) => Ty::I64,
+                };
+                if !element.is_integer() && !matches!(element, Ty::Error) {
+                    self.error("T009", "range bounds must be integers", span);
+                }
+                if let Some(start) = &start {
+                    self.expect_integer(start.ty.clone(), start.span);
+                }
+                if let Some(end) = &end {
+                    self.expect_integer(end.ty.clone(), end.span);
+                }
+                HirExpr::new(
+                    HirExprKind::Range {
+                        start: start.map(Box::new),
+                        end: end.map(Box::new),
+                        inclusive: *inclusive,
+                    },
+                    Ty::Range(Box::new(element)),
+                    span,
+                )
+            }
+            ExprKind::Unsafe(block) => {
+                self.unsafe_depth += 1;
+                let hir = self.check_block(block, None);
+                self.unsafe_depth -= 1;
+                let ty = hir.ty();
+                HirExpr::new(HirExprKind::Unsafe(hir), ty, span)
+            }
+            ExprKind::Await(expr) => {
+                if !self.info.is_async {
+                    self.error(
+                        "T010",
+                        "`await` is only allowed inside an async function",
+                        span,
+                    );
+                }
+                let value = self.check_expr(expr, None);
+                let ty = self.resolve_ty(&value.ty);
+                match ty {
+                    Ty::Task(inner) => {
+                        HirExpr::new(HirExprKind::Await(Box::new(value)), *inner, span)
+                    }
+                    Ty::Error => HirExpr::new(HirExprKind::Await(Box::new(value)), Ty::Error, span),
+                    other => {
+                        self.error(
+                            "T011",
+                            format!("cannot await a value of type `{other}`; expected `Task<T>`"),
+                            span,
+                        );
+                        HirExpr::new(HirExprKind::Await(Box::new(value)), Ty::Error, span)
+                    }
+                }
+            }
+            ExprKind::Old(inner) => {
+                if self.contract_phase != ContractPhase::Ensures {
+                    self.error(
+                        "T012",
+                        "`old(...)` is only valid in an `ensures` clause",
+                        span,
+                    );
+                }
+                let value = self.check_expr(inner, None);
+                let ty = value.ty.clone();
+                HirExpr::new(HirExprKind::Old(Box::new(value)), ty, span)
+            }
+            ExprKind::ResultRef => {
+                if self.contract_phase != ContractPhase::Ensures {
+                    self.error(
+                        "T013",
+                        "`result` is only valid in an `ensures` clause",
+                        span,
+                    );
+                    HirExpr::new(HirExprKind::Unit, Ty::Error, span)
+                } else if let Some(slot) = self.result_slot {
+                    HirExpr::new(HirExprKind::Local(slot), self.info.ret.clone(), span)
+                } else {
+                    self.error(
+                        "T014",
+                        "`result` is not available for a void function",
+                        span,
+                    );
+                    HirExpr::new(HirExprKind::Unit, Ty::Error, span)
+                }
+            }
+        };
+        if let Some(expected) = expected {
+            self.coerce(hir, expected, span)
+        } else {
+            hir
+        }
+    }
+
+    fn expect_integer(&mut self, ty: Ty, span: Span) -> Ty {
+        let ty = self.resolve_ty(&ty);
+        if ty.is_integer() || matches!(ty, Ty::Infer(_)) || ty.is_error() {
+            ty
+        } else {
+            self.error("T015", format!("expected an integer, found `{ty}`"), span);
+            Ty::Error
+        }
+    }
+
+    fn check_int(
+        &mut self,
+        value: u128,
+        suffix: Option<&str>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let ty = if let Some(suffix) = suffix {
+            match int_suffix_ty(suffix) {
+                Some(ty) => ty,
+                None => {
+                    self.error("T016", format!("unknown integer suffix `{suffix}`"), span);
+                    Ty::Error
+                }
+            }
+        } else {
+            match expected.map(|ty| self.resolve_ty(ty)) {
+                Some(ty) if ty.is_integer() => ty,
+                Some(Ty::Infer(_)) | None => default_int_ty(value),
+                Some(Ty::F32) | Some(Ty::F64) => {
+                    self.error(
+                        "T017",
+                        "an integer literal cannot be used as a floating-point value without `cast`",
+                        span,
+                    );
+                    default_int_ty(value)
+                }
+                Some(other) => {
+                    self.error(
+                        "T018",
+                        format!("expected `{other}`, found integer literal"),
+                        span,
+                    );
+                    default_int_ty(value)
+                }
+            }
+        };
+        if !fits_integer(value, &ty) {
+            self.error(
+                "T019",
+                format!("integer literal `{value}` does not fit in `{ty}`"),
+                span,
+            );
+        }
+        HirExpr::new(HirExprKind::Int { value }, ty, span)
+    }
+
+    fn check_float(
+        &mut self,
+        value: f64,
+        suffix: Option<&str>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let ty = if let Some(suffix) = suffix {
+            match suffix {
+                "f32" => Ty::F32,
+                "f64" => Ty::F64,
+                _ => {
+                    self.error("T020", format!("unknown float suffix `{suffix}`"), span);
+                    Ty::Error
+                }
+            }
+        } else {
+            match expected.map(|ty| self.resolve_ty(ty)) {
+                Some(Ty::F32) => Ty::F32,
+                Some(Ty::F64) => Ty::F64,
+                Some(Ty::Infer(_)) | None => Ty::F64,
+                Some(other) => {
+                    self.error(
+                        "T021",
+                        format!("expected `{other}`, found floating-point literal"),
+                        span,
+                    );
+                    Ty::F64
+                }
+            }
+        };
+        HirExpr::new(HirExprKind::Float { value }, ty, span)
+    }
+
+    fn check_name(
+        &mut self,
+        path: &Path,
+        type_args: &[Type],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        // A local variable, possibly followed by field accesses.
+        if let Some(local) = path
+            .segments
+            .first()
+            .and_then(|name| self.lookup_local(name))
+        {
+            let mut expr = if local.auto_deref {
+                HirExpr::new(
+                    HirExprKind::Deref(Box::new(HirExpr::new(
+                        HirExprKind::Local(local.id),
+                        Ty::Ref {
+                            mutable: local.mutable,
+                            inner: Box::new(local.ty.clone()),
+                        },
+                        span,
+                    ))),
+                    local.ty.clone(),
+                    span,
+                )
+            } else {
+                HirExpr::new(HirExprKind::Local(local.id), local.ty.clone(), span)
+            };
+            if path.segments.len() > 1 {
+                for segment in &path.segments[1..] {
+                    expr = self.check_field(expr, segment, span);
+                }
+            }
+            return expr;
+        }
+
+        // A single name may be a constant or function reference.
+        if path.segments.len() == 1 {
+            let name = path.last();
+            if let Some(constant) = self.lookup_const_current(name) {
+                return HirExpr::new(
+                    HirExprKind::Const(constant.id.clone()),
+                    constant.ty.clone(),
+                    span,
+                );
+            }
+            if let Some(id) = self.lookup_function_id(path) {
+                return self.function_value(&id, type_args, expected, span);
+            }
+            // Invariant field fallback.
+            if let Some((slot, self_ty, _)) = self.invariant_self.clone() {
+                let struct_ty = match &self_ty {
+                    Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                if let Ty::Struct(path) = &struct_ty {
+                    if let Some(struct_id) = self
+                        .ctx
+                        .hir
+                        .structs
+                        .get(&format!("{}::{}", path.module, path.name))
+                    {
+                        if let Some((index, field)) = struct_id
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, field)| field.name == name)
+                        {
+                            let mut base =
+                                HirExpr::new(HirExprKind::Local(slot), self_ty.clone(), span);
+                            if let Ty::Ref { inner, .. } = &self_ty {
+                                base = HirExpr::new(
+                                    HirExprKind::Deref(Box::new(base)),
+                                    (**inner).clone(),
+                                    span,
+                                );
+                            }
+                            let subst = struct_args_subst(struct_id, &path.args);
+                            return HirExpr::new(
+                                HirExprKind::Field {
+                                    base: Box::new(base),
+                                    index,
+                                    name: field.name.clone(),
+                                },
+                                field.ty.substitute(&subst),
+                                span,
+                            );
+                        }
+                    }
+                }
+            }
+            self.error("T022", format!("unknown value `{name}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        }
+
+        // Enum unit variant.
+        if let Some((enum_ty, variant)) = self.resolve_enum_variant(path, type_args, expected, span)
+        {
+            if !variant.fields.is_empty() {
+                self.error(
+                    "T023",
+                    format!(
+                        "enum variant `{}` has {} field(s); call it with arguments",
+                        variant.name,
+                        variant.fields.len()
+                    ),
+                    span,
+                );
+            }
+            return HirExpr::new(
+                HirExprKind::EnumCtor {
+                    enum_id: enum_id(&enum_ty),
+                    variant: variant_index(&self.ctx.hir, &enum_ty, &variant.name),
+                    fields: Vec::new(),
+                },
+                enum_ty,
+                span,
+            );
+        }
+
+        // Qualified constant or function.
+        if let Some((target_module, name, public)) = self
+            .ctx
+            .resolve_qualified_symbol(self.module(), &path.segments)
+        {
+            if !public && target_module != self.module() {
+                self.error(
+                    "T024",
+                    format!(
+                        "`{}` is private to module `{target_module}`",
+                        path.display()
+                    ),
+                    span,
+                );
+            }
+            let const_id = format!("{target_module}::{name}");
+            if let Some(constant) = self.ctx.hir.consts.get(&const_id).cloned() {
+                return HirExpr::new(
+                    HirExprKind::Const(constant.id.clone()),
+                    constant.ty.clone(),
+                    span,
+                );
+            }
+            if let Some(id) = self.lookup_function_in_module(&target_module, &name) {
+                return self.function_value(&id, type_args, expected, span);
+            }
+        }
+
+        self.error("T025", format!("unknown value `{}`", path.display()), span);
+        HirExpr::new(HirExprKind::Unit, Ty::Error, span)
+    }
+
+    fn lookup_const_current(&self, name: &str) -> Option<&HirConst> {
+        let id = format!("{}::{name}", self.module());
+        self.ctx.hir.consts.get(&id)
+    }
+
+    fn lookup_function_in_module(&self, module: &str, name: &str) -> Option<FunctionId> {
+        self.ctx
+            .module_functions
+            .get(&(module.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    fn lookup_function_id(&self, path: &Path) -> Option<FunctionId> {
+        if path.segments.len() == 1 {
+            return self.lookup_function_in_module(self.module(), path.last());
+        }
+        let (module, name, public) = self
+            .ctx
+            .resolve_qualified_symbol(self.module(), &path.segments)?;
+        if !public && module != self.module() {
+            return None;
+        }
+        self.lookup_function_in_module(&module, &name)
+    }
+
+    fn function_value(
+        &mut self,
+        id: &FunctionId,
+        type_args: &[Type],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let Some(function) = self.ctx.hir.functions.get(id).cloned() else {
+            self.error("T026", format!("unknown function `{id}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let explicit = type_args
+            .iter()
+            .map(|ty| self.resolve_type_ast(ty))
+            .collect::<Vec<_>>();
+        let type_generics = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .collect::<Vec<_>>();
+        if !explicit.is_empty() && explicit.len() != type_generics.len() {
+            self.error(
+                "T027",
+                format!(
+                    "function `{}` expects {} type argument(s), found {}",
+                    function.name,
+                    type_generics.len(),
+                    explicit.len()
+                ),
+                span,
+            );
+        }
+        if !function.generics.is_empty() && explicit.is_empty() {
+            self.error(
+                "T028",
+                format!(
+                    "generic function `{}` cannot be used as a value without type arguments",
+                    function.name
+                ),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        }
+        let mut subst = Subst::default();
+        for (generic, ty) in type_generics.iter().zip(explicit.iter()) {
+            subst.types.insert(generic.name.clone(), ty.clone());
+        }
+        for generic in &function.generics {
+            if let GenericKind::Type = generic.kind {
+                if !subst.types.contains_key(&generic.name) {
+                    let var = self.inference.fresh();
+                    subst.types.insert(generic.name.clone(), var);
+                }
+            }
+        }
+        let params = function
+            .params
+            .iter()
+            .map(|param| param.ty.substitute(&subst))
+            .collect::<Vec<_>>();
+        let ret = function.ret.substitute(&subst);
+        let ret = if function.is_async {
+            Ty::Task(Box::new(ret))
+        } else {
+            ret
+        };
+        let ty = Ty::Fn {
+            params,
+            ret: Box::new(ret),
+        };
+        if let Some(expected) = expected {
+            self.unify(expected, &ty, span);
+        }
+        HirExpr::new(
+            HirExprKind::FnRef {
+                function: id.clone(),
+                type_args: explicit,
+                const_args: Vec::new(),
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        path: &Path,
+        type_args: &[Type],
+        fields: &[FieldInit],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        // A struct-shaped enum payload uses `Enum.Variant { field: value }`.
+        if path.segments.len() >= 2 {
+            if let Some((enum_ty, variant, subst)) =
+                self.resolve_enum_variant_struct(path, expected, span)
+            {
+                let mut provided = BTreeMap::new();
+                for field in fields {
+                    if provided.insert(field.name.clone(), field).is_some() {
+                        self.error(
+                            "T029",
+                            format!("duplicate field `{}` in enum variant", field.name),
+                            field.span,
+                        );
+                    }
+                }
+                let mut values = Vec::new();
+                for field_def in &variant.fields {
+                    let Some(init) = provided.remove(&field_def.name) else {
+                        self.error(
+                            "T030",
+                            format!("missing field `{}` in enum variant literal", field_def.name),
+                            span,
+                        );
+                        continue;
+                    };
+                    let expected_field = field_def.ty.substitute(&subst);
+                    values.push(self.check_expr(&init.value, Some(&expected_field)));
+                }
+                for (name, init) in provided {
+                    self.error("T031", format!("unknown field `{name}`"), init.span);
+                }
+                let variant_index = variant_index(&self.ctx.hir, &enum_ty, &variant.name);
+                return HirExpr::new(
+                    HirExprKind::EnumCtor {
+                        enum_id: enum_id(&enum_ty),
+                        variant: variant_index,
+                        fields: values,
+                    },
+                    enum_ty,
+                    span,
+                );
+            }
+        }
+
+        let Some((struct_id, struct_ty, subst)) =
+            self.resolve_struct_literal(path, type_args, expected, span)
+        else {
+            self.error("T032", format!("unknown struct `{}`", path.display()), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let Some(struct_def) = self.ctx.hir.structs.get(&struct_id).cloned() else {
+            self.error("T033", format!("unknown struct `{}`", path.display()), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let mut provided = BTreeMap::new();
+        for field in fields {
+            if provided.insert(field.name.clone(), field).is_some() {
+                self.error(
+                    "T034",
+                    format!("duplicate field `{}`", field.name),
+                    field.span,
+                );
+            }
+        }
+        let mut values = Vec::new();
+        for field_def in &struct_def.fields {
+            let Some(init) = provided.remove(&field_def.name) else {
+                self.error(
+                    "T035",
+                    format!(
+                        "missing field `{}` when constructing `{}`",
+                        field_def.name, struct_def.name
+                    ),
+                    span,
+                );
+                continue;
+            };
+            let expected_field = field_def.ty.substitute(&subst);
+            values.push(self.check_expr(&init.value, Some(&expected_field)));
+        }
+        for (name, init) in provided {
+            self.error("T036", format!("unknown field `{name}`"), init.span);
+        }
+        let struct_ty = self.resolve_ty(&struct_ty);
+        if struct_ty.contains_infer() {
+            self.error(
+                "T037",
+                format!(
+                    "cannot infer the type arguments of `{}`; add an annotation",
+                    struct_def.name
+                ),
+                span,
+            );
+        }
+        HirExpr::new(
+            HirExprKind::StructLit {
+                struct_id,
+                fields: values,
+            },
+            struct_ty,
+            span,
+        )
+    }
+
+    fn resolve_struct_literal(
+        &mut self,
+        path: &Path,
+        type_args: &[Type],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<(StructId, Ty, Subst)> {
+        let (module, name, public) = self.resolve_symbol_path(path)?;
+        if !public && module != self.module() {
+            self.error("T038", format!("`{}` is private", path.display()), span);
+        }
+        let struct_id = format!("{module}::{name}");
+        let struct_def = self.ctx.hir.structs.get(&struct_id)?.clone();
+        let args = if !type_args.is_empty() {
+            type_args
+                .iter()
+                .map(|ty| self.resolve_type_ast(ty))
+                .collect::<Vec<_>>()
+        } else if let Some(Ty::Struct(expected_path)) = expected.map(|ty| self.resolve_ty(ty)) {
+            if expected_path.module == module && expected_path.name == name {
+                expected_path.args
+            } else {
+                self.fresh_type_args(&struct_def.generics)
+            }
+        } else {
+            self.fresh_type_args(&struct_def.generics)
+        };
+        if args.len() != struct_def.generics.len() {
+            self.error(
+                "T115",
+                format!(
+                    "struct `{name}` expects {} type argument(s), found {}",
+                    struct_def.generics.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let subst = type_args_subst(&struct_def.generics, &args);
+        Some((
+            struct_id,
+            Ty::Struct(TypePath { module, name, args }),
+            subst,
+        ))
+    }
+
+    fn resolve_enum_variant_struct(
+        &mut self,
+        path: &Path,
+        expected: Option<&Ty>,
+        _span: Span,
+    ) -> Option<(Ty, HirVariant, Subst)> {
+        let (enum_ty, variant) = self.resolve_enum_variant(path, &[], expected, Span::empty(0))?;
+        if variant.fields.is_empty() {
+            return None;
+        }
+        let Ty::Enum(enum_path) = &enum_ty else {
+            return None;
+        };
+        let enum_def = self
+            .ctx
+            .hir
+            .enums
+            .get(&format!("{}::{}", enum_path.module, enum_path.name))?
+            .clone();
+        let subst = type_args_subst(&enum_def.generics, &enum_path.args);
+        Some((enum_ty, variant, subst))
+    }
+
+    fn resolve_enum_variant(
+        &mut self,
+        path: &Path,
+        type_args: &[Type],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<(Ty, HirVariant)> {
+        if path.segments.len() < 2 {
+            return None;
+        }
+        let (type_segments, variant_name) = path.segments.split_at(path.segments.len() - 1);
+        let (module, name, public) = self.resolve_symbol_path_segments(type_segments)?;
+        if !public && module != self.module() {
+            self.error(
+                "T039",
+                format!("enum `{}` is private", path.display()),
+                span,
+            );
+        }
+        let enum_id = format!("{module}::{name}");
+        let enum_def = self.ctx.hir.enums.get(&enum_id)?.clone();
+        let variant_index = enum_def
+            .variants
+            .iter()
+            .position(|variant| variant.name == variant_name[0])?;
+        let mut args = if !type_args.is_empty() {
+            type_args
+                .iter()
+                .map(|ty| self.resolve_type_ast(ty))
+                .collect::<Vec<_>>()
+        } else if let Some(Ty::Enum(expected_path)) = expected.map(|ty| self.resolve_ty(ty)) {
+            if expected_path.module == module && expected_path.name == name {
+                expected_path.args
+            } else {
+                self.fresh_type_args(&enum_def.generics)
+            }
+        } else {
+            self.fresh_type_args(&enum_def.generics)
+        };
+        if args.len() != enum_def.generics.len() {
+            self.error(
+                "T040",
+                format!(
+                    "enum `{name}` expects {} type argument(s), found {}",
+                    enum_def.generics.len(),
+                    args.len()
+                ),
+                span,
+            );
+            args = self.fresh_type_args(&enum_def.generics);
+        }
+        Some((
+            Ty::Enum(TypePath { module, name, args }),
+            enum_def.variants[variant_index].clone(),
+        ))
+    }
+
+    fn resolve_symbol_path(&mut self, path: &Path) -> Option<(String, String, bool)> {
+        self.resolve_symbol_path_segments(&path.segments)
+    }
+
+    fn resolve_symbol_path_segments(
+        &mut self,
+        segments: &[String],
+    ) -> Option<(String, String, bool)> {
+        if segments.len() == 1 {
+            let name = &segments[0];
+            let module = self.module().to_string();
+            let exists = self
+                .ctx
+                .hir
+                .structs
+                .contains_key(&format!("{module}::{name}"))
+                || self
+                    .ctx
+                    .hir
+                    .enums
+                    .contains_key(&format!("{module}::{name}"))
+                || self
+                    .ctx
+                    .hir
+                    .consts
+                    .contains_key(&format!("{module}::{name}"))
+                || self
+                    .ctx
+                    .module_functions
+                    .contains_key(&(module.clone(), name.clone()));
+            if exists {
+                return Some((module, name.clone(), true));
+            }
+            if let Some((target, public)) = self.ctx.resolve_imported_type(self.module(), name) {
+                return Some((target, name.clone(), public));
+            }
+        }
+        self.ctx.resolve_qualified_symbol(self.module(), segments)
+    }
+
+    fn fresh_type_args(&mut self, generics: &[GenericInfo]) -> Vec<Ty> {
+        generics
+            .iter()
+            .filter_map(|generic| match generic.kind {
+                GenericKind::Type => Some(self.inference.fresh()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn check_field(&mut self, mut base: HirExpr, name: &str, span: Span) -> HirExpr {
+        // Auto-deref references, and raw pointers in unsafe context.
+        loop {
+            let ty = self.resolve_ty(&base.ty);
+            match ty {
+                Ty::Ref { inner, .. } => {
+                    base = HirExpr::new(HirExprKind::Deref(Box::new(base)), *inner, span);
+                }
+                Ty::Ptr(inner) => {
+                    if self.unsafe_depth == 0 {
+                        self.error(
+                            "T041",
+                            "dereferencing a raw pointer requires `unsafe`",
+                            span,
+                        );
+                    }
+                    base = HirExpr::new(HirExprKind::Deref(Box::new(base)), *inner, span);
+                }
+                _ => break,
+            }
+        }
+        let ty = self.resolve_ty(&base.ty);
+        let Ty::Struct(path) = &ty else {
+            self.error("T042", format!("type `{ty}` has no field `{name}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let struct_id = format!("{}::{}", path.module, path.name);
+        let Some(struct_def) = self.ctx.hir.structs.get(&struct_id) else {
+            self.error("T043", format!("unknown struct `{struct_id}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let Some((index, field)) = struct_def
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name == name)
+        else {
+            self.error(
+                "T044",
+                format!("struct `{}` has no field `{name}`", struct_def.name),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let field = field.clone();
+        let subst = type_args_subst(&struct_def.generics, &path.args);
+        let field_ty = field.ty.substitute(&subst);
+        HirExpr::new(
+            HirExprKind::Field {
+                base: Box::new(base),
+                index,
+                name: name.to_string(),
+            },
+            field_ty,
+            span,
+        )
+    }
+
+    fn check_index(&mut self, mut base: HirExpr, index: &Expr, span: Span) -> HirExpr {
+        loop {
+            let ty = self.resolve_ty(&base.ty);
+            match ty {
+                Ty::Ref { inner, .. } => {
+                    base = HirExpr::new(HirExprKind::Deref(Box::new(base)), *inner, span);
+                }
+                Ty::Ptr(inner) => {
+                    if self.unsafe_depth == 0 {
+                        self.error(
+                            "T045",
+                            "dereferencing a raw pointer requires `unsafe`",
+                            span,
+                        );
+                    }
+                    base = HirExpr::new(HirExprKind::Deref(Box::new(base)), *inner, span);
+                }
+                _ => break,
+            }
+        }
+        let ty = self.resolve_ty(&base.ty);
+        let element = match &ty {
+            Ty::Array(element, _) => (**element).clone(),
+            Ty::Slice(element) => (**element).clone(),
+            Ty::String => Ty::U8,
+            Ty::Error => Ty::Error,
+            other => {
+                self.error("T046", format!("type `{other}` cannot be indexed"), span);
+                Ty::Error
+            }
+        };
+        let index_hir = self.check_expr(index, None);
+        let _ = self.expect_integer(index_hir.ty.clone(), index.span);
+        HirExpr::new(
+            HirExprKind::Index {
+                base: Box::new(base),
+                index: Box::new(index_hir),
+            },
+            element,
+            span,
+        )
+    }
+
+    fn check_array(
+        &mut self,
+        values: &[Expr],
+        element_expected: Option<Ty>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let (element_ty, length) = match expected.map(|ty| self.resolve_ty(ty)) {
+            Some(Ty::Array(element, length)) => (Some((*element).clone()), Some(length)),
+            Some(Ty::Slice(element)) => (Some((*element).clone()), None),
+            Some(Ty::Infer(_)) | None => (element_expected, None),
+            Some(_) => (element_expected, None),
+        };
+        if values.is_empty() {
+            let element = element_ty.unwrap_or(Ty::Error);
+            if element.is_error() {
+                self.error(
+                    "T047",
+                    "cannot infer the element type of an empty array",
+                    span,
+                );
+            }
+            return HirExpr::new(
+                HirExprKind::Array(Vec::new()),
+                Ty::Array(Box::new(element), ArraySize::Const(0)),
+                span,
+            );
+        }
+        let mut hir_values = Vec::new();
+        let mut actual_element = element_ty.clone();
+        for value in values {
+            let hir = if let Some(element) = &actual_element {
+                self.check_expr(value, Some(element))
+            } else {
+                self.check_expr(value, None)
+            };
+            if actual_element.is_none() {
+                actual_element = Some(self.resolve_ty(&hir.ty));
+            } else if let Some(element) = &actual_element {
+                self.unify(element, &hir.ty, value.span);
+            }
+            hir_values.push(hir);
+        }
+        let element = self.resolve_ty(&actual_element.unwrap_or(Ty::Error));
+        if let Some(ArraySize::Const(expected)) = &length {
+            if *expected as usize != hir_values.len() {
+                self.error(
+                    "T118",
+                    format!(
+                        "array literal has {} element(s), but the type expects {}",
+                        hir_values.len(),
+                        expected
+                    ),
+                    span,
+                );
+            }
+        }
+        let length = length.unwrap_or(ArraySize::Const(hir_values.len() as u64));
+        HirExpr::new(
+            HirExprKind::Array(hir_values),
+            Ty::Array(Box::new(element), length),
+            span,
+        )
+    }
+
+    fn check_repeat_array(
+        &mut self,
+        value: &Expr,
+        count: &Expr,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let count_value = self.eval_const_usize(count);
+        let element_expected = match expected.map(|ty| self.resolve_ty(ty)) {
+            Some(Ty::Array(element, _)) => Some(*element),
+            Some(Ty::Infer(_)) | None => None,
+            _ => None,
+        };
+        let value_hir = if let Some(element) = &element_expected {
+            self.check_expr(value, Some(element))
+        } else {
+            self.check_expr(value, None)
+        };
+        let element = self.resolve_ty(&self.resolve_ty(&value_hir.ty));
+        let count = count_value.unwrap_or_else(|| {
+            self.error(
+                "T048",
+                "array repeat count must be a constant integer",
+                count.span,
+            );
+            0
+        });
+        HirExpr::new(
+            HirExprKind::Array(vec![value_hir; count as usize]),
+            Ty::Array(Box::new(element), ArraySize::Const(count)),
+            span,
+        )
+    }
+
+    fn eval_const_usize(&mut self, expr: &Expr) -> Option<u64> {
+        let module = self.module().to_string();
+        match crate::checker::eval_const_int(self.ctx, &module, expr) {
+            Some(value) if value >= 0 && value <= u64::MAX as i128 => Some(value as u64),
+            _ => None,
+        }
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        expr: &Expr,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        match op {
+            UnaryOp::Neg => {
+                // Special-case negative literals so the minimum signed value is
+                // representable.
+                if let ExprKind::Int { value, suffix } = &expr.kind {
+                    let ty = if let Some(suffix) = suffix {
+                        int_suffix_ty(suffix).unwrap_or(Ty::Error)
+                    } else {
+                        match expected.map(|ty| self.resolve_ty(ty)) {
+                            Some(ty) if ty.is_integer() => ty,
+                            _ => default_int_ty(*value),
+                        }
+                    };
+                    if !fits_neg_integer(*value, &ty) {
+                        self.error(
+                            "T049",
+                            format!("integer literal `-{value}` does not fit in `{ty}`"),
+                            span,
+                        );
+                    }
+                    let inner =
+                        HirExpr::new(HirExprKind::Int { value: *value }, ty.clone(), expr.span);
+                    return HirExpr::new(
+                        HirExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(inner),
+                        },
+                        ty,
+                        span,
+                    );
+                }
+                let value = self.check_expr(expr, expected);
+                let ty = self.resolve_ty(&value.ty);
+                if !ty.is_numeric() && !ty.is_error() && !matches!(ty, Ty::Infer(_)) {
+                    self.error("T050", format!("cannot negate `{ty}`"), span);
+                }
+                HirExpr::new(
+                    HirExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            UnaryOp::Not => {
+                let value = self.check_expr(expr, None);
+                let ty = self.resolve_ty(&value.ty);
+                if !matches!(ty, Ty::Bool) && !ty.is_integer() && !ty.is_error() {
+                    self.error("T051", format!("cannot apply `!` to `{ty}`"), span);
+                }
+                HirExpr::new(
+                    HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            UnaryOp::Deref => {
+                let value = self.check_expr(expr, None);
+                let ty = self.resolve_ty(&value.ty);
+                let inner = match ty {
+                    Ty::Ref { inner, .. } => *inner,
+                    Ty::Ptr(inner) => {
+                        if self.unsafe_depth == 0 {
+                            self.error(
+                                "T052",
+                                "dereferencing a raw pointer requires `unsafe`",
+                                span,
+                            );
+                        }
+                        *inner
+                    }
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error("T053", format!("cannot dereference `{other}`"), span);
+                        Ty::Error
+                    }
+                };
+                HirExpr::new(HirExprKind::Deref(Box::new(value)), inner, span)
+            }
+            UnaryOp::Ref | UnaryOp::RefMut => {
+                let expected_inner = match expected.map(|ty| self.resolve_ty(ty)) {
+                    Some(Ty::Ref { inner, .. }) => Some(*inner),
+                    _ => None,
+                };
+                let value = if let Some(inner) = &expected_inner {
+                    self.check_expr(expr, Some(inner))
+                } else {
+                    self.check_expr(expr, None)
+                };
+                let mutable = op == UnaryOp::RefMut;
+                let ty = Ty::Ref {
+                    mutable,
+                    inner: Box::new(value.ty.clone()),
+                };
+                HirExpr::new(
+                    HirExprKind::Borrow {
+                        mutable,
+                        expr: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
+        }
+    }
+
+    fn check_binary(&mut self, op: BinaryOp, lhs: &Expr, rhs: &Expr, span: Span) -> HirExpr {
+        let (left, right) = if is_unsuffixed_numeric(lhs) && !is_unsuffixed_numeric(rhs) {
+            let right = self.check_expr(rhs, None);
+            let right_ty = self.resolve_ty(&right.ty);
+            let left = if right_ty.is_numeric() {
+                self.check_expr(lhs, Some(&right_ty))
+            } else {
+                self.check_expr(lhs, None)
+            };
+            (left, right)
+        } else {
+            let left = self.check_expr(lhs, None);
+            let left_ty = self.resolve_ty(&left.ty);
+            let right = if matches!(op, BinaryOp::And | BinaryOp::Or) || left_ty == Ty::Bool {
+                self.check_expr(rhs, Some(&Ty::Bool))
+            } else if left_ty.is_numeric() || left_ty.is_integer() {
+                self.check_expr(rhs, Some(&left_ty))
+            } else {
+                self.check_expr(rhs, None)
+            };
+            (left, right)
+        };
+        let left_ty = self.resolve_ty(&left.ty);
+        let right_ty = self.resolve_ty(&right.ty);
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                if !left_ty.is_numeric() && !matches!(left_ty, Ty::Error | Ty::Infer(_)) {
+                    self.error(
+                        "T054",
+                        format!(
+                            "operator `{}` cannot be applied to `{left_ty}`",
+                            binary_op_name(op)
+                        ),
+                        span,
+                    );
+                }
+                self.unify(&left_ty, &right_ty, span);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    self.resolve_ty(&left_ty),
+                    span,
+                )
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                if !types_comparable(&left_ty) && !matches!(left_ty, Ty::Error | Ty::Infer(_)) {
+                    self.error(
+                        "T055",
+                        format!("type `{left_ty}` cannot be compared with `==`"),
+                        span,
+                    );
+                }
+                self.unify(&left_ty, &right_ty, span);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if !left_ty.is_numeric()
+                    && !matches!(left_ty, Ty::Char)
+                    && !matches!(left_ty, Ty::String)
+                    && !matches!(left_ty, Ty::Error | Ty::Infer(_))
+                {
+                    self.error("T056", format!("type `{left_ty}` cannot be ordered"), span);
+                }
+                self.unify(&left_ty, &right_ty, span);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                let left = self.expect_bool(left, lhs.span);
+                let right = self.expect_bool(right, rhs.span);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let left_ty = self.expect_integer(left.ty.clone(), lhs.span);
+                let right_ty = self.expect_integer(right.ty.clone(), rhs.span);
+                self.unify(&left_ty, &right_ty, span);
+                let result_ty = self.resolve_ty(&left_ty);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    result_ty,
+                    span,
+                )
+            }
+            BinaryOp::Shl | BinaryOp::Shr => {
+                let left_ty = self.expect_integer(left.ty.clone(), lhs.span);
+                let _right_ty = self.expect_integer(right.ty.clone(), rhs.span);
+                let result_ty = self.resolve_ty(&left_ty);
+                HirExpr::new(
+                    HirExprKind::Binary {
+                        op,
+                        lhs: Box::new(left),
+                        rhs: Box::new(right),
+                    },
+                    result_ty,
+                    span,
+                )
+            }
+        }
+    }
+
+    fn check_assign(&mut self, op: AssignOp, target: &Expr, value: &Expr, span: Span) -> HirExpr {
+        let (place, target_ty) = self.check_place(target);
+        if op == AssignOp::Assign {
+            let value = self.check_expr(value, Some(&target_ty));
+            HirExpr::new(
+                HirExprKind::Assign {
+                    target: place,
+                    op,
+                    value: Box::new(value),
+                },
+                Ty::Void,
+                span,
+            )
+        } else {
+            let binary = match op {
+                AssignOp::Add => BinaryOp::Add,
+                AssignOp::Sub => BinaryOp::Sub,
+                AssignOp::Mul => BinaryOp::Mul,
+                AssignOp::Div => BinaryOp::Div,
+                AssignOp::Rem => BinaryOp::Rem,
+                AssignOp::BitAnd => BinaryOp::BitAnd,
+                AssignOp::BitOr => BinaryOp::BitOr,
+                AssignOp::BitXor => BinaryOp::BitXor,
+                AssignOp::Shl => BinaryOp::Shl,
+                AssignOp::Shr => BinaryOp::Shr,
+                AssignOp::Assign => unreachable!(),
+            };
+            let value = self.check_expr(value, Some(&target_ty));
+            let _ = binary;
+            if !target_ty.is_numeric()
+                && !target_ty.is_integer()
+                && !target_ty.is_error()
+                && !matches!(target_ty, Ty::Infer(_))
+            {
+                self.error(
+                    "T057",
+                    format!("compound assignment requires a numeric target, found `{target_ty}`"),
+                    span,
+                );
+            }
+            self.unify(&target_ty, &value.ty, span);
+            HirExpr::new(
+                HirExprKind::Assign {
+                    target: place,
+                    op,
+                    value: Box::new(value),
+                },
+                Ty::Void,
+                span,
+            )
+        }
+    }
+
+    fn check_place(&mut self, expr: &Expr) -> (HirPlace, Ty) {
+        match &expr.kind {
+            ExprKind::Name { path, .. } if path.segments.len() == 1 => {
+                let name = path.last();
+                if let Some(local) = self.lookup_local(name) {
+                    if local.auto_deref {
+                        (
+                            HirPlace::Deref(Box::new(HirExpr::new(
+                                HirExprKind::Local(local.id),
+                                Ty::Ref {
+                                    mutable: local.mutable,
+                                    inner: Box::new(local.ty.clone()),
+                                },
+                                expr.span,
+                            ))),
+                            local.ty,
+                        )
+                    } else {
+                        (HirPlace::Local(local.id), local.ty)
+                    }
+                } else {
+                    self.error("T058", format!("unknown variable `{name}`"), expr.span);
+                    (HirPlace::Local(self.fresh_local()), Ty::Error)
+                }
+            }
+            ExprKind::Name { path, .. } if path.segments.len() > 1 => {
+                let name = &path.segments[0];
+                if let Some(local) = self.lookup_local(name) {
+                    let mut base = if local.auto_deref {
+                        HirExpr::new(
+                            HirExprKind::Deref(Box::new(HirExpr::new(
+                                HirExprKind::Local(local.id),
+                                Ty::Ref {
+                                    mutable: local.mutable,
+                                    inner: Box::new(local.ty.clone()),
+                                },
+                                expr.span,
+                            ))),
+                            local.ty.clone(),
+                            expr.span,
+                        )
+                    } else {
+                        HirExpr::new(HirExprKind::Local(local.id), local.ty.clone(), expr.span)
+                    };
+                    for segment in &path.segments[1..] {
+                        base = self.check_field(base, segment, expr.span);
+                    }
+                    let ty = base.ty.clone();
+                    match base.kind {
+                        HirExprKind::Field { base, index, .. } => {
+                            let (place, _) = self.expr_to_place(*base, expr.span);
+                            (
+                                HirPlace::Field {
+                                    base: Box::new(place),
+                                    index,
+                                },
+                                ty,
+                            )
+                        }
+                        _ => {
+                            self.error("T059", "expression is not assignable", expr.span);
+                            (HirPlace::Local(self.fresh_local()), ty)
+                        }
+                    }
+                } else {
+                    self.error("T060", "expression is not assignable", expr.span);
+                    (HirPlace::Local(self.fresh_local()), Ty::Error)
+                }
+            }
+            ExprKind::Field { base, name } => {
+                let base_expr = self.check_expr(base, None);
+                let field = self.check_field(base_expr, name, expr.span);
+                let ty = field.ty.clone();
+                let (place, _) = self.expr_to_place(field, expr.span);
+                (place, ty)
+            }
+            ExprKind::Index { base, index } => {
+                let base_expr = self.check_expr(base, None);
+                let indexed = self.check_index(base_expr, index, expr.span);
+                let ty = indexed.ty.clone();
+                let (place, _) = self.expr_to_place(indexed, expr.span);
+                (place, ty)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr,
+            } => {
+                let inner = self.check_expr(expr, None);
+                let ty = match self.resolve_ty(&inner.ty) {
+                    Ty::Ref { inner, .. } => *inner,
+                    Ty::Ptr(inner) => {
+                        if self.unsafe_depth == 0 {
+                            self.error(
+                                "T061",
+                                "dereferencing a raw pointer requires `unsafe`",
+                                expr.span,
+                            );
+                        }
+                        *inner
+                    }
+                    other => {
+                        self.error("T062", format!("cannot dereference `{other}`"), expr.span);
+                        Ty::Error
+                    }
+                };
+                (HirPlace::Deref(Box::new(inner)), ty)
+            }
+            _ => {
+                self.error("T063", "expression is not assignable", expr.span);
+                (HirPlace::Local(self.fresh_local()), Ty::Error)
+            }
+        }
+    }
+
+    fn expr_to_place(&mut self, expr: HirExpr, span: Span) -> (HirPlace, Ty) {
+        let ty = expr.ty.clone();
+        match expr.kind {
+            HirExprKind::Local(slot) => (HirPlace::Local(slot), ty),
+            HirExprKind::Field { base, index, .. } => {
+                let (base, _) = self.expr_to_place(*base, span);
+                (
+                    HirPlace::Field {
+                        base: Box::new(base),
+                        index,
+                    },
+                    ty,
+                )
+            }
+            HirExprKind::Index { base, index } => {
+                let (base, _) = self.expr_to_place(*base, span);
+                (
+                    HirPlace::Index {
+                        base: Box::new(base),
+                        index,
+                    },
+                    ty,
+                )
+            }
+            HirExprKind::Deref(inner) => (HirPlace::Deref(inner), ty),
+            _ => {
+                self.error("T064", "expression is not a place", span);
+                (HirPlace::Local(self.fresh_local()), ty)
+            }
+        }
+    }
+
+    fn check_cast(&mut self, value: HirExpr, target: Ty, span: Span) -> HirExpr {
+        let source = self.resolve_ty(&value.ty);
+        let target = self.resolve_ty(&target);
+        let allowed = source == target
+            || source.is_error()
+            || target.is_error()
+            || (source.is_numeric() && target.is_numeric())
+            || (source.is_integer() && target.is_integer())
+            || matches!((&source, &target), (Ty::Char, t) if t.is_integer())
+            || matches!((&source, &target), (s, Ty::Char) if s.is_integer())
+            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Ptr(p)) if self.resolve_ty(inner) == self.resolve_ty(p))
+            || matches!((&source, &target), (Ty::Ptr(p), Ty::Ref { inner, .. }) if self.resolve_ty(p) == self.resolve_ty(inner))
+            || matches!((&source, &target), (Ty::Ptr(_), Ty::Ptr(_)))
+            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Slice(_)) if matches!(inner.as_ref(), Ty::Array(..)))
+            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Ref { inner: t_inner, .. }) if matches!(inner.as_ref(), Ty::Array(..)) && matches!(t_inner.as_ref(), Ty::Slice(_)))
+            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Dyn(_)) if !matches!(inner.as_ref(), Ty::Dyn(_)));
+        if !allowed {
+            self.error(
+                "T065",
+                format!("cannot cast `{source}` to `{target}`"),
+                span,
+            );
+        }
+        HirExpr::new(
+            HirExprKind::Cast {
+                expr: Box::new(value),
+            },
+            target,
+            span,
+        )
+    }
+
+    fn check_if(
+        &mut self,
+        condition: &Expr,
+        then_block: &Block,
+        else_branch: Option<&Expr>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let condition = self.check_expr(condition, Some(&Ty::Bool));
+        let condition_span = condition.span;
+        let condition = self.expect_bool(condition, condition_span);
+        let then_hir = self.check_block(then_block, expected);
+        let then_ty = if let Some(tail) = &then_hir.tail {
+            tail.ty.clone()
+        } else if block_always_returns(&then_hir) {
+            Ty::Never
+        } else {
+            Ty::Void
+        };
+        let (else_ty, else_hir) = match else_branch {
+            Some(expr) => {
+                let hir = if let Some(expected) = expected {
+                    self.check_expr(expr, Some(expected))
+                } else {
+                    self.check_expr(expr, None)
+                };
+                let ty = hir.ty.clone();
+                (ty, Some(Box::new(hir)))
+            }
+            None => (Ty::Void, None),
+        };
+        let mut result_ty = then_ty;
+        self.unify(&result_ty, &else_ty, span);
+        result_ty = self.resolve_ty(&result_ty);
+        if matches!(result_ty, Ty::Never) {
+            result_ty = Ty::Void;
+        }
+        if else_branch.is_none() && !matches!(result_ty, Ty::Void | Ty::Never | Ty::Error) {
+            self.error(
+                "T066",
+                "an `if` expression without `else` must have type `void`",
+                span,
+            );
+        }
+        HirExpr::new(
+            HirExprKind::If {
+                condition: Box::new(condition),
+                then_block: then_hir,
+                else_branch: else_hir,
+            },
+            result_ty,
+            span,
+        )
+    }
+
+    fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let scrutinee_hir = self.check_expr(scrutinee, None);
+        let scrutinee_ty = self.resolve_ty(&scrutinee_hir.ty);
+        let mut result_ty = expected.cloned().unwrap_or_else(|| self.inference.fresh());
+        let mut hir_arms = Vec::new();
+        let mut coverage = Coverage::default();
+        let mut has_catch_all = false;
+        for arm in arms {
+            self.push_scope();
+            let pattern = self.check_pattern(&arm.pattern, &scrutinee_ty);
+            if pattern_is_catch_all(&pattern) {
+                has_catch_all = true;
+            } else {
+                coverage.record(&pattern);
+            }
+            let guard = arm.guard.as_ref().map(|guard| {
+                let hir = self.check_expr(guard, Some(&Ty::Bool));
+                self.expect_bool(hir, guard.span)
+            });
+            let body = if let Some(expected) = expected {
+                self.check_expr(&arm.body, Some(expected))
+            } else {
+                self.check_expr(&arm.body, None)
+            };
+            self.unify(&result_ty, &body.ty, arm.span);
+            self.pop_scope();
+            hir_arms.push(HirArm {
+                pattern,
+                guard,
+                body,
+                span: arm.span,
+            });
+        }
+        result_ty = self.resolve_ty(&result_ty);
+        if !has_catch_all && !is_exhaustive(&scrutinee_ty, &coverage, &self.ctx.hir) {
+            self.error(
+                "T067",
+                format!("non-exhaustive `match` on `{scrutinee_ty}`"),
+                span,
+            );
+        }
+        HirExpr::new(
+            HirExprKind::Match {
+                scrutinee: Box::new(scrutinee_hir),
+                arms: hir_arms,
+            },
+            result_ty,
+            span,
+        )
+    }
+
+    fn check_pattern(&mut self, pattern: &Pattern, expected: &Ty) -> HirPattern {
+        let ty = self.resolve_ty(expected);
+        let kind = match &pattern.kind {
+            PatternKind::Wildcard => HirPatternKind::Wildcard,
+            PatternKind::Binding { name, mutable } => {
+                let slot = self.fresh_local();
+                self.declare_local(LocalInfo {
+                    id: slot,
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    mutable: *mutable,
+                    is_self: false,
+                    auto_deref: false,
+                    span: pattern.span,
+                });
+                HirPatternKind::Binding {
+                    slot,
+                    name: name.clone(),
+                    mutable: *mutable,
+                    by_ref: false,
+                }
+            }
+            PatternKind::Literal(literal) => {
+                let literal_ty = match literal {
+                    LiteralPattern::Int(_) | LiteralPattern::NegativeInt(_) => ty.clone(),
+                    LiteralPattern::Bool(_) => Ty::Bool,
+                    LiteralPattern::Char(_) => Ty::Char,
+                    LiteralPattern::Str(_) => Ty::String,
+                };
+                self.unify(&ty, &literal_ty, pattern.span);
+                HirPatternKind::Literal(literal.clone())
+            }
+            PatternKind::Enum { path, payload } => {
+                let (enum_ty, variant) =
+                    if let Some(found) = self.resolve_enum_variant_path_only(path, &ty) {
+                        found
+                    } else {
+                        self.error(
+                            "T068",
+                            format!("unknown enum variant `{}`", path.display()),
+                            pattern.span,
+                        );
+                        return HirPattern {
+                            kind: HirPatternKind::Wildcard,
+                            ty,
+                            span: pattern.span,
+                        };
+                    };
+                let Ty::Enum(enum_path) = &enum_ty else {
+                    unreachable!()
+                };
+                let enum_def = self
+                    .ctx
+                    .hir
+                    .enums
+                    .get(&format!("{}::{}", enum_path.module, enum_path.name))
+                    .cloned();
+                let subst = enum_def
+                    .as_ref()
+                    .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                    .unwrap_or_default();
+                if payload.len() != variant.fields.len() {
+                    self.error(
+                        "T069",
+                        format!(
+                            "variant `{}` expects {} field(s), found {}",
+                            variant.name,
+                            variant.fields.len(),
+                            payload.len()
+                        ),
+                        pattern.span,
+                    );
+                }
+                self.unify(&ty, &enum_ty, pattern.span);
+                let payload = payload
+                    .iter()
+                    .zip(&variant.fields)
+                    .map(|(pattern, field)| {
+                        let field_ty = field.ty.substitute(&subst);
+                        self.check_pattern(pattern, &field_ty)
+                    })
+                    .collect();
+                HirPatternKind::Enum {
+                    enum_id: enum_id(&enum_ty),
+                    variant: variant_index(&self.ctx.hir, &enum_ty, &variant.name),
+                    payload,
+                }
+            }
+            PatternKind::EnumStruct { path, fields } => {
+                let (enum_ty, variant) =
+                    if let Some(found) = self.resolve_enum_variant_path_only(path, &ty) {
+                        found
+                    } else {
+                        self.error(
+                            "T119",
+                            format!("unknown enum variant `{}`", path.display()),
+                            pattern.span,
+                        );
+                        return HirPattern {
+                            kind: HirPatternKind::Wildcard,
+                            ty,
+                            span: pattern.span,
+                        };
+                    };
+                let Ty::Enum(enum_path) = &enum_ty else {
+                    unreachable!()
+                };
+                let enum_def = self
+                    .ctx
+                    .hir
+                    .enums
+                    .get(&format!("{}::{}", enum_path.module, enum_path.name))
+                    .cloned();
+                let subst = enum_def
+                    .as_ref()
+                    .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                    .unwrap_or_default();
+                let mut provided = BTreeMap::new();
+                for (name, pattern) in fields {
+                    provided.insert(name.clone(), pattern);
+                }
+                let mut payload = Vec::new();
+                for field in &variant.fields {
+                    if let Some(pattern) = provided.remove(&field.name) {
+                        let field_ty = field.ty.substitute(&subst);
+                        payload.push(self.check_pattern(pattern, &field_ty));
+                    } else {
+                        self.error(
+                            "T120",
+                            format!("missing field `{}` in pattern", field.name),
+                            pattern.span,
+                        );
+                        payload.push(HirPattern {
+                            kind: HirPatternKind::Wildcard,
+                            ty: field.ty.substitute(&subst),
+                            span: pattern.span,
+                        });
+                    }
+                }
+                for (name, _) in provided {
+                    self.error(
+                        "T121",
+                        format!("unknown field `{name}` in pattern"),
+                        pattern.span,
+                    );
+                }
+                self.unify(&ty, &enum_ty, pattern.span);
+                HirPatternKind::Enum {
+                    enum_id: enum_id(&enum_ty),
+                    variant: variant_index(&self.ctx.hir, &enum_ty, &variant.name),
+                    payload,
+                }
+            }
+            PatternKind::Or(alternatives) => {
+                if alternatives.iter().any(pattern_binds) {
+                    self.error(
+                        "T122",
+                        "or-patterns with bindings are not supported in v0.1",
+                        pattern.span,
+                    );
+                }
+                let patterns = alternatives
+                    .iter()
+                    .map(|pattern| self.check_pattern(pattern, &ty))
+                    .collect::<Vec<_>>();
+                HirPatternKind::Or(patterns)
+            }
+        };
+        HirPattern {
+            kind,
+            ty,
+            span: pattern.span,
+        }
+    }
+
+    fn resolve_enum_variant_path_only(
+        &mut self,
+        path: &Path,
+        expected: &Ty,
+    ) -> Option<(Ty, HirVariant)> {
+        if path.segments.len() < 2 {
+            return None;
+        }
+        let (type_segments, variant_name) = path.segments.split_at(path.segments.len() - 1);
+        let (module, name, _) = self.resolve_symbol_path_segments(type_segments)?;
+        let enum_id = format!("{module}::{name}");
+        let enum_def = self.ctx.hir.enums.get(&enum_id)?.clone();
+        let variant = enum_def
+            .variants
+            .iter()
+            .find(|variant| variant.name == variant_name[0])?
+            .clone();
+        let args = if let Ty::Enum(path) = expected {
+            if path.module == module && path.name == name {
+                path.args.clone()
+            } else {
+                self.fresh_type_args(&enum_def.generics)
+            }
+        } else {
+            self.fresh_type_args(&enum_def.generics)
+        };
+        Some((Ty::Enum(TypePath { module, name, args }), variant))
+    }
+
+    fn check_closure(
+        &mut self,
+        params: &[Param],
+        ret: Option<&Type>,
+        captures: &[Capture],
+        body: &Block,
+        is_async: bool,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        if is_async {
+            self.error(
+                "T070",
+                "async closures are not supported yet; declare a named async function",
+                span,
+            );
+        }
+        let mut capture_slots = Vec::new();
+        let mut capture_inits = Vec::new();
+        let mut seen = BTreeSet::new();
+        for capture in captures {
+            if !seen.insert(capture.name.clone()) {
+                self.error(
+                    "T071",
+                    format!("duplicate capture `{}`", capture.name),
+                    capture.span,
+                );
+                continue;
+            }
+            let Some(local) = self.lookup_local(&capture.name) else {
+                self.error(
+                    "T072",
+                    format!("cannot capture unknown variable `{}`", capture.name),
+                    capture.span,
+                );
+                continue;
+            };
+            let slot = self.next_closure_capture_slot(&capture_slots);
+            let (stored_ty, source) = if capture.by_ref {
+                let ref_ty = Ty::Ref {
+                    mutable: capture.mutable,
+                    inner: Box::new(local.ty.clone()),
+                };
+                (
+                    ref_ty.clone(),
+                    HirExpr::new(
+                        HirExprKind::Borrow {
+                            mutable: capture.mutable,
+                            expr: Box::new(HirExpr::new(
+                                HirExprKind::Local(local.id),
+                                local.ty.clone(),
+                                capture.span,
+                            )),
+                        },
+                        ref_ty,
+                        capture.span,
+                    ),
+                )
+            } else {
+                (
+                    local.ty.clone(),
+                    HirExpr::new(HirExprKind::Local(local.id), local.ty.clone(), capture.span),
+                )
+            };
+            capture_slots.push(HirCaptureSlot {
+                slot,
+                name: capture.name.clone(),
+                ty: stored_ty,
+                by_ref: capture.by_ref,
+                mutable: capture.mutable,
+            });
+            capture_inits.push(HirCaptureInit {
+                source,
+                by_ref: capture.by_ref,
+                mutable: capture.mutable,
+            });
+        }
+
+        // Resolve the parameter types in the enclosing generic context.
+        let mut param_types = Vec::new();
+        for param in params {
+            param_types.push(self.resolve_type_ast(&param.ty));
+        }
+        if let Some(expected) = expected.map(|ty| self.resolve_ty(ty)) {
+            if let Ty::Fn {
+                params: expected_params,
+                ret: _expected_ret,
+            }
+            | Ty::Closure {
+                params: expected_params,
+                ret: _expected_ret,
+            } = expected
+            {
+                if expected_params.len() == param_types.len() {
+                    for (param, expected) in param_types.iter_mut().zip(&expected_params) {
+                        if matches!(param, Ty::Error) {
+                            *param = expected.clone();
+                        }
+                    }
+                }
+                if ret.is_none() {
+                    // The expected return type is used below.
+                }
+            }
+        }
+        let ret_ty = match ret {
+            Some(ret) => self.resolve_type_ast(ret),
+            None => self.inference.fresh(),
+        };
+
+        let closure_index = self.ctx.next_synthetic;
+        self.ctx.next_synthetic += 1;
+        let closure_id = format!("{}::__closure{closure_index}", self.module());
+        let mut function = HirFunction {
+            id: closure_id.clone(),
+            module: self.module().to_string(),
+            name: format!("__closure{closure_index}"),
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret: ret_ty.clone(),
+            effects: BTreeSet::new(),
+            is_async: false,
+            is_unsafe: self.info.is_unsafe,
+            is_public: false,
+            is_closure: true,
+            self_ty: None,
+            effects_explicit: false,
+            abi: None,
+            captures: capture_slots.clone(),
+            body: None,
+            contract: HirContract {
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                result_slot: None,
+                span: None,
+            },
+            attrs: Vec::new(),
+            span,
+            path: self
+                .ctx
+                .modules
+                .get(self.module())
+                .and_then(|module| module.path.clone()),
+        };
+        let mut next_slot = capture_slots.iter().map(|c| c.slot + 1).max().unwrap_or(0);
+        for param in params {
+            function.params.push(HirParam {
+                slot: next_slot,
+                name: param.name.clone(),
+                ty: self.resolve_type_ast(&param.ty),
+                is_self: false,
+                mutable: false,
+                span: param.span,
+            });
+            next_slot += 1;
+        }
+        // Use the parameter types inferred above.
+        for (param, ty) in function.params.iter_mut().zip(&param_types) {
+            param.ty = ty.clone();
+        }
+
+        // Insert a placeholder so nested closures can resolve the id.
+        self.ctx
+            .hir
+            .functions
+            .insert(closure_id.clone(), function.clone());
+        let info = FunctionInfo {
+            id: closure_id.clone(),
+            module: self.module().to_string(),
+            ret: ret_ty.clone(),
+            is_async: false,
+            is_unsafe: self.info.is_unsafe,
+            is_entry: false,
+            generics: Vec::new(),
+            self_ty: None,
+            params: function.params.clone(),
+            captures: capture_slots.clone(),
+            is_closure: true,
+        };
+        let mut checker = FunctionChecker::new(self.ctx, self.options, info);
+        let body_hir = checker.check_block(body, Some(&ret_ty));
+        let ret_resolved = checker.resolve_ty(&ret_ty);
+        if !matches!(ret_resolved, Ty::Void | Ty::Infer(_) | Ty::Error)
+            && body_hir.tail.is_none()
+            && !block_always_returns(&body_hir)
+        {
+            checker.error(
+                "T074",
+                "closure must return a value on every path",
+                body.span,
+            );
+        }
+        function.ret = ret_resolved.clone();
+        function.body = Some(body_hir);
+        drop(checker);
+        self.ctx.hir.functions.insert(closure_id.clone(), function);
+        let params = param_types;
+        let ty = Ty::Closure {
+            params,
+            ret: Box::new(ret_resolved),
+        };
+        HirExpr::new(
+            HirExprKind::Closure {
+                function: closure_id,
+                captures: capture_inits,
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn next_closure_capture_slot(&self, captures: &[HirCaptureSlot]) -> LocalId {
+        captures
+            .iter()
+            .map(|capture| capture.slot + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    // ------------------------------------------------------------------
+    // calls
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        call_type_args: &[Type],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        if let ExprKind::Name { path, type_args } = &callee.kind {
+            let merged_type_args: Vec<Type> = if !call_type_args.is_empty() {
+                call_type_args.to_vec()
+            } else {
+                type_args.clone()
+            };
+            if path.segments.len() == 1 {
+                let name = path.last();
+                if name == "cast" {
+                    return self.check_cast_call(&merged_type_args, args, span);
+                }
+                if let Some(hir) =
+                    self.check_intrinsic(name, &merged_type_args, args, expected, span)
+                {
+                    return hir;
+                }
+            }
+            if let Some(local) = path
+                .segments
+                .first()
+                .and_then(|name| self.lookup_local(name))
+            {
+                if path.segments.len() == 1 {
+                    let callee = if local.auto_deref {
+                        HirExpr::new(
+                            HirExprKind::Deref(Box::new(HirExpr::new(
+                                HirExprKind::Local(local.id),
+                                Ty::Ref {
+                                    mutable: local.mutable,
+                                    inner: Box::new(local.ty.clone()),
+                                },
+                                span,
+                            ))),
+                            local.ty.clone(),
+                            span,
+                        )
+                    } else {
+                        HirExpr::new(HirExprKind::Local(local.id), local.ty.clone(), span)
+                    };
+                    return self.check_value_call(callee, args, expected, span);
+                }
+                // Method call on a local (possibly through fields).
+                let (receiver, method) = if path.segments.len() == 2 {
+                    (
+                        HirExpr::new(HirExprKind::Local(local.id), local.ty.clone(), span),
+                        path.segments[1].clone(),
+                    )
+                } else {
+                    let prefix = Path::new(path.segments[..path.segments.len() - 1].to_vec(), span);
+                    let receiver = self.check_name(&prefix, &[], None, span);
+                    (receiver, path.segments.last().cloned().unwrap_or_default())
+                };
+                return self.check_method_call(receiver, &method, args, expected, span);
+            }
+
+            // Enum constructor.
+            if path.segments.len() >= 2 {
+                if let Some((enum_ty, variant)) =
+                    self.resolve_enum_variant(path, &merged_type_args, expected, span)
+                {
+                    if variant.fields.len() != args.len() {
+                        self.error(
+                            "T075",
+                            format!(
+                                "enum variant `{}` expects {} field(s), found {}",
+                                variant.name,
+                                variant.fields.len(),
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    let Ty::Enum(enum_path) = &enum_ty else {
+                        unreachable!()
+                    };
+                    let enum_def = self
+                        .ctx
+                        .hir
+                        .enums
+                        .get(&format!("{}::{}", enum_path.module, enum_path.name))
+                        .cloned();
+                    let subst = enum_def
+                        .as_ref()
+                        .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                        .unwrap_or_default();
+                    let fields = args
+                        .iter()
+                        .zip(&variant.fields)
+                        .map(|(arg, field)| {
+                            let ty = field.ty.substitute(&subst);
+                            self.check_expr(arg, Some(&ty))
+                        })
+                        .collect();
+                    let enum_ty = self.resolve_ty(&enum_ty);
+                    if enum_ty.contains_infer() {
+                        self.error(
+                            "T116",
+                            format!(
+                                "cannot infer the type arguments of enum variant `{}`",
+                                variant.name
+                            ),
+                            span,
+                        );
+                    }
+                    return HirExpr::new(
+                        HirExprKind::EnumCtor {
+                            enum_id: enum_id(&enum_ty),
+                            variant: variant_index(&self.ctx.hir, &enum_ty, &variant.name),
+                            fields,
+                        },
+                        enum_ty,
+                        span,
+                    );
+                }
+            }
+
+            // Static trait dispatch: `Trait.method(&value, ...)`.
+            if path.segments.len() >= 2 {
+                let trait_segments = &path.segments[..path.segments.len() - 1];
+                let method_name = path.segments.last().cloned().unwrap_or_default();
+                if let Some(trait_id) = self.resolve_trait_id_path(trait_segments) {
+                    return self.check_static_trait_call(
+                        &trait_id,
+                        &method_name,
+                        args,
+                        expected,
+                        span,
+                    );
+                }
+                // Associated function on a type: `Type.new(...)`.
+                if let Some(type_ty) = self.resolve_type_prefix(trait_segments, span) {
+                    return self.check_associated_call(
+                        &type_ty,
+                        &method_name,
+                        args,
+                        expected,
+                        span,
+                    );
+                }
+            }
+
+            if let Some(id) = self.lookup_function_id(path) {
+                return self.call_function(
+                    &id,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &merged_type_args,
+                    args,
+                    expected,
+                    span,
+                );
+            }
+
+            // Maybe a function stored in a constant.
+            if let Some(hir) = self.try_name_as_value(path, expected, span) {
+                return self.check_value_call(hir, args, expected, span);
+            }
+
+            self.error(
+                "T076",
+                format!("unknown function `{}`", path.display()),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        }
+
+        let callee_hir = self.check_expr(callee, None);
+        self.check_value_call(callee_hir, args, expected, span)
+    }
+
+    fn try_name_as_value(
+        &mut self,
+        path: &Path,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<HirExpr> {
+        let hir = self.check_name(path, &[], expected, span);
+        if matches!(hir.ty, Ty::Fn { .. } | Ty::Closure { .. }) {
+            Some(hir)
+        } else {
+            None
+        }
+    }
+
+    fn check_value_call(
+        &mut self,
+        callee: HirExpr,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let callee_ty = self.resolve_ty(&callee.ty);
+        let (params, ret, is_closure) = match callee_ty {
+            Ty::Fn { params, ret } => (params, *ret, false),
+            Ty::Closure { params, ret } => (params, *ret, true),
+            Ty::Error => return HirExpr::new(HirExprKind::Unit, Ty::Error, span),
+            other => {
+                self.error(
+                    "T077",
+                    format!("value of type `{other}` is not callable"),
+                    span,
+                );
+                return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+            }
+        };
+        if params.len() != args.len() {
+            self.error(
+                "T078",
+                format!(
+                    "expected {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut hir_args = Vec::new();
+        for (arg, param) in args.iter().zip(&params) {
+            hir_args.push(self.check_expr(arg, Some(param)));
+        }
+        let target = if is_closure {
+            CallTarget::ClosureValue(Box::new(callee))
+        } else {
+            CallTarget::FnValue(Box::new(callee))
+        };
+        let mut hir = HirExpr::new(
+            HirExprKind::Call {
+                target,
+                args: hir_args,
+            },
+            ret,
+            span,
+        );
+        if let Some(expected) = expected {
+            hir = self.coerce(hir, expected, span);
+        }
+        hir
+    }
+
+    fn check_cast_call(&mut self, type_args: &[Type], args: &[Expr], span: Span) -> HirExpr {
+        if type_args.len() != 1 || args.len() != 1 {
+            self.error(
+                "T079",
+                "`cast<T>(value)` requires exactly one type argument and one value",
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        }
+        let target = self.resolve_type_ast(&type_args[0]);
+        let value = self.check_expr(&args[0], None);
+        self.check_cast(value, target, span)
+    }
+
+    fn check_intrinsic(
+        &mut self,
+        name: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<HirExpr> {
+        let intrinsic = match name {
+            "print" => Intrinsic::Print,
+            "println" => Intrinsic::Println,
+            "panic" => Intrinsic::Panic,
+            "exit" => Intrinsic::Exit,
+            "assert" => Intrinsic::Assert,
+            "alloc" => Intrinsic::Alloc,
+            "free" => Intrinsic::Free,
+            "len" => Intrinsic::Len,
+            "size_of" => Intrinsic::SizeOf,
+            "sqrt" => Intrinsic::Sqrt,
+            "floor" => Intrinsic::Floor,
+            "ceil" => Intrinsic::Ceil,
+            "abs" => Intrinsic::Abs,
+            "min" => Intrinsic::Min,
+            "max" => Intrinsic::Max,
+            _ => return None,
+        };
+        let result = match intrinsic {
+            Intrinsic::TaskCancel => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let _ = value;
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::TaskCancel),
+                        args: Vec::new(),
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::Print | Intrinsic::Println => {
+                if args.len() != 1 {
+                    self.error("T080", "`print` expects exactly one argument", span);
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                }
+                let value = self.check_expr(&args[0], None);
+                let ty = self.resolve_ty(&value.ty);
+                if !is_printable(&ty) && !ty.is_error() {
+                    self.error(
+                        "T081",
+                        format!("cannot print a value of type `{ty}`"),
+                        args[0].span,
+                    );
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::Panic => {
+                if args.len() != 1 {
+                    self.error("T082", "`panic` expects one string argument", span);
+                }
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::Panic),
+                        args: vec![value],
+                    },
+                    Ty::Never,
+                    span,
+                ));
+            }
+            Intrinsic::Exit => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I32)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 1 }, Ty::I32, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::Exit),
+                        args: vec![value],
+                    },
+                    Ty::Never,
+                    span,
+                ));
+            }
+            Intrinsic::Assert => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::Bool)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Bool(false), Ty::Bool, span));
+                let value = self.expect_bool(value, span);
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::Assert),
+                        args: vec![value],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::Alloc => {
+                let element = type_args
+                    .first()
+                    .map(|ty| self.resolve_type_ast(ty))
+                    .or_else(|| match expected.map(|ty| self.resolve_ty(ty)) {
+                        Some(Ty::Ptr(inner)) => Some(*inner),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::U8);
+                Ty::Ptr(Box::new(element))
+            }
+            Intrinsic::Free => {
+                if args.len() != 1 {
+                    self.error("T083", "`free` expects one pointer argument", span);
+                }
+                let _value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                Ty::Void
+            }
+            Intrinsic::Len => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&value.ty);
+                if !matches!(ty, Ty::Array(..) | Ty::Slice(_) | Ty::String | Ty::Error) {
+                    self.error("T084", format!("`len` is not defined for `{ty}`"), span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::Len),
+                        args: vec![value],
+                    },
+                    Ty::Usize,
+                    span,
+                ));
+            }
+            Intrinsic::SizeOf => {
+                if type_args.len() != 1 {
+                    self.error("T085", "`size_of<T>()` expects one type argument", span);
+                }
+                let ty = type_args
+                    .first()
+                    .map(|ty| self.resolve_type_ast(ty))
+                    .unwrap_or(Ty::U8);
+                return Some(HirExpr::new(HirExprKind::SizeOf(ty), Ty::Usize, span));
+            }
+            Intrinsic::Sqrt | Intrinsic::Floor | Intrinsic::Ceil => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&value.ty);
+                if !ty.is_float() && !ty.is_error() {
+                    self.error(
+                        "T086",
+                        format!("`{name}` expects a float, found `{ty}`"),
+                        span,
+                    );
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            Intrinsic::Abs => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&value.ty);
+                if !ty.is_numeric() && !ty.is_error() {
+                    self.error(
+                        "T087",
+                        format!("`abs` expects a number, found `{ty}`"),
+                        span,
+                    );
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            Intrinsic::StringEq => {
+                let left = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let right = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::StringEq),
+                        args: vec![left, right],
+                    },
+                    Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::Min | Intrinsic::Max => {
+                let left = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let right = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&left.ty)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&left.ty);
+                self.unify(&left.ty, &right.ty, span);
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![left, right],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+        };
+        let mut values = Vec::new();
+        for arg in args {
+            values.push(self.check_expr(arg, None));
+        }
+        Some(HirExpr::new(
+            HirExprKind::Call {
+                target: CallTarget::Intrinsic(intrinsic),
+                args: values,
+            },
+            result,
+            span,
+        ))
+    }
+
+    fn check_static_trait_call(
+        &mut self,
+        trait_id: &str,
+        method_name: &str,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let Some(trait_def) = self.ctx.hir.traits.get(trait_id).cloned() else {
+            self.error("T088", format!("unknown trait `{trait_id}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let Some((method_index, method)) = trait_def
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, method)| method.name == method_name)
+        else {
+            self.error(
+                "T089",
+                format!("trait `{}` has no method `{method_name}`", trait_def.name),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        if args.is_empty() {
+            self.error("T090", "trait method call needs a receiver argument", span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        }
+        if args.len() != method.params.len() {
+            self.error(
+                "T091",
+                format!(
+                    "method `{method_name}` expects {} argument(s), found {}",
+                    method.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let first = self.check_expr(&args[0], None);
+        let first_ty = self.resolve_ty(&first.ty);
+        let (self_ty, receiver_is_ref) = match (&first_ty, method.params.first()) {
+            (Ty::Ref { inner, .. }, Some(Ty::Ref { .. })) => ((**inner).clone(), true),
+            (other, _) => (other.clone(), false),
+        };
+        let mut subst = Subst::default();
+        subst.types.insert("Self".into(), self_ty.clone());
+        if let Ty::Dyn(traits) = &first_ty {
+            if traits.iter().any(|id| id == trait_id) {
+                return self.finish_trait_method_call(
+                    &trait_def,
+                    method_index,
+                    method,
+                    &subst,
+                    first,
+                    &args[1..],
+                    expected,
+                    span,
+                );
+            }
+        }
+        if let Ty::Param(name) = &self_ty {
+            if self.generic_has_bound(name, trait_id) {
+                return self.finish_trait_method_call(
+                    &trait_def,
+                    method_index,
+                    method,
+                    &subst,
+                    first,
+                    &args[1..],
+                    expected,
+                    span,
+                );
+            }
+        }
+        if let Some((implementation, impl_subst)) = self.ctx.hir.find_impl(trait_id, &self_ty) {
+            if let Some(id) = implementation.methods.get(method_name).cloned() {
+                let mut pre = impl_subst;
+                pre.types.insert("Self".into(), self_ty.clone());
+                let mut all_args = vec![first];
+                for (arg, param) in args[1..].iter().zip(method.params.iter().skip(1)) {
+                    let expected_param = param.substitute(&pre);
+                    all_args.push(self.check_expr(arg, Some(&expected_param)));
+                }
+                let _ = receiver_is_ref;
+                return self.call_function_hir(
+                    &id,
+                    &pre.types,
+                    &BTreeMap::new(),
+                    &[],
+                    all_args,
+                    expected,
+                    span,
+                );
+            }
+        }
+        self.error(
+            "T092",
+            format!(
+                "no implementation of trait `{}` for `{self_ty}`",
+                trait_def.name
+            ),
+            span,
+        );
+        HirExpr::new(HirExprKind::Unit, Ty::Error, span)
+    }
+
+    fn finish_trait_method_call(
+        &mut self,
+        trait_def: &HirTrait,
+        method_index: usize,
+        method: &HirTraitMethod,
+        subst: &Subst,
+        receiver: HirExpr,
+        rest: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let receiver_ty = self.resolve_ty(&receiver.ty);
+        let is_dyn = matches!(receiver_ty, Ty::Dyn(_));
+        let params = method
+            .params
+            .iter()
+            .map(|ty| ty.substitute(subst))
+            .collect::<Vec<_>>();
+        let ret = method.ret.substitute(subst);
+        if ret.contains_param() {
+            self.error(
+                "T093",
+                "trait methods returning `Self` are not supported by dynamic dispatch",
+                span,
+            );
+        }
+        let mut args = Vec::new();
+        // The receiver is included as args[0] for dynamic calls; codegen strips
+        // it and passes the data pointer as the hidden receiver.
+        if is_dyn {
+            args.push(receiver);
+        } else {
+            args.push(self.coerce(receiver, &params[0], span));
+        }
+        for (arg, expected_param) in rest.iter().zip(params.iter().skip(1)) {
+            args.push(self.check_expr(arg, Some(expected_param)));
+        }
+        let target = if is_dyn {
+            CallTarget::Dynamic {
+                trait_id: trait_def.id.clone(),
+                method: method_index,
+            }
+        } else {
+            CallTarget::TraitMethod {
+                trait_id: trait_def.id.clone(),
+                method: method_index,
+                self_ty: params
+                    .first()
+                    .map(|param| match param {
+                        Ty::Ref { inner, .. } => (**inner).clone(),
+                        other => other.clone(),
+                    })
+                    .unwrap_or(Ty::Error),
+            }
+        };
+        let mut hir = HirExpr::new(HirExprKind::Call { target, args }, ret, span);
+        if let Some(expected) = expected {
+            hir = self.coerce(hir, expected, span);
+        }
+        hir
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: HirExpr,
+        method_name: &str,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let receiver_ty = self.resolve_ty(&receiver.ty);
+        if let Ty::Dyn(traits) = &receiver_ty {
+            for trait_id in traits {
+                let Some(trait_def) = self.ctx.hir.traits.get(trait_id).cloned() else {
+                    continue;
+                };
+                if let Some((method_index, method)) = trait_def
+                    .methods
+                    .iter()
+                    .enumerate()
+                    .find(|(_, method)| method.name == method_name)
+                {
+                    let mut subst = Subst::default();
+                    subst.types.insert("Self".into(), receiver_ty.clone());
+                    return self.finish_trait_method_call(
+                        &trait_def,
+                        method_index,
+                        method,
+                        &subst,
+                        receiver,
+                        args,
+                        expected,
+                        span,
+                    );
+                }
+            }
+        }
+
+        if let Ty::Task(_) = &receiver_ty {
+            if method_name == "cancel" {
+                if !args.is_empty() {
+                    self.error("T123", "`Task.cancel()` takes no arguments", span);
+                }
+                return HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::TaskCancel),
+                        args: vec![receiver],
+                    },
+                    Ty::Void,
+                    span,
+                );
+            }
+        }
+        let (base_ty, receiver_already_ref) = match &receiver_ty {
+            Ty::Ref { inner, .. } => ((**inner).clone(), true),
+            _ => (receiver_ty.clone(), false),
+        };
+
+        // A generic type parameter can only call methods from its bounds.
+        if let Ty::Param(name) = &base_ty {
+            let bounds = self
+                .info
+                .generics
+                .iter()
+                .find(|generic| &generic.name == name)
+                .map(|generic| generic.bounds.clone())
+                .unwrap_or_default();
+            for trait_id in bounds {
+                let Some(trait_def) = self.ctx.hir.traits.get(&trait_id).cloned() else {
+                    continue;
+                };
+                if let Some((method_index, method)) = trait_def
+                    .methods
+                    .iter()
+                    .enumerate()
+                    .find(|(_, method)| method.name == method_name)
+                {
+                    let mut subst = Subst::default();
+                    subst.types.insert("Self".into(), base_ty.clone());
+                    let params = method
+                        .params
+                        .iter()
+                        .map(|ty| ty.substitute(&subst))
+                        .collect::<Vec<_>>();
+                    let ret = method.ret.substitute(&subst);
+                    let receiver_arg = if receiver_already_ref {
+                        self.coerce(receiver, &params[0], span)
+                    } else if let Some(Ty::Ref { mutable, inner }) = params.first() {
+                        let borrowed = HirExpr::new(
+                            HirExprKind::Borrow {
+                                mutable: *mutable,
+                                expr: Box::new(receiver),
+                            },
+                            Ty::Ref {
+                                mutable: *mutable,
+                                inner: inner.clone(),
+                            },
+                            span,
+                        );
+                        self.coerce(borrowed, &params[0], span)
+                    } else {
+                        self.coerce(receiver, &params[0], span)
+                    };
+                    let mut all_args = vec![receiver_arg];
+                    for (arg, expected_param) in args.iter().zip(params.iter().skip(1)) {
+                        all_args.push(self.check_expr(arg, Some(expected_param)));
+                    }
+                    return HirExpr::new(
+                        HirExprKind::Call {
+                            target: CallTarget::TraitMethod {
+                                trait_id: trait_id.clone(),
+                                method: method_index,
+                                self_ty: base_ty.clone(),
+                            },
+                            args: all_args,
+                        },
+                        ret,
+                        span,
+                    );
+                }
+            }
+        }
+
+        // Inherent or trait impl method lookup.
+        let mut found: Option<(FunctionId, Subst)> = None;
+        if let Some((implementation, subst)) = self.ctx.hir.find_inherent_impl(&base_ty) {
+            if let Some(id) = implementation.methods.get(method_name) {
+                found = Some((id.clone(), subst));
+            }
+        }
+        if found.is_none() {
+            for implementation in &self.ctx.hir.impls {
+                if implementation.trait_id.is_none() {
+                    continue;
+                }
+                if !implementation.methods.contains_key(method_name) {
+                    continue;
+                }
+                if let Some(subst) = crate::hir::match_type(&implementation.self_ty, &base_ty) {
+                    if found.is_some() {
+                        self.error(
+                            "T094",
+                            format!("ambiguous method `{method_name}` for `{base_ty}`"),
+                            span,
+                        );
+                        break;
+                    }
+                    found = Some((implementation.methods[method_name].clone(), subst));
+                }
+            }
+        }
+        let Some((function_id, pre_subst)) = found else {
+            self.error(
+                "T095",
+                format!("type `{base_ty}` has no method `{method_name}`"),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+
+        let Some(function) = self.ctx.hir.functions.get(&function_id).cloned() else {
+            self.error("T096", format!("unknown method `{function_id}`"), span);
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        let first_param = function
+            .params
+            .first()
+            .map(|param| param.ty.substitute(&pre_subst));
+        let receiver_arg = match first_param {
+            Some(Ty::Ref { mutable, inner }) => {
+                let inner = self.resolve_ty(&inner);
+                let recv_ty = self.resolve_ty(&receiver.ty);
+                if let Ty::Ref {
+                    inner: recv_inner, ..
+                } = &recv_ty
+                {
+                    if self.resolve_ty(recv_inner) == inner {
+                        self.coerce(
+                            receiver,
+                            &Ty::Ref {
+                                mutable,
+                                inner: Box::new(inner),
+                            },
+                            span,
+                        )
+                    } else {
+                        self.error("T097", "receiver type mismatch", span);
+                        receiver
+                    }
+                } else if recv_ty == inner {
+                    let borrowed = HirExpr::new(
+                        HirExprKind::Borrow {
+                            mutable,
+                            expr: Box::new(receiver),
+                        },
+                        Ty::Ref {
+                            mutable,
+                            inner: Box::new(inner.clone()),
+                        },
+                        span,
+                    );
+                    borrowed
+                } else {
+                    self.coerce(
+                        receiver,
+                        &Ty::Ref {
+                            mutable,
+                            inner: Box::new(inner),
+                        },
+                        span,
+                    )
+                }
+            }
+            Some(param) => self.coerce(receiver, &param, span),
+            None => {
+                self.error("T098", "method has no receiver parameter", span);
+                receiver
+            }
+        };
+        let mut all_args = vec![receiver_arg];
+        for (arg, param) in args.iter().zip(function.params.iter().skip(1)) {
+            let expected_param = param.ty.substitute(&pre_subst);
+            all_args.push(self.check_expr(arg, Some(&expected_param)));
+        }
+        if args.len() + 1 != function.params.len() {
+            self.error(
+                "T099",
+                format!(
+                    "method `{method_name}` expects {} argument(s), found {}",
+                    function.params.len().saturating_sub(1),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let _ = receiver_already_ref;
+        self.call_function_hir(
+            &function_id,
+            &pre_subst.types,
+            &BTreeMap::new(),
+            &[],
+            all_args,
+            expected,
+            span,
+        )
+    }
+
+    fn check_associated_call(
+        &mut self,
+        type_ty: &Ty,
+        method_name: &str,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let (implementation, subst) = self
+            .ctx
+            .hir
+            .find_inherent_impl(type_ty)
+            .map(|(implementation, subst)| (implementation.clone(), subst))
+            .unwrap_or_else(|| {
+                // Fall back to any trait impl with a matching method.
+                for implementation in &self.ctx.hir.impls {
+                    if implementation.methods.contains_key(method_name) {
+                        if let Some(subst) =
+                            crate::hir::match_type(&implementation.self_ty, type_ty)
+                        {
+                            return (implementation.clone(), subst);
+                        }
+                    }
+                }
+                (
+                    HirImpl {
+                        trait_id: None,
+                        self_ty: type_ty.clone(),
+                        generics: Vec::new(),
+                        methods: BTreeMap::new(),
+                        module: self.module().to_string(),
+                        span,
+                    },
+                    Subst::default(),
+                )
+            });
+        let Some(id) = implementation.methods.get(method_name).cloned() else {
+            self.error(
+                "T100",
+                format!("type `{type_ty}` has no associated function `{method_name}`"),
+                span,
+            );
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        self.call_function(
+            &id,
+            &subst.types,
+            &BTreeMap::new(),
+            &[],
+            args,
+            expected,
+            span,
+        )
+    }
+
+    fn call_function(
+        &mut self,
+        id: &FunctionId,
+        pre_subst: &BTreeMap<String, Ty>,
+        pre_consts: &BTreeMap<String, u64>,
+        explicit_type_args: &[Type],
+        args: &[Expr],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let Some((function, subst, type_generics, const_generics, param_types)) =
+            self.prepare_call(id, pre_subst, pre_consts, explicit_type_args, span)
+        else {
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        if param_types.len() != args.len() {
+            self.error(
+                "T103",
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    function.name,
+                    param_types.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut hir_args = Vec::new();
+        for (arg, expected_param) in args.iter().zip(&param_types) {
+            let hir = self.check_expr(arg, Some(expected_param));
+            hir_args.push(hir);
+        }
+        self.finish_call(
+            function,
+            subst,
+            type_generics,
+            const_generics,
+            param_types,
+            hir_args,
+            expected,
+            span,
+        )
+    }
+
+    fn call_function_hir(
+        &mut self,
+        id: &FunctionId,
+        pre_subst: &BTreeMap<String, Ty>,
+        pre_consts: &BTreeMap<String, u64>,
+        explicit_type_args: &[Type],
+        hir_args: Vec<HirExpr>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        let Some((function, subst, type_generics, const_generics, param_types)) =
+            self.prepare_call(id, pre_subst, pre_consts, explicit_type_args, span)
+        else {
+            return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
+        };
+        self.finish_call(
+            function,
+            subst,
+            type_generics,
+            const_generics,
+            param_types,
+            hir_args,
+            expected,
+            span,
+        )
+    }
+
+    fn prepare_call(
+        &mut self,
+        id: &FunctionId,
+        pre_subst: &BTreeMap<String, Ty>,
+        pre_consts: &BTreeMap<String, u64>,
+        explicit_type_args: &[Type],
+        span: Span,
+    ) -> Option<(HirFunction, Subst, Vec<String>, Vec<String>, Vec<Ty>)> {
+        let Some(function) = self.ctx.hir.functions.get(id).cloned() else {
+            self.error("T101", format!("unknown function `{id}`"), span);
+            return None;
+        };
+        let mut subst = Subst::default();
+        for (name, ty) in pre_subst {
+            subst.types.insert(name.clone(), ty.clone());
+        }
+        for (name, value) in pre_consts {
+            subst.consts.insert(name.clone(), *value);
+        }
+        let mut type_generics = Vec::new();
+        for generic in &function.generics {
+            if let GenericKind::Type = generic.kind {
+                if !subst.types.contains_key(&generic.name) {
+                    type_generics.push(generic.name.clone());
+                }
+            }
+        }
+        let explicit = explicit_type_args
+            .iter()
+            .map(|ty| self.resolve_type_ast(ty))
+            .collect::<Vec<_>>();
+        if !explicit.is_empty() && explicit.len() != type_generics.len() {
+            self.error(
+                "T102",
+                format!(
+                    "function `{}` expects {} type argument(s), found {}",
+                    function.name,
+                    type_generics.len(),
+                    explicit.len()
+                ),
+                span,
+            );
+        }
+        for (index, name) in type_generics.iter().enumerate() {
+            let ty = explicit
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| self.inference.fresh());
+            subst.types.insert(name.clone(), ty);
+        }
+        let mut const_generics = Vec::new();
+        for generic in &function.generics {
+            if let GenericKind::Const(_) = generic.kind {
+                if !subst.consts.contains_key(&generic.name) {
+                    const_generics.push(generic.name.clone());
+                }
+            }
+        }
+        let param_types = function
+            .params
+            .iter()
+            .map(|param| param.ty.substitute(&subst))
+            .collect::<Vec<_>>();
+        Some((function, subst, type_generics, const_generics, param_types))
+    }
+
+    fn finish_call(
+        &mut self,
+        function: HirFunction,
+        mut subst: Subst,
+        _type_generics: Vec<String>,
+        const_generics: Vec<String>,
+        param_types: Vec<Ty>,
+        hir_args: Vec<HirExpr>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> HirExpr {
+        if param_types.len() != hir_args.len() {
+            self.error(
+                "T103",
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    function.name,
+                    param_types.len(),
+                    hir_args.len()
+                ),
+                span,
+            );
+        }
+        for (arg, expected_param) in hir_args.iter().zip(&param_types) {
+            self.unify_template(expected_param, &arg.ty, &mut subst.consts, arg.span);
+        }
+        let mut ret = function.ret.substitute(&subst);
+        if let Some(expected) = expected {
+            self.unify_template(expected, &ret, &mut subst.consts, span);
+        }
+        ret = self.inference.resolve(&ret);
+        if ret.contains_infer() {
+            self.error(
+                "T104",
+                format!("cannot infer all type arguments of `{}`", function.name),
+                span,
+            );
+            ret = Ty::Error;
+        }
+        for name in &const_generics {
+            if !subst.consts.contains_key(name) {
+                self.error(
+                    "T105",
+                    format!("cannot infer const generic parameter `{name}`"),
+                    span,
+                );
+                subst.consts.insert(name.clone(), 0);
+            }
+        }
+        let resolved_types = subst
+            .types
+            .iter()
+            .map(|(name, ty)| (name.clone(), self.inference.resolve(ty)))
+            .collect::<BTreeMap<_, _>>();
+        subst.types = resolved_types;
+        for generic in &function.generics {
+            if let GenericKind::Type = generic.kind {
+                if let Some(ty) = subst.types.get(&generic.name) {
+                    for bound in &generic.bounds {
+                        self.ensure_bound(ty, bound, span);
+                    }
+                }
+            }
+        }
+        let type_args = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .filter_map(|generic| subst.types.get(&generic.name).cloned())
+            .collect::<Vec<_>>();
+        let const_args = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
+            .filter_map(|generic| subst.consts.get(&generic.name).copied())
+            .collect::<Vec<_>>();
+        if function.is_unsafe && self.unsafe_depth == 0 {
+            self.error(
+                "T106",
+                format!(
+                    "call to unsafe function `{}` requires `unsafe`",
+                    function.name
+                ),
+                span,
+            );
+        }
+        if function.abi.is_some() && self.unsafe_depth == 0 {
+            self.error(
+                "T107",
+                format!("FFI call to `{}` requires `unsafe`", function.name),
+                span,
+            );
+        }
+        let ret = if function.is_async {
+            Ty::Task(Box::new(ret))
+        } else {
+            ret
+        };
+        let mut hir = HirExpr::new(
+            HirExprKind::Call {
+                target: CallTarget::Function {
+                    id: function.id.clone(),
+                    type_args,
+                    const_args,
+                },
+                args: hir_args,
+            },
+            ret,
+            span,
+        );
+        if let Some(expected) = expected {
+            hir = self.coerce(hir, expected, span);
+        }
+        hir
+    }
+
+    fn unify_template(
+        &mut self,
+        expected: &Ty,
+        actual: &Ty,
+        consts: &mut BTreeMap<String, u64>,
+        span: Span,
+    ) {
+        let expected = self.inference.resolve(expected);
+        let actual = self.inference.resolve(actual);
+        match (&expected, &actual) {
+            (Ty::Array(e_elem, ArraySize::Param(name)), Ty::Array(a_elem, ArraySize::Const(n))) => {
+                consts.entry(name.clone()).or_insert(*n);
+                self.unify_template(e_elem, a_elem, consts, span);
+            }
+            (Ty::Array(e_elem, e_len), Ty::Array(a_elem, a_len)) if e_len == a_len => {
+                self.unify_template(e_elem, a_elem, consts, span);
+            }
+            (Ty::Struct(a), Ty::Struct(b)) if a.module == b.module && a.name == b.name => {
+                for (a, b) in a.args.iter().zip(&b.args) {
+                    self.unify_template(a, b, consts, span);
+                }
+            }
+            (Ty::Enum(a), Ty::Enum(b)) if a.module == b.module && a.name == b.name => {
+                for (a, b) in a.args.iter().zip(&b.args) {
+                    self.unify_template(a, b, consts, span);
+                }
+            }
+            (Ty::Slice(a), Ty::Slice(b))
+            | (Ty::Ptr(a), Ty::Ptr(b))
+            | (Ty::Task(a), Ty::Task(b)) => self.unify_template(a, b, consts, span),
+            (
+                Ty::Ref {
+                    mutable: a_mut,
+                    inner: a_inner,
+                },
+                Ty::Ref {
+                    mutable: b_mut,
+                    inner: b_inner,
+                },
+            ) if a_mut == b_mut => self.unify_template(a_inner, b_inner, consts, span),
+            (
+                Ty::Fn {
+                    params: a_params,
+                    ret: a_ret,
+                },
+                Ty::Fn {
+                    params: b_params,
+                    ret: b_ret,
+                },
+            )
+            | (
+                Ty::Closure {
+                    params: a_params,
+                    ret: a_ret,
+                },
+                Ty::Closure {
+                    params: b_params,
+                    ret: b_ret,
+                },
+            ) if a_params.len() == b_params.len() => {
+                for (a, b) in a_params.iter().zip(b_params) {
+                    self.unify_template(a, b, consts, span);
+                }
+                self.unify_template(a_ret, b_ret, consts, span);
+            }
+            _ => {
+                self.unify(&expected, &actual, span);
+            }
+        }
+    }
+
+    fn ensure_bound(&mut self, ty: &Ty, trait_id: &str, span: Span) {
+        let ty = self.resolve_ty(ty);
+        match &ty {
+            Ty::Param(name) => {
+                if !self.generic_has_bound(name, trait_id) {
+                    self.error(
+                        "T108",
+                        format!("type parameter `{name}` does not satisfy bound `{trait_id}`"),
+                        span,
+                    );
+                }
+            }
+            Ty::Dyn(traits) => {
+                if !traits.iter().any(|id| id == trait_id) {
+                    self.error(
+                        "T109",
+                        format!("`dyn {ty}` does not implement `{trait_id}`"),
+                        span,
+                    );
+                }
+            }
+            Ty::Error => {}
+            _ => {
+                if self.ctx.hir.find_impl(trait_id, &ty).is_none() {
+                    self.error(
+                        "T110",
+                        format!("`{ty}` does not implement trait `{trait_id}`"),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    fn generic_has_bound(&self, name: &str, trait_id: &str) -> bool {
+        self.info
+            .generics
+            .iter()
+            .find(|generic| generic.name == name)
+            .map(|generic| generic.bounds.iter().any(|bound| bound == trait_id))
+            .unwrap_or(false)
+    }
+
+    fn resolve_trait_id_path(&mut self, segments: &[String]) -> Option<TraitId> {
+        if segments.is_empty() {
+            return None;
+        }
+        if segments.len() == 1 {
+            let id = format!("{}::{}", self.module(), segments[0]);
+            if self.ctx.hir.traits.contains_key(&id) {
+                return Some(id);
+            }
+            if let Some((target, _)) = self.ctx.resolve_imported_type(self.module(), &segments[0]) {
+                let imported = format!("{target}::{}", segments[0]);
+                if self.ctx.hir.traits.contains_key(&imported) {
+                    return Some(imported);
+                }
+            }
+        }
+        let (module, name, public) = self.ctx.resolve_qualified_symbol(self.module(), segments)?;
+        if !public && module != self.module() {
+            return None;
+        }
+        let id = format!("{module}::{name}");
+        self.ctx.hir.traits.contains_key(&id).then_some(id)
+    }
+
+    fn resolve_type_prefix(&mut self, segments: &[String], span: Span) -> Option<Ty> {
+        let (module, name, public) = if segments.len() == 1 {
+            let module = self.module().to_string();
+            let name = segments[0].clone();
+            (module, name, true)
+        } else {
+            self.ctx.resolve_qualified_symbol(self.module(), segments)?
+        };
+        if !public && module != self.module() {
+            return None;
+        }
+        let struct_id = format!("{module}::{name}");
+        if let Some(definition) = self.ctx.hir.structs.get(&struct_id).cloned() {
+            let args = self.fresh_type_args(&definition.generics);
+            return Some(Ty::Struct(TypePath { module, name, args }));
+        }
+        let enum_id = format!("{module}::{name}");
+        if let Some(definition) = self.ctx.hir.enums.get(&enum_id).cloned() {
+            let args = self.fresh_type_args(&definition.generics);
+            return Some(Ty::Enum(TypePath { module, name, args }));
+        }
+        if segments.len() == 1 {
+            if let Some((target, public)) =
+                self.ctx.resolve_imported_type(self.module(), &segments[0])
+            {
+                if !public {
+                    return None;
+                }
+                let struct_id = format!("{target}::{}", segments[0]);
+                if let Some(definition) = self.ctx.hir.structs.get(&struct_id).cloned() {
+                    let args = self.fresh_type_args(&definition.generics);
+                    return Some(Ty::Struct(TypePath {
+                        module: target,
+                        name: segments[0].clone(),
+                        args,
+                    }));
+                }
+                let enum_id = format!("{target}::{}", segments[0]);
+                if let Some(definition) = self.ctx.hir.enums.get(&enum_id).cloned() {
+                    let args = self.fresh_type_args(&definition.generics);
+                    return Some(Ty::Enum(TypePath {
+                        module: target,
+                        name: segments[0].clone(),
+                        args,
+                    }));
+                }
+            }
+        }
+        let _ = span;
+        None
+    }
+}
+
+// ----------------------------------------------------------------------
+// constant evaluation
+
+fn check_constants(ctx: &mut ProgramContext) {
+    let ids = ctx.hir.consts.keys().cloned().collect::<Vec<_>>();
+    let mut expressions = BTreeMap::new();
+    for id in &ids {
+        let Some(hir_const) = ctx.hir.consts.get(id).cloned() else {
+            continue;
+        };
+        let Some(decl) = ctx.consts.get(id).cloned() else {
+            continue;
+        };
+        let module = hir_const.module.clone();
+        let info = FunctionInfo {
+            id: format!("{module}::__const_{}", decl.name),
+            module: module.clone(),
+            ret: hir_const.ty.clone(),
+            is_async: false,
+            is_unsafe: false,
+            is_entry: false,
+            generics: Vec::new(),
+            self_ty: None,
+            params: Vec::new(),
+            captures: Vec::new(),
+            is_closure: false,
+        };
+        let options = CompileOptions::default();
+        let mut checker = FunctionChecker::new(ctx, &options, info);
+        let value_hir = checker.check_expr(&decl.value, Some(&hir_const.ty));
+        drop(checker);
+        expressions.insert(id.clone(), value_hir);
+    }
+    // Constants can refer to later constants; iterate to a fixed point.
+    for _ in 0..=ids.len() {
+        let mut changed = false;
+        for id in &ids {
+            let Some(expression) = expressions.get(id) else {
+                continue;
+            };
+            if let Some(constant) = ctx.hir.consts.get(id) {
+                if !matches!(constant.value, ConstValue::Unit) {
+                    continue;
+                }
+            }
+            if let Some(value) = eval_const_hir(expression, ctx) {
+                if let Some(constant) = ctx.hir.consts.get_mut(id) {
+                    constant.value = value;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for id in ids {
+        let Some(constant) = ctx.hir.consts.get(&id) else {
+            continue;
+        };
+        if matches!(constant.value, ConstValue::Unit) {
+            let name = constant.name.clone();
+            let span = constant.span;
+            let path = ctx
+                .modules
+                .get(&constant.module)
+                .and_then(|module| module.path.clone());
+            let mut diagnostic = Diagnostic::error(
+                "T111",
+                format!("constant `{name}` is not a compile-time constant"),
+            )
+            .at(span);
+            if let Some(path) = path {
+                diagnostic = diagnostic.in_file(path);
+            }
+            ctx.diagnostics.push(diagnostic);
+        }
+    }
+}
+
+fn eval_const_hir(expr: &HirExpr, ctx: &ProgramContext) -> Option<ConstValue> {
+    match &expr.kind {
+        HirExprKind::Int { value } => Some(match &expr.ty {
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Usize | Ty::Char => {
+                ConstValue::Int(*value as i128)
+            }
+            _ => ConstValue::UInt(*value),
+        }),
+        HirExprKind::Float { value } => Some(ConstValue::Float(*value)),
+        HirExprKind::Bool(value) => Some(ConstValue::Bool(*value)),
+        HirExprKind::Char(value) => Some(ConstValue::Char(*value)),
+        HirExprKind::Str(value) => Some(ConstValue::Str(value.clone())),
+        HirExprKind::Unit => Some(ConstValue::Unit),
+        HirExprKind::Unary { op, expr } => {
+            let value = eval_const_hir(expr, ctx)?;
+            match (op, value) {
+                (UnaryOp::Neg, ConstValue::Int(value)) => Some(ConstValue::Int(-value)),
+                (UnaryOp::Neg, ConstValue::Float(value)) => Some(ConstValue::Float(-value)),
+                (UnaryOp::Neg, ConstValue::UInt(value)) => Some(ConstValue::Int(-(value as i128))),
+                (UnaryOp::Not, ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
+                (UnaryOp::Not, ConstValue::Int(value)) => Some(ConstValue::Int(!value)),
+                (UnaryOp::Not, ConstValue::UInt(value)) => Some(ConstValue::UInt(!value)),
+                _ => None,
+            }
+        }
+        HirExprKind::Binary { op, lhs, rhs } => {
+            eval_const_binary(*op, eval_const_hir(lhs, ctx)?, eval_const_hir(rhs, ctx)?)
+        }
+        HirExprKind::Cast { expr } => {
+            let value = eval_const_hir(expr, ctx)?;
+            cast_const(value, &expr.ty, &expr.ty)
+        }
+        HirExprKind::Const(id) => ctx.hir.consts.get(id).and_then(|constant| {
+            if matches!(constant.value, ConstValue::Unit) {
+                None
+            } else {
+                Some(constant.value.clone())
+            }
+        }),
+        HirExprKind::Array(values) => values
+            .iter()
+            .map(|value| eval_const_hir(value, ctx))
+            .collect::<Option<Vec<_>>>()
+            .map(ConstValue::Array),
+        HirExprKind::Block(block) => block
+            .tail
+            .as_ref()
+            .and_then(|tail| eval_const_hir(tail, ctx)),
+        _ => None,
+    }
+}
+
+fn eval_const_binary(op: BinaryOp, left: ConstValue, right: ConstValue) -> Option<ConstValue> {
+    use ConstValue::*;
+    match (left, right) {
+        (Int(a), Int(b)) => Some(match op {
+            BinaryOp::Add => Int(a.checked_add(b)?),
+            BinaryOp::Sub => Int(a.checked_sub(b)?),
+            BinaryOp::Mul => Int(a.checked_mul(b)?),
+            BinaryOp::Div => Int(a.checked_div(b)?),
+            BinaryOp::Rem => Int(a.checked_rem(b)?),
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::Lt => Bool(a < b),
+            BinaryOp::Le => Bool(a <= b),
+            BinaryOp::Gt => Bool(a > b),
+            BinaryOp::Ge => Bool(a >= b),
+            BinaryOp::BitAnd => Int(a & b),
+            BinaryOp::BitOr => Int(a | b),
+            BinaryOp::BitXor => Int(a ^ b),
+            BinaryOp::Shl => Int(a << b),
+            BinaryOp::Shr => Int(a >> b),
+            BinaryOp::And => Bool(a != 0 && b != 0),
+            BinaryOp::Or => Bool(a != 0 || b != 0),
+        }),
+        (UInt(a), UInt(b)) => Some(match op {
+            BinaryOp::Add => UInt(a.checked_add(b)?),
+            BinaryOp::Sub => UInt(a.checked_sub(b)?),
+            BinaryOp::Mul => UInt(a.checked_mul(b)?),
+            BinaryOp::Div => UInt(a.checked_div(b)?),
+            BinaryOp::Rem => UInt(a.checked_rem(b)?),
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::Lt => Bool(a < b),
+            BinaryOp::Le => Bool(a <= b),
+            BinaryOp::Gt => Bool(a > b),
+            BinaryOp::Ge => Bool(a >= b),
+            BinaryOp::BitAnd => UInt(a & b),
+            BinaryOp::BitOr => UInt(a | b),
+            BinaryOp::BitXor => UInt(a ^ b),
+            BinaryOp::Shl => UInt(a << b),
+            BinaryOp::Shr => UInt(a >> b),
+            BinaryOp::And => Bool(a != 0 && b != 0),
+            BinaryOp::Or => Bool(a != 0 || b != 0),
+        }),
+        (Float(a), Float(b)) => Some(match op {
+            BinaryOp::Add => Float(a + b),
+            BinaryOp::Sub => Float(a - b),
+            BinaryOp::Mul => Float(a * b),
+            BinaryOp::Div => Float(a / b),
+            BinaryOp::Rem => Float(a % b),
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::Lt => Bool(a < b),
+            BinaryOp::Le => Bool(a <= b),
+            BinaryOp::Gt => Bool(a > b),
+            BinaryOp::Ge => Bool(a >= b),
+            _ => return None,
+        }),
+        (Bool(a), Bool(b)) => Some(match op {
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::And => Bool(a && b),
+            BinaryOp::Or => Bool(a || b),
+            _ => return None,
+        }),
+        (Str(a), Str(b)) => Some(match op {
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::Lt => Bool(a < b),
+            BinaryOp::Le => Bool(a <= b),
+            BinaryOp::Gt => Bool(a > b),
+            BinaryOp::Ge => Bool(a >= b),
+            _ => return None,
+        }),
+        (Char(a), Char(b)) => Some(match op {
+            BinaryOp::Eq => Bool(a == b),
+            BinaryOp::Ne => Bool(a != b),
+            BinaryOp::Lt => Bool(a < b),
+            BinaryOp::Le => Bool(a <= b),
+            BinaryOp::Gt => Bool(a > b),
+            BinaryOp::Ge => Bool(a >= b),
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+fn cast_const(value: ConstValue, _from: &Ty, _to: &Ty) -> Option<ConstValue> {
+    Some(value)
+}
+
+pub(crate) fn eval_const_int(ctx: &mut ProgramContext, module: &str, expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Int { value, .. } => Some(*value as i128),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => eval_const_int(ctx, module, expr).map(|value| -value),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let left = eval_const_int(ctx, module, lhs)?;
+            let right = eval_const_int(ctx, module, rhs)?;
+            Some(match op {
+                BinaryOp::Add => left.checked_add(right)?,
+                BinaryOp::Sub => left.checked_sub(right)?,
+                BinaryOp::Mul => left.checked_mul(right)?,
+                BinaryOp::Div => left.checked_div(right)?,
+                BinaryOp::Rem => left.checked_rem(right)?,
+                BinaryOp::Shl => left << right,
+                BinaryOp::Shr => left >> right,
+                _ => return None,
+            })
+        }
+        ExprKind::Name { path, .. } => {
+            let id = if path.segments.len() == 1 {
+                format!("{module}::{}", path.last())
+            } else {
+                let (target, name, _) = ctx.resolve_qualified_symbol(module, &path.segments)?;
+                format!("{target}::{name}")
+            };
+            let constant = ctx.hir.consts.get(&id)?;
+            match constant.value {
+                ConstValue::Int(value) => Some(value),
+                ConstValue::UInt(value) if value <= i128::MAX as u128 => Some(value as i128),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------------
+// invariants and impl signatures
+
+fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
+    let structs = ctx.hir.structs.clone();
+    for (id, definition) in structs {
+        let Some(decl) = ctx.structs.get(&id).cloned() else {
+            continue;
+        };
+        if decl.invariants.is_empty() {
+            continue;
+        }
+        let self_ty = Ty::Struct(TypePath {
+            module: definition.module.clone(),
+            name: definition.name.clone(),
+            args: definition
+                .generics
+                .iter()
+                .map(|generic| Ty::Param(generic.name.clone()))
+                .collect(),
+        });
+        let info = FunctionInfo {
+            id: format!("{id}::__invariant"),
+            module: definition.module.clone(),
+            ret: Ty::Bool,
+            is_async: false,
+            is_unsafe: false,
+            is_entry: false,
+            generics: definition.generics.clone(),
+            self_ty: Some(self_ty.clone()),
+            params: Vec::new(),
+            captures: Vec::new(),
+            is_closure: false,
+        };
+        let mut checker = FunctionChecker::new(ctx, options, info);
+        let slot = checker.fresh_local();
+        let ref_ty = Ty::Ref {
+            mutable: false,
+            inner: Box::new(self_ty.clone()),
+        };
+        checker.declare_local(LocalInfo {
+            id: slot,
+            name: "self".into(),
+            ty: ref_ty.clone(),
+            mutable: false,
+            is_self: true,
+            auto_deref: false,
+            span: definition.span,
+        });
+        checker.invariant_self = Some((slot, ref_ty.clone(), id.clone()));
+        let mut invariants = Vec::new();
+        for invariant in &decl.invariants {
+            let hir = checker.check_expr(&invariant.expr, Some(&Ty::Bool));
+            invariants.push(checker.expect_bool(hir, invariant.span));
+        }
+        drop(checker);
+        if let Some(structure) = ctx.hir.structs.get_mut(&id) {
+            structure.invariants = invariants.clone();
+            structure.invariant_self = slot;
+        }
+        // Build a callable invariant predicate so the backend can insert
+        // checks at construction sites.
+        let mut tail = HirExpr::new(HirExprKind::Bool(true), Ty::Bool, definition.span);
+        for invariant in invariants {
+            tail = HirExpr::new(
+                HirExprKind::Binary {
+                    op: saq_ast::BinaryOp::And,
+                    lhs: Box::new(tail),
+                    rhs: Box::new(invariant),
+                },
+                Ty::Bool,
+                definition.span,
+            );
+        }
+        let function_id = format!("{id}::__invariant");
+        let body = HirBlock {
+            statements: Vec::new(),
+            tail: Some(Box::new(tail)),
+            span: definition.span,
+        };
+        ctx.hir.functions.insert(
+            function_id.clone(),
+            HirFunction {
+                id: function_id,
+                module: definition.module.clone(),
+                name: "__invariant".into(),
+                generics: definition.generics.clone(),
+                params: vec![HirParam {
+                    slot,
+                    name: "self".into(),
+                    ty: ref_ty,
+                    is_self: true,
+                    mutable: false,
+                    span: definition.span,
+                }],
+                ret: Ty::Bool,
+                effects: BTreeSet::new(),
+                is_async: false,
+                is_unsafe: false,
+                is_public: false,
+                is_closure: false,
+                self_ty: Some(self_ty),
+                effects_explicit: false,
+                abi: None,
+                captures: Vec::new(),
+                body: Some(body),
+                contract: HirContract {
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    result_slot: None,
+                    span: None,
+                },
+                attrs: Vec::new(),
+                span: definition.span,
+                path: ctx
+                    .modules
+                    .get(&definition.module)
+                    .and_then(|module| module.path.clone()),
+            },
+        );
+    }
+}
+
+fn check_impl_signatures(ctx: &mut ProgramContext) {
+    let implementations = ctx.hir.impls.clone();
+    for implementation in implementations {
+        let Some(trait_id) = &implementation.trait_id else {
+            continue;
+        };
+        let Some(trait_def) = ctx.hir.traits.get(trait_id).cloned() else {
+            continue;
+        };
+        for method in &trait_def.methods {
+            let Some(function_id) = implementation.methods.get(&method.name) else {
+                continue;
+            };
+            let Some(function) = ctx.hir.functions.get(function_id).cloned() else {
+                continue;
+            };
+            if function.params.len() != method.params.len() {
+                ctx.diagnostics.push(
+                    Diagnostic::error(
+                        "T112",
+                        format!(
+                            "method `{}` has {} parameter(s), but trait `{}` declares {}",
+                            method.name,
+                            function.params.len(),
+                            trait_def.name,
+                            method.params.len()
+                        ),
+                    )
+                    .at(function.span),
+                );
+                continue;
+            }
+            // Substitute `Self` with the impl type before comparing.
+            let mut subst =
+                crate::hir::match_type(&implementation.self_ty, &implementation.self_ty)
+                    .unwrap_or_default();
+            subst
+                .types
+                .insert("Self".into(), implementation.self_ty.clone());
+            for (index, (actual, expected)) in
+                function.params.iter().zip(&method.params).enumerate()
+            {
+                let expected = expected.substitute(&subst);
+                let actual_ty = actual.ty.clone();
+                if let UnifyResult::Error(message) = {
+                    let mut inference = Inference::default();
+                    inference.unify(&expected, &actual_ty)
+                } {
+                    ctx.diagnostics.push(
+                        Diagnostic::error(
+                            "T113",
+                            format!(
+                                "method `{}` parameter {} type mismatch: {message}",
+                                method.name,
+                                index + 1
+                            ),
+                        )
+                        .at(actual.span),
+                    );
+                }
+            }
+            let expected_ret = method.ret.substitute(&subst);
+            if expected_ret != function.ret && !expected_ret.is_error() && !function.ret.is_error()
+            {
+                ctx.diagnostics.push(
+                    Diagnostic::error(
+                        "T114",
+                        format!(
+                            "method `{}` returns `{}`, but trait declares `{}`",
+                            method.name, function.ret, expected_ret
+                        ),
+                    )
+                    .at(function.span),
+                );
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// small helpers
+
+fn int_suffix_ty(suffix: &str) -> Option<Ty> {
+    Some(match suffix {
+        "i8" => Ty::I8,
+        "i16" => Ty::I16,
+        "i32" => Ty::I32,
+        "i64" => Ty::I64,
+        "u8" => Ty::U8,
+        "u16" => Ty::U16,
+        "u32" => Ty::U32,
+        "u64" => Ty::U64,
+        "usize" => Ty::Usize,
+        "char" => Ty::Char,
+        _ => return None,
+    })
+}
+
+fn default_int_ty(value: u128) -> Ty {
+    if value <= i32::MAX as u128 {
+        Ty::I32
+    } else if value <= i64::MAX as u128 {
+        Ty::I64
+    } else {
+        Ty::U64
+    }
+}
+
+fn fits_integer(value: u128, ty: &Ty) -> bool {
+    match ty {
+        Ty::I8 => value <= i8::MAX as u128,
+        Ty::I16 => value <= i16::MAX as u128,
+        Ty::I32 => value <= i32::MAX as u128,
+        Ty::I64 => value <= i64::MAX as u128,
+        Ty::U8 => value <= u8::MAX as u128,
+        Ty::U16 => value <= u16::MAX as u128,
+        Ty::U32 => value <= u32::MAX as u128,
+        Ty::U64 | Ty::Usize => value <= u64::MAX as u128,
+        Ty::Char => value <= char::MAX as u32 as u128,
+        Ty::Error => true,
+        _ => true,
+    }
+}
+
+fn fits_neg_integer(value: u128, ty: &Ty) -> bool {
+    match ty {
+        Ty::I8 => value <= (i8::MAX as u128) + 1,
+        Ty::I16 => value <= (i16::MAX as u128) + 1,
+        Ty::I32 => value <= (i32::MAX as u128) + 1,
+        Ty::I64 => value <= (i64::MAX as u128) + 1,
+        Ty::Error => true,
+        _ => false,
+    }
+}
+
+fn type_args_subst(generics: &[GenericInfo], args: &[Ty]) -> Subst {
+    let mut subst = Subst::default();
+    for (generic, arg) in generics.iter().zip(args) {
+        if matches!(generic.kind, GenericKind::Type) {
+            subst.types.insert(generic.name.clone(), arg.clone());
+        }
+    }
+    subst
+}
+
+fn struct_args_subst(structure: &HirStruct, args: &[Ty]) -> Subst {
+    type_args_subst(&structure.generics, args)
+}
+
+fn enum_id(ty: &Ty) -> EnumId {
+    match ty {
+        Ty::Enum(path) => format!("{}::{}", path.module, path.name),
+        _ => String::new(),
+    }
+}
+
+fn variant_index(program: &HirProgram, ty: &Ty, name: &str) -> usize {
+    let Ty::Enum(path) = ty else {
+        return 0;
+    };
+    program
+        .enums
+        .get(&format!("{}::{}", path.module, path.name))
+        .and_then(|definition| {
+            definition
+                .variants
+                .iter()
+                .position(|variant| variant.name == name)
+        })
+        .unwrap_or(0)
+}
+
+fn block_always_returns(block: &HirBlock) -> bool {
+    if let Some(tail) = &block.tail {
+        if expr_diverges(tail) {
+            return true;
+        }
+    }
+    for stmt in &block.statements {
+        match &stmt.kind {
+            HirStmtKind::Return(_) | HirStmtKind::Break | HirStmtKind::Continue => return true,
+            HirStmtKind::Expr(expr) if expr_diverges(expr) => return true,
+            HirStmtKind::Loop { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_diverges(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_always_returns(then_block)
+                && else_branch
+                    .as_ref()
+                    .map(|branch| expr_diverges(branch))
+                    .unwrap_or(false)
+        }
+        HirExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| expr_diverges(&arm.body))
+        }
+        HirExprKind::Block(block) => block_always_returns(block),
+        HirExprKind::Call {
+            target: CallTarget::Intrinsic(Intrinsic::Panic | Intrinsic::Exit),
+            ..
+        } => true,
+        _ => matches!(expr.ty, Ty::Never),
+    }
+}
+
+fn types_comparable(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+            | Ty::Ref { .. }
+            | Ty::Ptr(_)
+    ) || ty.is_error()
+}
+
+fn is_printable(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Char
+            | Ty::String
+    )
+}
+
+fn pattern_binds(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Binding { .. } => true,
+        PatternKind::Enum { payload, .. } => payload.iter().any(pattern_binds),
+        PatternKind::EnumStruct { fields, .. } => {
+            fields.iter().any(|(_, pattern)| pattern_binds(pattern))
+        }
+        PatternKind::Or(alternatives) => alternatives.iter().any(pattern_binds),
+        _ => false,
+    }
+}
+
+fn is_unsuffixed_numeric(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int { suffix: None, .. } | ExprKind::Float { suffix: None, .. } => true,
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => is_unsuffixed_numeric(expr),
+        _ => false,
+    }
+}
+
+fn binary_op_name(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "&&",
+        BinaryOp::Or => "||",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitXor => "^",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+    }
+}
+
+#[derive(Default)]
+struct Coverage {
+    variants: BTreeSet<usize>,
+    bools: BTreeSet<bool>,
+    has_wildcard: bool,
+}
+
+impl Coverage {
+    fn record(&mut self, pattern: &HirPattern) {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Binding { .. } => self.has_wildcard = true,
+            HirPatternKind::Literal(LiteralPattern::Bool(value)) => {
+                self.bools.insert(*value);
+            }
+            HirPatternKind::Enum { variant, .. } => {
+                self.variants.insert(*variant);
+            }
+            HirPatternKind::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.record(alternative);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pattern_is_catch_all(pattern: &HirPattern) -> bool {
+    match &pattern.kind {
+        HirPatternKind::Wildcard | HirPatternKind::Binding { .. } => true,
+        HirPatternKind::Or(alternatives) => alternatives.iter().any(pattern_is_catch_all),
+        _ => false,
+    }
+}
+
+fn is_exhaustive(ty: &Ty, coverage: &Coverage, program: &HirProgram) -> bool {
+    if coverage.has_wildcard {
+        return true;
+    }
+    match ty {
+        Ty::Bool => coverage.bools.len() == 2,
+        Ty::Enum(path) => {
+            if let Some(definition) = program
+                .enums
+                .get(&format!("{}::{}", path.module, path.name))
+            {
+                coverage.variants.len() >= definition.variants.len()
+            } else {
+                false
+            }
+        }
+        Ty::Error => true,
+        _ => false,
+    }
+}

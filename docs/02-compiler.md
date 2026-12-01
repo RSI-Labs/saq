@@ -1,0 +1,172 @@
+# 02 — Compiler implementation
+
+## Frontend
+
+### Lexer
+
+- UTF-8, byte spans; ASCII identifiers plus Unicode letters.
+- Line/block comments (nested), doc comments preserved for tooling.
+- Integer bases 2/8/10/16, underscores, suffixes.
+- Floating literals with exponents/suffixes; ranges are lexed separately
+  (`1..2` is not a float).
+- String/char escapes including `\u{...}`.
+- Errors are collected; the lexer always emits `Eof`.
+
+### Parser
+
+- Hand-written recursive descent; no parser generator dependency.
+- Declarations: module/import/const/struct/enum/trait/impl/fn/type alias/extern.
+- Visibility `export`/`pub`; attributes.
+- Generics with type/const/lifetime params and trait bounds.
+- Effects and contracts.
+- Expressions follow the draft precedence table; struct literals are
+  suppressed in `if`/`while`/`match`/`for` header positions.
+- Every AST node has a source span.
+- Item-level recovery skips to a synchronisation point; parse errors never
+  panic. Fuzz tests cover random token soup and truncated valid programs.
+
+## Semantic core
+
+### Name resolution
+
+`ProgramContext` collects modules and symbols, resolves imports and visibility,
+validates duplicate modules/types/functions, and builds module scopes. Both
+`std.io.println` and `io.println` resolve for `import std.io;`.
+
+### Types
+
+`Ty` is structural and monomorphism-friendly:
+
+```text
+Bool I8..I64 U8..U64 Usize F32 F64 Char String Void
+Struct(TypePath) Enum(TypePath) Array(Ty, ArraySize) Slice(Ty)
+Ref{mutable,inner} Ptr(Ty) Fn{params,ret} Closure{params,ret}
+Dyn([TraitId]) Task(Ty) Range(Ty) Param(String) Infer(u32) Never Error
+```
+
+`Subst` maps type parameters and const parameters. `Inference` is a small
+union-find-style table with occurs check.
+
+### Bounds and traits
+
+- `HirTrait` stores method signatures with `Self` represented as `Param("Self")`.
+- `HirImpl` stores `trait_id`, self type, generics and method `FunctionId`s.
+- Generic calls create fresh variables for type params, unify argument/return
+  types, and require `find_impl` for each bound.
+- Dynamic dispatch creates a vtable in the backend; the method slot order is the
+  trait declaration order.
+
+### Effects
+
+Effects are inferred by a fixed point over HIR:
+
+- explicit sets are fixed;
+- private omitted sets accumulate effects of direct calls, trait methods,
+  intrinsics, indirect calls with a matching function/closure signature, and
+  `unsafe` blocks;
+- public omitted functions with non-empty inferred effects are rejected (`E002`);
+- explicit functions are checked for undeclared callee effects (`E001`);
+- effect policy allow/deny is enforced (`E003`/`E004`);
+- trait implementations must stay within explicitly declared trait effects.
+
+### Ownership/borrow checker
+
+The checker walks HIR with a per-function local table. A loan records:
+
+```text
+origin local, mutable?, tied-to reference local?, temporary?
+```
+
+Loans tied to a reference local expire after that local's last use (computed
+from source spans). Temporary loans expire at the end of the statement where
+they were created. Branches/arms merge moved sets and loan sets; loops process
+the body and merge end state.
+
+Checked errors include use-after-move, move/borrow conflicts, reading while
+mutably borrowed, immutable assignment, `&mut` of immutable place, dangling
+local reference returns, write through `&`, and move-out-of-reference.
+
+### Contracts and invariants
+
+- `requires` is type-checked in parameter scope.
+- `ensures` is checked with a synthetic `result` local and may contain `old`.
+- Struct invariants are checked as boolean expressions over an implicit `self`
+  reference. A synthetic `__invariant` function is generated and called by the
+  backend at construction and after field assignment.
+- Contract mode `off` suppresses runtime checks in codegen.
+
+## HIR and lowering
+
+HIR is name-resolved and fully typed:
+
+- every expression carries `ty` and `span`;
+- calls carry concrete callee IDs, type arguments and const arguments;
+- locals are numeric slots; patterns bind slots;
+- generic templates retain `Ty::Param`/const params and are cloned/substituted
+  by the backend;
+- closures become separate HIR functions with capture slots;
+- struct invariants become HIR functions.
+
+### LLVM backend
+
+The backend emits a textual LLVM module:
+
+- target triple from the host target;
+- one private constant per string literal;
+- opaque pointers (`ptr`), literal struct/array types;
+- struct layouts: fields in declaration order, natural alignment;
+- enums: `{ i32 tag, [N x i8] payload }`, payload aligned after the tag;
+- slices: `{ ptr, i64 }`; strings: `{ ptr, i64 }`;
+- trait objects/closures: `{ ptr, ptr }`;
+- arrays: `[N x T]`; vectors not yet.
+
+Functions are generated from HIR with LLVM SSA temporaries and allocas hoisted
+into the entry block. Locals are allocas; aggregates are loaded/stored by value.
+
+Generic instantiations are keyed by `(function id, type args, const args)`;
+cross-module instantiation uses `linkonce_odr` so duplicate copies link safely.
+Cross-module calls use deterministic symbols `saq_f_<hash(id)>`.
+
+### Async lowering
+
+For `async fn f(args) -> T`:
+
+```text
+@f.body(args...) -> T          normal body
+@f.runner(ptr ctx) -> ptr      unpack ctx, call body, heap-box result
+@f(args...) -> ptr             heap-allocate ctx, saq_task_spawn(runner)
+```
+
+`await` calls `saq_task_await`, loads the result from the box, and frees the box.
+The C runtime uses `pthread_create`/`pthread_join`; task handles are opaque.
+This keeps the public ABI stable and allows a future state-machine lowering to
+be an internal backend change.
+
+### Closures
+
+Closure values are `{ fn ptr, env ptr }`. Environment layout is a struct of
+capture types. Captures by value copy; `&`/`&mut` captures store pointers.
+Closure functions receive a hidden first `ptr %env` parameter and initialize
+capture slots from it.
+
+### Runtime
+
+`saq-codegen/src/runtime.c` provides print functions (integers/floats/bool/
+char/UTF-8 strings), panic/assert/contract/bounds/divide-by-zero failures,
+`malloc`-backed alloc/free, string equality/ordering, pthread task spawn/await/
+cancel, and math helpers. Clang links it into every executable.
+
+## Diagnostics
+
+Stable code families:
+
+- `P***` lexer/parser;
+- `S***` module/name/signature;
+- `T***` types, effects, contracts, unsafe, inference;
+- `B***` ownership/borrow;
+- `E***` effect propagation/policy;
+- `G***` LLVM lowering/codegen;
+- `B1xx` build system.
+
+Diagnostics carry spans, file paths when known, notes and help text. `saq check`
+renders source snippets.

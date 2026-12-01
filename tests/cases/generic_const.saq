@@ -1,0 +1,11 @@
+// expect: 7
+module test.generic_const;
+fn first<const N: usize>(values: [i64; N]) -> i64 effect pure {
+    return values[0];
+}
+fn main() -> i64 {
+    let values: [i64; 3] = [7, 8, 9];
+    print(first(values));
+    print("\n");
+    return 0;
+}

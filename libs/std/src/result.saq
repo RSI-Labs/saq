@@ -1,0 +1,20 @@
+module std.result;
+
+export enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+export fn unwrap<T, E>(value: Result<T, E>) -> T effect [process] {
+    match value {
+        Result.Ok(item) => { return item; },
+        Result.Err(_) => { panic("attempted to unwrap Err"); },
+    }
+}
+
+export fn unwrap_err<T, E>(value: Result<T, E>) -> E effect [process] {
+    match value {
+        Result.Ok(_) => { panic("attempted to unwrap_err Ok"); },
+        Result.Err(error) => { return error; },
+    }
+}

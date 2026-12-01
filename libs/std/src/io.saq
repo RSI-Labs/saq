@@ -1,0 +1,27 @@
+module std.io;
+
+export fn print_text(value: string) -> void effect [io] {
+    print(value);
+}
+
+export fn println(value: string) -> void effect [io] {
+    print(value);
+    print("\n");
+}
+
+export fn print_i64(value: i64) -> void effect [io] {
+    print(value);
+}
+
+export fn println_i64(value: i64) -> void effect [io] {
+    print(value);
+    print("\n");
+}
+
+export fn print_bool(value: bool) -> void effect [io] {
+    print(value);
+}
+
+export fn newline() -> void effect [io] {
+    print("\n");
+}

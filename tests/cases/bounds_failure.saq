@@ -1,0 +1,8 @@
+// exit: 134
+module test.bounds_failure;
+fn main() -> i64 {
+    let values: [i64; 2] = [1, 2];
+    let index: i64 = 3;
+    print(values[index]);
+    return 0;
+}

@@ -1,0 +1,13 @@
+module test.closure_capture;
+// expect: 2
+fn main() -> i64 {
+    let mut count: i64 = 0;
+    let inc = fn[&mut count]() -> void {
+        count += 1;
+    };
+    inc();
+    inc();
+    print(count);
+    print("\n");
+    return 0;
+}

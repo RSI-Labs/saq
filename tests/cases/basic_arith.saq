@@ -1,0 +1,29 @@
+module test.basic;
+// expect: 45
+// expect: 1 2 4 
+// expect: 10
+// expect: true
+fn main() -> i64 {
+    let mut total: i64 = 0;
+    for i in 0i64..10i64 {
+        total += i;
+    }
+    print(total);
+    print("\n");
+    let mut i: i64 = 0;
+    let mut second: i64 = 0;
+    while i < 10 {
+        i += 1;
+        if i == 3 { continue; }
+        if i == 5 { break; }
+        if i > 1 { print(" "); }
+        print(i);
+        second += i;
+    }
+    print("\n");
+    print(if total == 45 { 10 } else { 20 });
+    print("\n");
+    print(true && !false);
+    print("\n");
+    return 0;
+}

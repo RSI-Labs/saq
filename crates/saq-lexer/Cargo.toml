@@ -1,0 +1,11 @@
+[package]
+name = "saq-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-common = { path = "../saq-common" }
+thiserror.workspace = true
+
+[dev-dependencies]

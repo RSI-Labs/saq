@@ -1,0 +1,14 @@
+module test.closures;
+// expect: 40
+// expect: 42
+fn add_one(x: i64) -> i64 effect pure { return x + 1; }
+fn main() -> i64 {
+    let factor: i64 = 10;
+    let mul = fn[factor](x: i64) -> i64 { return x * factor; };
+    print(mul(4));
+    print("\n");
+    let f = add_one;
+    print(f(41));
+    print("\n");
+    return 0;
+}

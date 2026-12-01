@@ -1,0 +1,9 @@
+module std.string;
+
+export fn equal(a: string, b: string) -> bool effect pure {
+    return a == b;
+}
+
+export fn not_equal(a: string, b: string) -> bool effect pure {
+    return a != b;
+}

@@ -1,0 +1,20 @@
+[package]
+name = "saq-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-common = { path = "../saq-common" }
+saq-ast = { path = "../saq-ast" }
+saq-parser = { path = "../saq-parser" }
+saq-semantic = { path = "../saq-semantic" }
+saq-codegen = { path = "../saq-codegen" }
+saq-driver = { path = "../saq-driver" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+saq-server = { path = "../saq-server" }
+tempfile.workspace = true

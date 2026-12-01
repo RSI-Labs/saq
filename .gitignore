@@ -1,0 +1,9 @@
+/target/
+**/.saq/
+*.o
+*.dylib
+*.so
+*.a
+*.exe
+examples/project/project-demo
+/tmp/

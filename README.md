@@ -1,0 +1,211 @@
+# Saq
+
+Saq 是一个面向 AI Agent 时代的静态编译系统编程语言、编译器、LLVM 后端和全局增量构建系统。本仓库依据 [`draft/language_specs.md`](draft/language_specs.md) 与 [`draft/building_system.md`](draft/building_system.md) 从零实现。
+
+**状态：v0.1 可用的端到端实现。** 当前实现可以编译真实的 Saq 程序为原生可执行文件，并通过增量模块缓存、全局构建服务器、引用图、Pin/Trash/Cost-aware GC 在多个 Agent/项目之间共享产物。
+
+```bash
+cargo build --workspace
+./target/debug/saq run examples/hello.saq
+./target/debug/saq test .
+./target/debug/saq build examples/project
+./target/debug/saq server --bind 127.0.0.1:7878 --root ~/.saq/global
+```
+
+## 1. 已实现的语言
+
+| 领域 | 实现 |
+|---|---|
+| 模块 | `module a.b;`、显式 `import`、`as` 别名、跨模块类型/函数/trait/常量、循环导入检测 |
+| 类型 | `bool`、`i8..i64`、`u8..u64`、`usize`、`f32/f64`、`char`、`string`、`void`、数组、切片、引用、原始指针、函数类型、泛型、`dyn Trait` |
+| 数据结构 | struct、tagged-union enum（unit/tuple/struct payload）、const、type alias、struct invariant |
+| 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
+| 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
+| 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、泛型单态化、const generics |
+| 安全 | move/borrow 检查（NLL 风格最后使用）、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
+| Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
+| FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
+| Async | `async fn` + `await`、Opaque Task handle、pthread 运行时、跨模块 async、async main、Task 取消运行时 |
+| 标准库 | `std.io`、`std.math`、`std.option`、`std.result`、`std.string` |
+
+语言参考见 [`docs/01-language.md`](docs/01-language.md)。与 draft 的逐条映射见 [`docs/00-overview.md`](docs/00-overview.md)。
+
+## 2. 编译器架构
+
+```text
+.saq source
+   │  Lexer (saq-lexer)
+   ▼
+  AST (saq-ast)
+   │  Recursive-descent parser (saq-parser)
+   ▼
+Program / module scopes (saq-semantic::program)
+   │  Name resolution, type checking, generics, traits, effects
+   ▼
+HIR (saq-semantic::hir)
+   │  Effect inference/policy, ownership/borrow checking, contracts
+   ▼
+Monomorphic LLVM IR (saq-codegen)
+   │  textual LLVM IR + clang
+   ▼
+native object(s) ── link with C runtime (print/panic/alloc/async task)
+   ▼
+executable
+```
+
+关键实现选择：
+
+- **LLVM 后端输出 textual LLVM IR，再由 clang 汇编/链接。** 这样不绑定某个 LLVM shared library 版本，同时仍使用 LLVM 的优化、寄存器分配、目标文件和链接器。每个模块生成的 LLVM IR 可以独立编译成 `.o`。
+- **泛型单态化。** HIR 保留模板；调用点按具体类型/const 参数实例化，`linkonce_odr` 保证跨模块重复实例化可以安全链接。
+- **静态 + 动态 trait。** 静态调用直接解析到 impl；`dyn Trait` 使用 `{ data_ptr, vtable_ptr }`，vtable 是稳定顺序的 `[N x ptr]`。
+- **Async 使用 Opaque Task Handle + stackful runtime。** 公共 ABI 只暴露 `ptr` Task handle，不暴露状态机布局；body/runner/wrapper 三个 LLVM 函数实现 spawn/await。这样 async 语义与跨模块 ABI 稳定，同时保留后续替换为状态机 lowering 的空间。
+- **Closure 环境。** 闭包值是 `{ fn_ptr, env_ptr }`；显式捕获的变量复制或按引用存入 env，闭包函数通过隐藏 env 参数恢复捕获。
+- **诊断带稳定 code。** `P***` 解析、`S***` 名称/签名、`T***` 类型/effect/contract、`B***` 所有权、`E***` effect 策略。`saq check` 返回文件/行列和源码片段。
+
+## 3. 构建系统
+
+`saq.toml`：
+
+```toml
+[package]
+name = "demo"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[build]
+optimization = "O3"
+contracts = "runtime"
+# allowed_effects = ["io", "alloc"]
+# denied_effects = ["process"]
+
+[dependencies]
+mathlib = { path = "../mathlib", version = "0.1.0" }
+```
+
+构建特性：
+
+- 扫描项目与 path 依赖的 `src`，从 entry module 沿 import 图做拓扑排序；
+- 每个 module 独立生成 LLVM IR、编译 object，最终链接；
+- `ActionKey = hash(compiler version, module source hash, interface hash, transitive dependency source hash, optimization, target, contract mode, effect policy)`；
+- 本地全局 cache 默认在 `~/.saq/cache`（`SAQ_CACHE_DIR` 可覆盖）。每个 action 有 `module.o`、`module.ll`、`metadata.json`，object 同时进入 CAS；
+- 文件锁防止多个 Agent/进程重复编译同一 action；同进程/跨进程 double-check cache；
+- 只改动 main 时，未变模块 object 直接复用；
+- 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、ABI version；
+- `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
+- 默认 cache 路径是全局的，多个仓库共享同一个 action namespace。
+
+详见 [`docs/04-build-system.md`](docs/04-build-system.md)。
+
+## 4. 全局构建管理器
+
+`saqd`（`saq server`）提供：
+
+- 客户端注册、心跳、租约过期、三种 mode（native/local_docker/remote）；
+- dependency/checksum 引用图；
+- artifact Put/Lookup/Get、依赖声明、Pin/Unpin；
+- Trash、restore、禁用 trash 时直接删除；
+- 成本感知 GC：引用/可达性、Pin、cache limit、reuse hits、fetch cost、rarity/age 评分；
+- per-key compile action claim/complete，保证多个 Agent 只编译一次；
+- worker 注册接口；
+- 可操作 dashboard、Prometheus `/metrics`、结构化 `/v1/logs`；
+- 配置 API（cache size、log size、pin/trash、lease、默认 optimization、最大并发）。
+
+启动：
+
+```bash
+./target/debug/saq server --bind 127.0.0.1:7878 --root ~/.saq/global
+# 浏览器打开 http://127.0.0.1:7878/
+```
+
+远端缓存构建：
+
+```bash
+./target/debug/saq build examples/project --server http://127.0.0.1:7878
+```
+
+详见 [`docs/05-global-manager.md`](docs/05-global-manager.md)。
+
+## 5. CLI
+
+```text
+saq check <file|project>        类型/effect/ownership 检查
+saq build <file|project>        编译为原生可执行文件
+saq run <file|project>          编译并运行
+saq test [path]                 运行 tests/ 下的端到端程序
+saq abi <file|project>          输出稳定 module interface JSON
+saq hir <file>                  输出 checked HIR（调试）
+saq server                      启动全局构建服务器
+```
+
+`saq test` 的测试文件可以写：
+
+```saq
+// expect: 42
+// exit: 0
+module test.example;
+fn main() -> i64 { print(42); print("\n"); return 0; }
+```
+
+## 6. 测试与稳定性证据
+
+当前测试覆盖：
+
+- lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
+- parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
+- 26 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async、cancellation、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 31 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
+- 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
+- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、4 线程并发构建、server-backed remote cache、denied effect policy；
+- 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
+
+运行：
+
+```bash
+./scripts/check.sh
+```
+
+或单独：
+
+```bash
+cargo test --workspace -- --test-threads=1
+./target/debug/saq test .
+```
+
+## 7. 目录
+
+```text
+crates/saq-common       Span、诊断、hash、target、编译选项
+crates/saq-lexer        Lexer + token
+crates/saq-ast          AST
+crates/saq-parser       递归下降 parser + 错误恢复
+crates/saq-semantic     名称解析、类型、泛型、trait、effect、contract、borrow、HIR、interface
+crates/saq-codegen      HIR -> textual LLVM IR、vtable、async、closure、runtime
+crates/saq-driver       parse -> analyze -> codegen -> link
+crates/saq-build        manifest、module graph、action cache、CAS、server client、test runner
+crates/saq-server       全局构建管理器 HTTP server + dashboard
+crates/saq-cli          saq 命令行
+libs/std                Saq 标准库源码
+tests/cases             端到端 conformance 程序
+examples/               示例与多模块项目
+docs/                   设计、语言、ABI、构建系统、测试文档
+draft/                  原始设计稿
+```
+
+## 8. 设计边界与后续
+
+本 v0.1 明确保留的边界：
+
+- async 采用 stackful opaque handle，尚未 lower 成 LLVM 状态机；公共 ABI 已经是稳定的 opaque handle。
+- package 依赖当前支持 path + version 元数据，未实现完整 semver registry 下载/签名。
+- 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
+- trait 不支持 inheritance/associated types/default methods/specialization。
+- worker 注册/action claim 已实现，远程 worker 执行循环是后续工作。
+- LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
+- 没有自动 drop glue/GC；ownership 负责值语义，`alloc/free` 是显式 raw 内存 API。
+
+详细路线见 [`docs/07-roadmap.md`](docs/07-roadmap.md)。
+
+## 9. License
+
+MIT OR Apache-2.0。

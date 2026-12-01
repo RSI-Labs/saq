@@ -1,0 +1,206 @@
+//! Stable module interface metadata.
+
+use crate::hir::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModuleInterface {
+    pub module: String,
+    pub compiler_version: String,
+    pub functions: Vec<InterfaceFunction>,
+    pub structs: Vec<InterfaceStruct>,
+    pub enums: Vec<InterfaceEnum>,
+    pub traits: Vec<InterfaceTrait>,
+    pub consts: Vec<InterfaceConst>,
+    pub abi_version: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceFunction {
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<String>,
+    pub ret: String,
+    pub effects: Vec<String>,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+    pub abi: Option<String>,
+    pub generics: Vec<String>,
+    pub contract: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceStruct {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+    pub generics: Vec<String>,
+    pub invariants: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceEnum {
+    pub name: String,
+    pub variants: Vec<(String, Vec<(String, String)>)>,
+    pub generics: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceTrait {
+    pub name: String,
+    pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceConst {
+    pub name: String,
+    pub ty: String,
+}
+
+impl ModuleInterface {
+    pub fn from_program(program: &HirProgram, module: &str) -> Self {
+        let mut functions = Vec::new();
+        for function in program.functions.values() {
+            if function.module != module || function.is_closure || function.is_extern() {
+                continue;
+            }
+            if !function.is_public {
+                continue;
+            }
+            functions.push(InterfaceFunction {
+                name: function.name.clone(),
+                symbol: function.abi.clone().unwrap_or_else(|| {
+                    format!(
+                        "saq_f_{}",
+                        &saq_common::hash_bytes(function.id.as_bytes())[..16]
+                    )
+                }),
+                params: function
+                    .params
+                    .iter()
+                    .map(|param| param.ty.to_string())
+                    .collect(),
+                ret: function.ret.to_string(),
+                effects: function.effects.iter().cloned().collect(),
+                is_async: function.is_async,
+                is_unsafe: function.is_unsafe,
+                abi: function.abi.clone(),
+                generics: function
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .collect(),
+                contract: !function.contract.is_empty(),
+            });
+        }
+        functions.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut structs = Vec::new();
+        for structure in program.structs.values() {
+            if structure.module != module {
+                continue;
+            }
+            structs.push(InterfaceStruct {
+                name: structure.name.clone(),
+                fields: structure
+                    .fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.ty.to_string()))
+                    .collect(),
+                generics: structure
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .collect(),
+                invariants: structure.invariants.len(),
+            });
+        }
+        structs.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut enums = Vec::new();
+        for enumeration in program.enums.values() {
+            if enumeration.module != module {
+                continue;
+            }
+            enums.push(InterfaceEnum {
+                name: enumeration.name.clone(),
+                variants: enumeration
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        (
+                            variant.name.clone(),
+                            variant
+                                .fields
+                                .iter()
+                                .map(|field| (field.name.clone(), field.ty.to_string()))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                generics: enumeration
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .collect(),
+            });
+        }
+        enums.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut traits = Vec::new();
+        for trait_def in program.traits.values() {
+            if trait_def.module != module {
+                continue;
+            }
+            traits.push(InterfaceTrait {
+                name: trait_def.name.clone(),
+                methods: trait_def
+                    .methods
+                    .iter()
+                    .map(|method| {
+                        (
+                            method.name.clone(),
+                            method.params.iter().map(|ty| ty.to_string()).collect(),
+                            method.ret.to_string(),
+                            method.effects.iter().cloned().collect(),
+                        )
+                    })
+                    .collect(),
+            });
+        }
+        traits.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut consts = Vec::new();
+        for constant in program.consts.values() {
+            if constant.module != module {
+                continue;
+            }
+            consts.push(InterfaceConst {
+                name: constant.name.clone(),
+                ty: constant.ty.to_string(),
+            });
+        }
+        consts.sort_by(|a, b| a.name.cmp(&b.name));
+
+        Self {
+            module: module.to_string(),
+            compiler_version: saq_common::compiler_version().to_string(),
+            functions,
+            structs,
+            enums,
+            traits,
+            consts,
+            abi_version: 1,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("interface serialization")
+    }
+
+    pub fn hash(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("interface", self.to_json());
+        saq_common::hash_bytes(self.to_json().as_bytes())
+    }
+}

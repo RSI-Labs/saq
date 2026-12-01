@@ -1,0 +1,1518 @@
+//! Module collection, name scopes and signature resolution.
+
+use crate::hir::*;
+use crate::ty::{ArraySize, Subst, Ty, TypePath};
+use saq_ast::*;
+use saq_common::{Diagnostic, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct ImportBinding {
+    pub module: String,
+    pub alias: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModuleScope {
+    pub imports: Vec<ImportBinding>,
+    pub types: BTreeSet<String>,
+    pub functions: BTreeSet<String>,
+    pub consts: BTreeSet<String>,
+    pub traits: BTreeSet<String>,
+}
+
+impl ModuleScope {
+    pub fn import_for(&self, alias: &str) -> Option<&ImportBinding> {
+        self.imports.iter().find(|import| import.alias == alias)
+    }
+
+    pub fn imports_module(&self, module: &str) -> bool {
+        self.imports.iter().any(|import| import.module == module)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FnEntry {
+    pub id: FunctionId,
+    pub module: String,
+    pub decl: FnDecl,
+    /// `None` for module-level functions, `Some` for impl methods.
+    pub impl_index: Option<usize>,
+    pub self_ty: Option<Ty>,
+    pub generics: Vec<GenericInfo>,
+    pub trait_id: Option<TraitId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProgramContext {
+    pub modules: BTreeMap<String, Module>,
+    pub scopes: BTreeMap<String, ModuleScope>,
+    pub structs: BTreeMap<StructId, StructDecl>,
+    pub struct_modules: BTreeMap<StructId, String>,
+    pub enums: BTreeMap<EnumId, EnumDecl>,
+    pub enum_modules: BTreeMap<EnumId, String>,
+    pub traits: BTreeMap<TraitId, TraitDecl>,
+    pub trait_modules: BTreeMap<TraitId, String>,
+    pub aliases: BTreeMap<(String, String), TypeAliasDecl>,
+    pub consts: BTreeMap<ConstId, ConstDecl>,
+    pub const_modules: BTreeMap<ConstId, String>,
+    pub fn_entries: BTreeMap<FunctionId, FnEntry>,
+    pub module_functions: BTreeMap<(String, String), FunctionId>,
+    pub impls: Vec<ImplDecl>,
+    pub impl_modules: Vec<String>,
+    pub hir: HirProgram,
+    pub diagnostics: Vec<Diagnostic>,
+    pub entry: Option<FunctionId>,
+    pub duplicate_modules: BTreeSet<String>,
+    pub next_synthetic: usize,
+}
+
+impl ProgramContext {
+    pub fn build(modules: Vec<Module>) -> Self {
+        let mut context = ProgramContext::default();
+        context.collect_modules(modules);
+        context.collect_items();
+        context.build_scopes();
+        context.build_skeleton();
+        context.find_entry();
+        context
+    }
+
+    pub fn diagnostics_mut(&mut self) -> &mut Vec<Diagnostic> {
+        &mut self.diagnostics
+    }
+
+    fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message).at(span));
+    }
+
+    fn collect_modules(&mut self, modules: Vec<Module>) {
+        for module in modules {
+            let name = module.name.display();
+            if self.modules.contains_key(&name) {
+                self.duplicate_modules.insert(name.clone());
+                self.diagnostics.push(
+                    Diagnostic::error("S001", format!("duplicate module `{name}`"))
+                        .at(module.name.span),
+                );
+                continue;
+            }
+            self.modules.insert(name, module);
+        }
+        self.hir.modules = self.modules.keys().cloned().collect();
+    }
+
+    fn collect_items(&mut self) {
+        let module_names: Vec<String> = self.modules.keys().cloned().collect();
+        for module_name in module_names {
+            let module = self.modules.get(&module_name).expect("module").clone();
+            for item in &module.items {
+                match item {
+                    Item::Import(_) => {}
+                    Item::Const(decl) => {
+                        let id = format!("{module_name}::{}", decl.name);
+                        if self.consts.contains_key(&id) {
+                            self.error(
+                                "S002",
+                                format!(
+                                    "duplicate constant `{}` in module `{module_name}`",
+                                    decl.name
+                                ),
+                                decl.span,
+                            );
+                        } else {
+                            self.consts.insert(id.clone(), decl.clone());
+                            self.const_modules.insert(id, module_name.clone());
+                        }
+                    }
+                    Item::Struct(decl) => {
+                        let id = format!("{module_name}::{}", decl.name);
+                        if self.structs.contains_key(&id) || self.enums.contains_key(&id) {
+                            self.error(
+                                "S003",
+                                format!("duplicate type `{}` in module `{module_name}`", decl.name),
+                                decl.span,
+                            );
+                        } else {
+                            self.structs.insert(id.clone(), decl.clone());
+                            self.struct_modules.insert(id, module_name.clone());
+                        }
+                    }
+                    Item::Enum(decl) => {
+                        let id = format!("{module_name}::{}", decl.name);
+                        if self.structs.contains_key(&id) || self.enums.contains_key(&id) {
+                            self.error(
+                                "S004",
+                                format!("duplicate type `{}` in module `{module_name}`", decl.name),
+                                decl.span,
+                            );
+                        } else {
+                            self.enums.insert(id.clone(), decl.clone());
+                            self.enum_modules.insert(id, module_name.clone());
+                        }
+                    }
+                    Item::Trait(decl) => {
+                        let id = format!("{module_name}::{}", decl.name);
+                        if self.traits.contains_key(&id) {
+                            self.error(
+                                "S005",
+                                format!(
+                                    "duplicate trait `{}` in module `{module_name}`",
+                                    decl.name
+                                ),
+                                decl.span,
+                            );
+                        } else {
+                            self.traits.insert(id.clone(), decl.clone());
+                            self.trait_modules.insert(id, module_name.clone());
+                        }
+                    }
+                    Item::TypeAlias(decl) => {
+                        let key = (module_name.clone(), decl.name.clone());
+                        if self.aliases.contains_key(&key) {
+                            self.error(
+                                "S006",
+                                format!("duplicate type alias `{}`", decl.name),
+                                decl.span,
+                            );
+                        } else {
+                            self.aliases.insert(key, decl.clone());
+                        }
+                    }
+                    Item::Fn(decl) => {
+                        let id = format!("{module_name}::{}", decl.name);
+                        if self.fn_entries.contains_key(&id) {
+                            self.error(
+                                "S007",
+                                format!(
+                                    "duplicate function `{}` in module `{module_name}`",
+                                    decl.name
+                                ),
+                                decl.span,
+                            );
+                        } else {
+                            self.fn_entries.insert(
+                                id.clone(),
+                                FnEntry {
+                                    id: id.clone(),
+                                    module: module_name.clone(),
+                                    decl: decl.clone(),
+                                    impl_index: None,
+                                    self_ty: None,
+                                    generics: Vec::new(),
+                                    trait_id: None,
+                                },
+                            );
+                            self.module_functions
+                                .insert((module_name.clone(), decl.name.clone()), id);
+                        }
+                    }
+                    Item::Extern(block) => {
+                        for decl in &block.functions {
+                            let id = format!("{module_name}::{}", decl.name);
+                            if self.fn_entries.contains_key(&id) {
+                                self.error(
+                                    "S008",
+                                    format!("duplicate symbol `{}`", decl.name),
+                                    decl.span,
+                                );
+                            } else {
+                                self.fn_entries.insert(
+                                    id.clone(),
+                                    FnEntry {
+                                        id: id.clone(),
+                                        module: module_name.clone(),
+                                        decl: decl.clone(),
+                                        impl_index: None,
+                                        self_ty: None,
+                                        generics: Vec::new(),
+                                        trait_id: None,
+                                    },
+                                );
+                                self.module_functions
+                                    .insert((module_name.clone(), decl.name.clone()), id);
+                            }
+                        }
+                    }
+                    Item::Impl(decl) => {
+                        self.impls.push(decl.clone());
+                        self.impl_modules.push(module_name.clone());
+                    }
+                }
+            }
+        }
+
+        // Impl methods need unique function ids. Use the declaration order to
+        // make ids deterministic.
+        let impls = self.impls.clone();
+        let impl_modules = self.impl_modules.clone();
+        for (index, (decl, module_name)) in impls.iter().zip(&impl_modules).enumerate() {
+            let self_key = match &decl.self_ty.kind {
+                TypeKind::Named { path, .. } => path.last().to_string(),
+                other => format!("impl{index}_{other:?}"),
+            };
+            for method in &decl.methods {
+                let id = format!("{module_name}::impl{index}::{self_key}::{}", method.name);
+                if self.fn_entries.contains_key(&id) {
+                    self.error(
+                        "S009",
+                        format!("duplicate impl method `{}`", method.name),
+                        method.span,
+                    );
+                    continue;
+                }
+                self.fn_entries.insert(
+                    id.clone(),
+                    FnEntry {
+                        id,
+                        module: module_name.clone(),
+                        decl: method.clone(),
+                        impl_index: Some(index),
+                        self_ty: None,
+                        generics: Vec::new(),
+                        trait_id: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn build_scopes(&mut self) {
+        let module_names: Vec<String> = self.modules.keys().cloned().collect();
+        for module_name in module_names {
+            let module = self.modules.get(&module_name).expect("module").clone();
+            let mut scope = ModuleScope::default();
+            for item in &module.items {
+                match item {
+                    Item::Import(import) => {
+                        let alias = import
+                            .alias
+                            .clone()
+                            .unwrap_or_else(|| import.path.last().to_string());
+                        if scope.import_for(&alias).is_some() {
+                            self.error(
+                                "S010",
+                                format!("duplicate import alias `{alias}`"),
+                                import.span,
+                            );
+                        }
+                        if let Some(existing) = scope.import_for(&alias) {
+                            if existing.module != import.path.display() {
+                                // Already reported; keep the first.
+                            }
+                        }
+                        let target = import.path.display();
+                        if !self.modules.contains_key(&target) {
+                            self.error(
+                                "S011",
+                                format!("imported module `{target}` was not found"),
+                                import.path.span,
+                            );
+                        }
+                        scope.imports.push(ImportBinding {
+                            module: target,
+                            alias,
+                            span: import.span,
+                        });
+                    }
+                    Item::Struct(decl) => {
+                        if !scope.types.insert(decl.name.clone()) {
+                            self.error(
+                                "S012",
+                                format!("duplicate type `{}`", decl.name),
+                                decl.span,
+                            );
+                        }
+                    }
+                    Item::Enum(decl) => {
+                        if !scope.types.insert(decl.name.clone()) {
+                            self.error(
+                                "S013",
+                                format!("duplicate type `{}`", decl.name),
+                                decl.span,
+                            );
+                        }
+                    }
+                    Item::TypeAlias(decl) => {
+                        if !scope.types.insert(decl.name.clone()) {
+                            self.error(
+                                "S014",
+                                format!("duplicate type `{}`", decl.name),
+                                decl.span,
+                            );
+                        }
+                    }
+                    Item::Trait(decl) => {
+                        scope.traits.insert(decl.name.clone());
+                    }
+                    Item::Const(decl) => {
+                        scope.consts.insert(decl.name.clone());
+                    }
+                    Item::Fn(decl) => {
+                        scope.functions.insert(decl.name.clone());
+                    }
+                    Item::Extern(block) => {
+                        for decl in &block.functions {
+                            scope.functions.insert(decl.name.clone());
+                        }
+                    }
+                    Item::Impl(_) => {}
+                }
+            }
+            // Impl methods are in scope for method lookup but not as free
+            // functions.
+            self.scopes.insert(module_name, scope);
+        }
+    }
+
+    fn build_skeleton(&mut self) {
+        let structs = self.structs.clone();
+        for (id, decl) in structs {
+            let module = self.struct_modules.get(&id).cloned().unwrap_or_default();
+            let generics = self.resolve_generics(&module, &decl.generics, None);
+            let generic_names = generic_names(&generics);
+            let fields = decl
+                .fields
+                .iter()
+                .map(|field| HirField {
+                    name: field.name.clone(),
+                    ty: self.resolve_type_checked(&module, &field.ty, &generic_names, None),
+                    span: field.span,
+                })
+                .collect();
+            self.hir.structs.insert(
+                id.clone(),
+                HirStruct {
+                    id,
+                    module,
+                    name: decl.name.clone(),
+                    generics,
+                    fields,
+                    invariants: Vec::new(),
+                    invariant_self: 0,
+                    span: decl.span,
+                },
+            );
+        }
+
+        let enums = self.enums.clone();
+        for (id, decl) in enums {
+            let module = self.enum_modules.get(&id).cloned().unwrap_or_default();
+            let generics = self.resolve_generics(&module, &decl.generics, None);
+            let generic_names = generic_names(&generics);
+            let variants = decl
+                .variants
+                .iter()
+                .map(|variant| {
+                    let fields = match &variant.payload {
+                        VariantPayload::Unit => Vec::new(),
+                        VariantPayload::Tuple(types) => types
+                            .iter()
+                            .enumerate()
+                            .map(|(index, ty)| HirField {
+                                name: index.to_string(),
+                                ty: self.resolve_type_checked(&module, ty, &generic_names, None),
+                                span: ty.span,
+                            })
+                            .collect(),
+                        VariantPayload::Struct(fields) => fields
+                            .iter()
+                            .map(|field| HirField {
+                                name: field.name.clone(),
+                                ty: self.resolve_type_checked(
+                                    &module,
+                                    &field.ty,
+                                    &generic_names,
+                                    None,
+                                ),
+                                span: field.span,
+                            })
+                            .collect(),
+                    };
+                    HirVariant {
+                        name: variant.name.clone(),
+                        fields,
+                        span: variant.span,
+                    }
+                })
+                .collect();
+            self.hir.enums.insert(
+                id.clone(),
+                HirEnum {
+                    id,
+                    module,
+                    name: decl.name.clone(),
+                    generics,
+                    variants,
+                    span: decl.span,
+                },
+            );
+        }
+
+        let traits = self.traits.clone();
+        for (id, decl) in traits {
+            let module = self.trait_modules.get(&id).cloned().unwrap_or_default();
+            let mut generics = self.resolve_generics(&module, &decl.generics, None);
+            // `Self` is an implicit type parameter of every trait.
+            generics.push(GenericInfo {
+                name: "Self".into(),
+                kind: GenericKind::Type,
+                bounds: Vec::new(),
+                span: decl.span,
+            });
+            let generic_names = generic_names(&generics);
+            let mut methods = Vec::new();
+            let self_param_ty = Ty::Param("Self".into());
+            for method in &decl.methods {
+                let params = method
+                    .params
+                    .iter()
+                    .map(|param| {
+                        self.resolve_type_checked(
+                            &module,
+                            &param.ty,
+                            &generic_names,
+                            Some(&self_param_ty),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let ret = self.resolve_type_checked(
+                    &module,
+                    &method.return_type(),
+                    &generic_names,
+                    Some(&self_param_ty),
+                );
+                let effects = self.effects_from_spec(method).unwrap_or_default();
+                methods.push(HirTraitMethod {
+                    name: method.name.clone(),
+                    params,
+                    ret,
+                    effects,
+                    effects_explicit: method.effects.explicit,
+                    has_self: method.params.first().map(|p| p.is_self).unwrap_or(false),
+                    span: method.span,
+                });
+            }
+            self.hir.traits.insert(
+                id.clone(),
+                HirTrait {
+                    id,
+                    module,
+                    name: decl.name.clone(),
+                    generics,
+                    methods,
+                    span: decl.span,
+                },
+            );
+        }
+
+        // Module functions and extern declarations.
+        let entries = self.fn_entries.clone();
+        for (id, entry) in entries {
+            if entry.impl_index.is_some() {
+                continue;
+            }
+            self.build_function(&id, &entry);
+        }
+
+        // Impls.
+        let impls = self.impls.clone();
+        let impl_modules = self.impl_modules.clone();
+        for (index, (decl, module)) in impls.iter().zip(&impl_modules).enumerate() {
+            self.build_impl(index, module, decl);
+        }
+
+        // Constants (types only; values are evaluated by the checker).
+        let consts = self.consts.clone();
+        for (id, decl) in consts {
+            let module = self.const_modules.get(&id).cloned().unwrap_or_default();
+            let generics = Vec::new();
+            {
+                let ty = self.resolve_type_checked(&module, &decl.ty, &generics, None);
+                self.hir.consts.insert(
+                    id.clone(),
+                    HirConst {
+                        id,
+                        module,
+                        name: decl.name.clone(),
+                        ty,
+                        value: ConstValue::Unit,
+                        span: decl.span,
+                    },
+                );
+            }
+        }
+    }
+
+    fn build_function(&mut self, id: &str, entry: &FnEntry) {
+        let module = entry.module.clone();
+        let self_ty = entry.self_ty.clone();
+        let generics = self.resolve_generics(&module, &entry.decl.generics, self_ty.as_ref());
+        let generic_names = generic_names(&generics);
+        let params = entry
+            .decl
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| HirParam {
+                slot: index as LocalId,
+                name: param.name.clone(),
+                ty: self.resolve_type_checked(&module, &param.ty, &generic_names, self_ty.as_ref()),
+                is_self: param.is_self,
+                mutable: false,
+                span: param.span,
+            })
+            .collect::<Vec<_>>();
+        let ret = self.resolve_type_checked(
+            &module,
+            &entry.decl.return_type(),
+            &generic_names,
+            self_ty.as_ref(),
+        );
+        if entry.decl.is_async
+            && params
+                .iter()
+                .any(|param| matches!(param.ty, Ty::Ref { .. }))
+        {
+            self.error(
+                "S037",
+                "references across an async boundary are not supported in v0.1",
+                entry.decl.span,
+            );
+        }
+        if entry.decl.is_async
+            && params
+                .iter()
+                .any(|param| matches!(param.ty, Ty::Ref { .. }))
+        {
+            self.error(
+                "S037",
+                "references across an async boundary are not supported in v0.1",
+                entry.decl.span,
+            );
+        }
+        let effects_explicit = entry.decl.effects.explicit;
+        let effects = self.effects_from_spec(&entry.decl).unwrap_or_default();
+        let abi = entry.decl.abi.clone();
+        let attrs = entry
+            .decl
+            .attrs
+            .iter()
+            .map(|attr| attr.name.clone())
+            .collect();
+        let function = HirFunction {
+            id: id.to_string(),
+            module: module.clone(),
+            name: entry.decl.name.clone(),
+            generics,
+            params,
+            ret,
+            effects,
+            is_async: entry.decl.is_async,
+            is_unsafe: entry.decl.is_unsafe,
+            is_public: entry.decl.vis.is_public(),
+            is_closure: false,
+            self_ty: self_ty.clone(),
+            effects_explicit,
+            abi,
+            captures: Vec::new(),
+            body: None,
+            contract: HirContract {
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                result_slot: None,
+                span: None,
+            },
+            attrs,
+            span: entry.decl.span,
+            path: self
+                .modules
+                .get(&module)
+                .and_then(|module| module.path.clone()),
+        };
+        self.hir.functions.insert(id.to_string(), function);
+    }
+
+    fn build_impl(&mut self, index: usize, module: &str, decl: &ImplDecl) {
+        let generics = self.resolve_generics(module, &decl.generics, None);
+        let generic_names = generic_names(&generics);
+        let self_ty = match self.resolve_type(module, &decl.self_ty, &generic_names, None, 0) {
+            Ok(ty) => ty,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                Ty::Error
+            }
+        };
+        let trait_id = decl
+            .trait_path
+            .as_ref()
+            .and_then(|path| self.resolve_trait_id(module, path).ok())
+            .flatten();
+        if decl.trait_path.is_some() && trait_id.is_none() {
+            self.error(
+                "S015",
+                format!(
+                    "trait `{}` was not found",
+                    decl.trait_path
+                        .as_ref()
+                        .map(|p| p.display())
+                        .unwrap_or_default()
+                ),
+                decl.span,
+            );
+        }
+        let mut methods = BTreeMap::new();
+        let mut method_ids = Vec::new();
+        for method in &decl.methods {
+            let id = format!(
+                "{module}::impl{index}::{}::{}",
+                impl_type_key(&self_ty),
+                method.name
+            );
+            method_ids.push((method.name.clone(), id, method.clone()));
+        }
+        // The second pass over fn_entries created ids with the syntactic type
+        // key; normalise them to the resolved impl key.
+        for (name, id, method) in method_ids {
+            let old_id = format!(
+                "{module}::impl{index}::{}::{}",
+                match &decl.self_ty.kind {
+                    TypeKind::Named { path, .. } => path.last().to_string(),
+                    other => format!("impl{index}_{other:?}"),
+                },
+                method.name
+            );
+            if old_id != id {
+                if let Some(mut entry) = self.fn_entries.remove(&old_id) {
+                    entry.id = id.clone();
+                    entry.impl_index = Some(index);
+                    entry.self_ty = Some(self_ty.clone());
+                    entry.generics = generics.clone();
+                    entry.trait_id = trait_id.clone();
+                    self.fn_entries.insert(id.clone(), entry);
+                }
+            } else if let Some(entry) = self.fn_entries.get_mut(&id) {
+                entry.impl_index = Some(index);
+                entry.self_ty = Some(self_ty.clone());
+                entry.generics = generics.clone();
+                entry.trait_id = trait_id.clone();
+            }
+            methods.insert(name, id);
+        }
+        let impl_key = format!("{module}::impl{index}");
+        if let Some(trait_id) = &trait_id {
+            if self.hir.impls.iter().any(|existing| {
+                existing.trait_id.as_ref() == Some(trait_id) && existing.self_ty == self_ty
+            }) {
+                self.error(
+                    "S038",
+                    format!("conflicting implementations of trait `{trait_id}` for `{self_ty}`"),
+                    decl.span,
+                );
+            }
+            let trait_module = self
+                .trait_modules
+                .get(trait_id)
+                .cloned()
+                .unwrap_or_default();
+            let self_module = type_module(&self_ty);
+            if self_module.as_deref() != Some(module) && trait_module != module {
+                self.error(
+                    "S039",
+                    "orphan rule: a trait impl needs either the trait or the self type to be local",
+                    decl.span,
+                );
+            }
+        }
+        let implementation = HirImpl {
+            trait_id: trait_id.clone(),
+            self_ty: self_ty.clone(),
+            generics: generics.clone(),
+            methods: methods.clone(),
+            module: module.to_string(),
+            span: decl.span,
+        };
+        self.hir.impls.push(implementation);
+
+        // Check trait implementation completeness and build bodies later.
+        if let Some(trait_id) = &trait_id {
+            if let Some(tr) = self.hir.traits.get(trait_id).cloned() {
+                for method in &tr.methods {
+                    if !methods.contains_key(&method.name) {
+                        self.error(
+                            "S016",
+                            format!(
+                                "missing implementation of trait method `{}.{}`",
+                                tr.name, method.name
+                            ),
+                            decl.span,
+                        );
+                    }
+                }
+                for name in methods.keys() {
+                    if !tr.methods.iter().any(|method| &method.name == name) {
+                        self.error(
+                            "S017",
+                            format!("method `{name}` is not a member of trait `{}`", tr.name),
+                            decl.span,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Build the signatures now that self_ty and generics are known.
+        for (name, id) in methods {
+            let entry = self.fn_entries.get(&id).cloned();
+            let Some(entry) = entry else {
+                continue;
+            };
+            let mut entry = entry;
+            entry.self_ty = Some(self_ty.clone());
+            entry.generics = generics.clone();
+            entry.trait_id = trait_id.clone();
+            self.fn_entries.insert(id.clone(), entry.clone());
+            let old_id = id.clone();
+            self.build_function_with_entry(&old_id, &entry, &impl_key);
+            let _ = name;
+        }
+    }
+
+    fn build_function_with_entry(&mut self, id: &str, entry: &FnEntry, _impl_key: &str) {
+        let module = entry.module.clone();
+        let self_ty = entry.self_ty.clone();
+        let mut generics = if entry.generics.is_empty() {
+            self.resolve_generics(&module, &entry.decl.generics, self_ty.as_ref())
+        } else {
+            entry.generics.clone()
+        };
+        let method_generics =
+            self.resolve_generics(&module, &entry.decl.generics, self_ty.as_ref());
+        for generic in method_generics {
+            if !generics
+                .iter()
+                .any(|existing| existing.name == generic.name)
+            {
+                generics.push(generic);
+            }
+        }
+        let generic_names = generic_names(&generics);
+        let params = entry
+            .decl
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| HirParam {
+                slot: index as LocalId,
+                name: param.name.clone(),
+                ty: self.resolve_type_checked(&module, &param.ty, &generic_names, self_ty.as_ref()),
+                is_self: param.is_self,
+                mutable: false,
+                span: param.span,
+            })
+            .collect::<Vec<_>>();
+        let ret = self.resolve_type_checked(
+            &module,
+            &entry.decl.return_type(),
+            &generic_names,
+            self_ty.as_ref(),
+        );
+        if entry.decl.is_async
+            && params
+                .iter()
+                .any(|param| matches!(param.ty, Ty::Ref { .. }))
+        {
+            self.error(
+                "S037",
+                "references across an async boundary are not supported in v0.1",
+                entry.decl.span,
+            );
+        }
+        if entry.decl.is_async
+            && params
+                .iter()
+                .any(|param| matches!(param.ty, Ty::Ref { .. }))
+        {
+            self.error(
+                "S037",
+                "references across an async boundary are not supported in v0.1",
+                entry.decl.span,
+            );
+        }
+        let effects_explicit = entry.decl.effects.explicit;
+        let effects = self.effects_from_spec(&entry.decl).unwrap_or_default();
+        let abi = entry.decl.abi.clone();
+        let attrs = entry
+            .decl
+            .attrs
+            .iter()
+            .map(|attr| attr.name.clone())
+            .collect();
+        let function = HirFunction {
+            id: id.to_string(),
+            module: module.clone(),
+            name: entry.decl.name.clone(),
+            generics,
+            params,
+            ret,
+            effects,
+            is_async: entry.decl.is_async,
+            is_unsafe: entry.decl.is_unsafe,
+            is_public: entry.decl.vis.is_public() || entry.trait_id.is_some(),
+            is_closure: false,
+            self_ty: self_ty.clone(),
+            effects_explicit,
+            abi,
+            captures: Vec::new(),
+            body: None,
+            contract: HirContract {
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                result_slot: None,
+                span: None,
+            },
+            attrs,
+            span: entry.decl.span,
+            path: self
+                .modules
+                .get(&module)
+                .and_then(|module| module.path.clone()),
+        };
+        self.hir.functions.insert(id.to_string(), function);
+    }
+
+    fn find_entry(&mut self) {
+        let mut candidates = Vec::new();
+        for ((module, name), id) in &self.module_functions {
+            if name == "main" {
+                candidates.push((module.clone(), id.clone()));
+            }
+        }
+        candidates.sort();
+        if candidates.len() > 1 {
+            if let Some((_, id)) = candidates.iter().find(|(module, _)| module == "main") {
+                self.entry = Some(id.clone());
+            } else {
+                self.entry = Some(candidates[0].1.clone());
+                self.diagnostics.push(Diagnostic::warning(
+                    "S018",
+                    format!(
+                        "multiple `main` functions found; using `{}`",
+                        candidates[0].1
+                    ),
+                ));
+            }
+        } else if let Some((_, id)) = candidates.into_iter().next() {
+            self.entry = Some(id);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // resolution helpers
+
+    pub fn module_scope(&self, module: &str) -> Option<&ModuleScope> {
+        self.scopes.get(module)
+    }
+
+    pub fn resolve_generics(
+        &mut self,
+        module: &str,
+        params: &[GenericParam],
+        _self_ty: Option<&Ty>,
+    ) -> Vec<GenericInfo> {
+        let mut result = Vec::new();
+        for param in params {
+            let kind = match &param.kind {
+                GenericParamKind::Type => GenericKind::Type,
+                GenericParamKind::Const(ty) => {
+                    let ty = self.resolve_type_checked(module, ty, &[], None);
+                    GenericKind::Const(ty)
+                }
+                GenericParamKind::Lifetime => GenericKind::Lifetime,
+            };
+            let mut bounds = Vec::new();
+            for bound in &param.bounds {
+                match self.resolve_trait_id(module, bound) {
+                    Ok(Some(id)) => bounds.push(id),
+                    Ok(None) => self.error(
+                        "S019",
+                        format!("trait bound `{}` was not found", bound.display()),
+                        bound.span,
+                    ),
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+            }
+            result.push(GenericInfo {
+                name: param.name.clone(),
+                kind,
+                bounds,
+                span: param.span,
+            });
+        }
+        result
+    }
+
+    pub fn resolve_type(
+        &mut self,
+        module: &str,
+        ty: &Type,
+        generics: &[String],
+        self_ty: Option<&Ty>,
+        depth: usize,
+    ) -> Result<Ty, Diagnostic> {
+        if depth > 32 {
+            return Err(Diagnostic::error("S020", "type alias expansion is too deep").at(ty.span));
+        }
+        match &ty.kind {
+            TypeKind::Primitive(primitive) => Ok(Ty::primitive(*primitive)),
+            TypeKind::Infer => Ok(Ty::Error),
+            TypeKind::Array { element, length } => {
+                let element = self.resolve_type(module, element, generics, self_ty, depth + 1)?;
+                let length = match length {
+                    ArrayLength::Const(value) => ArraySize::Const(*value),
+                    ArrayLength::Param(name) => {
+                        if !generics.contains(name) {
+                            return Err(Diagnostic::error(
+                                "S021",
+                                format!("unknown const generic parameter `{name}`"),
+                            )
+                            .at(ty.span));
+                        }
+                        ArraySize::Param(name.clone())
+                    }
+                };
+                Ok(Ty::Array(Box::new(element), length))
+            }
+            TypeKind::Slice(element) => Ok(Ty::Slice(Box::new(self.resolve_type(
+                module,
+                element,
+                generics,
+                self_ty,
+                depth + 1,
+            )?))),
+            TypeKind::Ref { mutable, inner, .. } => Ok(Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(module, inner, generics, self_ty, depth + 1)?),
+            }),
+            TypeKind::Ptr(inner) => Ok(Ty::Ptr(Box::new(self.resolve_type(
+                module,
+                inner,
+                generics,
+                self_ty,
+                depth + 1,
+            )?))),
+            TypeKind::Fn { params, ret } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve_type(module, param, generics, self_ty, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ret = self.resolve_type(module, ret, generics, self_ty, depth + 1)?;
+                Ok(Ty::Fn {
+                    params,
+                    ret: Box::new(ret),
+                })
+            }
+            TypeKind::Dyn(traits) => {
+                let mut ids = Vec::new();
+                for trait_path in traits {
+                    match self.resolve_trait_id(module, trait_path)? {
+                        Some(id) => ids.push(id),
+                        None => {
+                            return Err(Diagnostic::error(
+                                "S022",
+                                format!("trait `{}` was not found", trait_path.display()),
+                            )
+                            .at(trait_path.span))
+                        }
+                    }
+                }
+                Ok(Ty::Dyn(ids))
+            }
+            TypeKind::Named { path, args } => {
+                if path.segments.len() == 1 {
+                    let name = path.last();
+                    if name == "Self" {
+                        return self_ty.cloned().ok_or_else(|| {
+                            Diagnostic::error("S023", "`Self` is only valid inside a trait impl")
+                                .at(path.span)
+                        });
+                    }
+                    if generics.iter().any(|generic| generic == name) {
+                        return Ok(Ty::Param(name.to_string()));
+                    }
+                    // Current module type or alias.
+                    if let Some(alias) = self
+                        .aliases
+                        .get(&(module.to_string(), name.to_string()))
+                        .cloned()
+                    {
+                        return self.expand_alias(module, &alias, args, generics, self_ty, depth);
+                    }
+                    if let Some(id) = self.struct_id(module, name) {
+                        let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                        let decl = self.structs.get(&id).cloned();
+                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        if arity != args.len() {
+                            return Err(Diagnostic::error(
+                                "S024",
+                                format!(
+                                    "type `{name}` expects {arity} type arguments, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .at(path.span));
+                        }
+                        return Ok(Ty::Struct(TypePath {
+                            module: module.to_string(),
+                            name: name.to_string(),
+                            args,
+                        }));
+                    }
+                    if let Some(id) = self.enum_id(module, name) {
+                        let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                        let decl = self.enums.get(&id).cloned();
+                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        if arity != args.len() {
+                            return Err(Diagnostic::error(
+                                "S025",
+                                format!(
+                                    "type `{name}` expects {arity} type arguments, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .at(path.span));
+                        }
+                        return Ok(Ty::Enum(TypePath {
+                            module: module.to_string(),
+                            name: name.to_string(),
+                            args,
+                        }));
+                    }
+                    if let Some((target_module, public)) = self.resolve_imported_type(module, name)
+                    {
+                        if !public {
+                            return Err(Diagnostic::error(
+                                "S033",
+                                format!("type `{name}` is private to module `{target_module}`"),
+                            )
+                            .at(path.span));
+                        }
+                        let imported_args =
+                            self.resolve_args(module, args, generics, self_ty, depth)?;
+                        if let Some(alias) = self
+                            .aliases
+                            .get(&(target_module.clone(), name.to_string()))
+                            .cloned()
+                        {
+                            return self.expand_alias(
+                                &target_module,
+                                &alias,
+                                args,
+                                generics,
+                                self_ty,
+                                depth,
+                            );
+                        }
+                        if let Some(id) = self.struct_id(&target_module, name) {
+                            let decl = self.structs.get(&id).cloned();
+                            let arity = decl
+                                .map(|decl| decl.generics.len())
+                                .unwrap_or(imported_args.len());
+                            if arity != imported_args.len() {
+                                return Err(Diagnostic::error(
+                                    "S034",
+                                    format!(
+                                        "type `{name}` expects {arity} type arguments, found {}",
+                                        imported_args.len()
+                                    ),
+                                )
+                                .at(path.span));
+                            }
+                            return Ok(Ty::Struct(TypePath {
+                                module: target_module,
+                                name: name.to_string(),
+                                args: imported_args,
+                            }));
+                        }
+                        if let Some(id) = self.enum_id(&target_module, name) {
+                            let decl = self.enums.get(&id).cloned();
+                            let arity = decl
+                                .map(|decl| decl.generics.len())
+                                .unwrap_or(imported_args.len());
+                            if arity != imported_args.len() {
+                                return Err(Diagnostic::error(
+                                    "S035",
+                                    format!(
+                                        "type `{name}` expects {arity} type arguments, found {}",
+                                        imported_args.len()
+                                    ),
+                                )
+                                .at(path.span));
+                            }
+                            return Ok(Ty::Enum(TypePath {
+                                module: target_module,
+                                name: name.to_string(),
+                                args: imported_args,
+                            }));
+                        }
+                    }
+                }
+
+                if let Some((target_module, name, public)) =
+                    self.resolve_qualified_symbol(module, &path.segments)
+                {
+                    if !public && target_module != module {
+                        return Err(Diagnostic::error(
+                            "S026",
+                            format!("type `{name}` is private to module `{target_module}`"),
+                        )
+                        .at(path.span));
+                    }
+                    if let Some(alias) = self
+                        .aliases
+                        .get(&(target_module.clone(), name.clone()))
+                        .cloned()
+                    {
+                        return self.expand_alias(
+                            &target_module,
+                            &alias,
+                            args,
+                            generics,
+                            self_ty,
+                            depth,
+                        );
+                    }
+                    if let Some(id) = self.struct_id(&target_module, &name) {
+                        let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                        let decl = self.structs.get(&id).cloned();
+                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        if arity != args.len() {
+                            return Err(Diagnostic::error(
+                                "S027",
+                                format!(
+                                    "type `{name}` expects {arity} type arguments, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .at(path.span));
+                        }
+                        return Ok(Ty::Struct(TypePath {
+                            module: target_module,
+                            name,
+                            args,
+                        }));
+                    }
+                    if let Some(id) = self.enum_id(&target_module, &name) {
+                        let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                        let decl = self.enums.get(&id).cloned();
+                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        if arity != args.len() {
+                            return Err(Diagnostic::error(
+                                "S028",
+                                format!(
+                                    "type `{name}` expects {arity} type arguments, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .at(path.span));
+                        }
+                        return Ok(Ty::Enum(TypePath {
+                            module: target_module,
+                            name,
+                            args,
+                        }));
+                    }
+                }
+                Err(
+                    Diagnostic::error("S029", format!("unknown type `{}`", path.display()))
+                        .at(path.span),
+                )
+            }
+        }
+    }
+
+    /// Look up a type introduced by `import module;` without a module path.
+    /// Returns the target module and whether the type is public.
+    pub fn resolve_imported_type(&self, module: &str, name: &str) -> Option<(String, bool)> {
+        let scope = self.scopes.get(module)?;
+        let mut found: Option<(String, bool)> = None;
+        for import in &scope.imports {
+            let target = import.module.clone();
+            let id = format!("{target}::{name}");
+            if self.structs.contains_key(&id)
+                || self.enums.contains_key(&id)
+                || self.traits.contains_key(&id)
+                || self
+                    .aliases
+                    .contains_key(&(target.clone(), name.to_string()))
+            {
+                let public = self.symbol_public(&target, name);
+                if found.is_none() {
+                    found = Some((target, public));
+                }
+            }
+        }
+        found
+    }
+
+    fn resolve_type_checked(
+        &mut self,
+        module: &str,
+        ty: &Type,
+        generics: &[String],
+        self_ty: Option<&Ty>,
+    ) -> Ty {
+        match self.resolve_type(module, ty, generics, self_ty, 0) {
+            Ok(ty) => ty,
+            Err(mut diagnostic) => {
+                if diagnostic.path.is_none() {
+                    diagnostic.path = self
+                        .modules
+                        .get(module)
+                        .and_then(|module| module.path.clone());
+                }
+                self.diagnostics.push(diagnostic);
+                Ty::Error
+            }
+        }
+    }
+
+    fn resolve_args(
+        &mut self,
+        module: &str,
+        args: &[Type],
+        generics: &[String],
+        self_ty: Option<&Ty>,
+        depth: usize,
+    ) -> Result<Vec<Ty>, Diagnostic> {
+        args.iter()
+            .map(|arg| self.resolve_type(module, arg, generics, self_ty, depth + 1))
+            .collect()
+    }
+
+    fn expand_alias(
+        &mut self,
+        module: &str,
+        alias: &TypeAliasDecl,
+        args: &[Type],
+        outer_generics: &[String],
+        self_ty: Option<&Ty>,
+        depth: usize,
+    ) -> Result<Ty, Diagnostic> {
+        let resolved_args = self.resolve_args(module, args, outer_generics, self_ty, depth)?;
+        if resolved_args.len() != alias.generics.len() {
+            return Err(Diagnostic::error(
+                "S030",
+                format!(
+                    "type alias `{}` expects {} type arguments, found {}",
+                    alias.name,
+                    alias.generics.len(),
+                    resolved_args.len()
+                ),
+            )
+            .at(alias.span));
+        }
+        let alias_generics = alias
+            .generics
+            .iter()
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>();
+        let mut subst = Subst::default();
+        for (param, arg) in alias.generics.iter().zip(resolved_args) {
+            subst.types.insert(param.name.clone(), arg);
+        }
+        let ty = self.resolve_type(module, &alias.ty, &alias_generics, self_ty, depth + 1)?;
+        Ok(ty.substitute(&subst))
+    }
+
+    pub fn resolve_trait_id(
+        &mut self,
+        module: &str,
+        path: &Path,
+    ) -> Result<Option<TraitId>, Diagnostic> {
+        if path.segments.len() == 1 {
+            let name = path.last();
+            let id = format!("{module}::{name}");
+            if self.traits.contains_key(&id) {
+                return Ok(Some(id));
+            }
+            if let Some((target, public)) = self.resolve_imported_type(module, name) {
+                if !public {
+                    return Err(Diagnostic::error(
+                        "S036",
+                        format!("trait `{name}` is private to module `{target}`"),
+                    )
+                    .at(path.span));
+                }
+                let imported = format!("{target}::{name}");
+                if self.traits.contains_key(&imported) {
+                    return Ok(Some(imported));
+                }
+            }
+        }
+        if let Some((target_module, name, public)) =
+            self.resolve_qualified_symbol(module, &path.segments)
+        {
+            if !public && target_module != module {
+                return Err(Diagnostic::error(
+                    "S031",
+                    format!("trait `{name}` is private to module `{target_module}`"),
+                )
+                .at(path.span));
+            }
+            let id = format!("{target_module}::{name}");
+            if self.traits.contains_key(&id) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn struct_id(&self, module: &str, name: &str) -> Option<StructId> {
+        let id = format!("{module}::{name}");
+        self.structs.contains_key(&id).then_some(id)
+    }
+
+    fn enum_id(&self, module: &str, name: &str) -> Option<EnumId> {
+        let id = format!("{module}::{name}");
+        self.enums.contains_key(&id).then_some(id)
+    }
+
+    /// Resolve `[module..., symbol]` to a module and symbol name, respecting
+    /// imports. Returns whether the symbol is public.
+    pub fn resolve_qualified_symbol(
+        &self,
+        module: &str,
+        segments: &[String],
+    ) -> Option<(String, String, bool)> {
+        if segments.is_empty() {
+            return None;
+        }
+        let scope = self.scopes.get(module)?;
+        if segments.len() == 1 {
+            let name = &segments[0];
+            let public = self.symbol_public(module, name);
+            return Some((module.to_string(), name.clone(), public));
+        }
+
+        // Alias form: io.println -> std.io + println.
+        if let Some(import) = scope.import_for(&segments[0]) {
+            if segments.len() == 2 {
+                let target = import.module.clone();
+                let name = segments[1].clone();
+                let public = self.symbol_public(&target, &name);
+                return Some((target, name, public));
+            }
+        }
+
+        // Full module form: choose the longest module prefix.
+        for split in (1..segments.len()).rev() {
+            let candidate = segments[..split].join(".");
+            if self.modules.contains_key(&candidate)
+                && (candidate == module || scope.imports_module(&candidate))
+                && segments.len() == split + 1
+            {
+                let name = segments[split].clone();
+                let public = self.symbol_public(&candidate, &name);
+                return Some((candidate, name, public));
+            }
+        }
+
+        // Current module qualified by its own name.
+        for split in (1..segments.len()).rev() {
+            let candidate = segments[..split].join(".");
+            if candidate == module && segments.len() == split + 1 {
+                let name = segments[split].clone();
+                return Some((module.to_string(), name, true));
+            }
+        }
+        None
+    }
+
+    pub fn symbol_public(&self, module: &str, name: &str) -> bool {
+        if let Some(module_ast) = self.modules.get(module) {
+            for item in &module_ast.items {
+                match item {
+                    Item::Fn(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::Struct(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::Enum(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::Trait(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::TypeAlias(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::Const(decl) if decl.name == name => return decl.vis.is_public(),
+                    Item::Extern(block) => {
+                        if block.functions.iter().any(|decl| decl.name == name) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    pub fn effects_from_spec(&mut self, decl: &FnDecl) -> Option<BTreeSet<String>> {
+        if !decl.effects.explicit {
+            return None;
+        }
+        if decl.effects.pure {
+            return Some(BTreeSet::new());
+        }
+        let mut effects = BTreeSet::new();
+        for effect in &decl.effects.effects {
+            let name = effect.display();
+            if name == "pure" {
+                continue;
+            }
+            if !is_builtin_effect(&name) {
+                self.error(
+                    "S032",
+                    format!("unknown effect `{name}`; expected one of the built-in effects"),
+                    effect.span,
+                );
+                continue;
+            }
+            effects.insert(name);
+        }
+        Some(effects)
+    }
+
+    pub fn entry_function(&self) -> Option<&HirFunction> {
+        self.entry
+            .as_ref()
+            .and_then(|id| self.hir.functions.get(id))
+    }
+}
+
+fn generic_names(generics: &[GenericInfo]) -> Vec<String> {
+    generics
+        .iter()
+        .map(|generic| generic.name.clone())
+        .collect()
+}
+
+fn type_module(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Struct(path) | Ty::Enum(path) => Some(path.module.clone()),
+        _ => None,
+    }
+}
+
+fn impl_type_key(ty: &Ty) -> String {
+    format!("{ty}")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn is_builtin_effect(name: &str) -> bool {
+    saq_ast::is_builtin_effect(name)
+}

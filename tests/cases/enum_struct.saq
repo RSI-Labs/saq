@@ -1,0 +1,22 @@
+module test.enum_struct;
+// expect: 12
+// expect: 42
+enum Shape {
+    Circle { radius: i64 },
+    Rect { width: i64, height: i64 },
+    Empty,
+}
+fn area(shape: Shape) -> i64 effect pure {
+    match shape {
+        Shape.Circle { radius } => { return 3 * radius * radius; },
+        Shape.Rect { width: width, height: height } => { return width * height; },
+        Shape.Empty => { return 0; },
+    }
+}
+fn main() -> i64 {
+    print(area(Shape.Circle { radius: 2 }));
+    print("\n");
+    print(area(Shape.Rect { width: 6, height: 7 }));
+    print("\n");
+    return 0;
+}

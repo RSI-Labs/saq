@@ -1,0 +1,8 @@
+[package]
+name = "project-demo"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[build]
+optimization = "O2"
+contracts = "runtime"

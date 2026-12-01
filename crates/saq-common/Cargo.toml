@@ -1,0 +1,11 @@
+[package]
+name = "saq-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]

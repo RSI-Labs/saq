@@ -1,0 +1,120 @@
+# 06 — Testing and stability
+
+## Test layers
+
+### 1. Unit tests
+
+- `saq-common`: spans, line/column mapping, hashing determinism, diagnostics,
+  optimization parsing, target.
+- `saq-lexer`: literals, ranges vs floats, comments, operators, spans, error
+  recovery.
+- `saq-ast`/`saq-parser`: declarations, generics, contracts, effects, patterns,
+  literals, closures, attributes, extern blocks, malformed input and recovery.
+- `saq-semantic`: type inference/unification, substitution, display, Copy rules.
+- `saq-codegen`: type layout and runtime symbol presence.
+
+### 2. Fuzz / totality
+
+- 2,000 random ASCII/alphabet inputs through the lexer; always terminates with
+  `Eof`.
+- 1,500 random token sequences through the parser; no panic.
+- 600 truncation/mutation cases of a valid program; no panic.
+- Item-level parser recovery has an explicit progress guarantee so a bad token
+  cannot loop forever.
+
+### 3. Conformance programs
+
+`tests/cases/*.saq` are compiled to native executables and run; expected stdout
+and exit codes are declared in comments:
+
+```saq
+// expect: 42
+// exit: 0
+```
+
+Covered cases: arithmetic/control flow, structs/enums/match, enum struct
+variants, generics/trait bounds, generic const params, dynamic dispatch
+(single and multi-trait), contracts/old, async/cancellation, closures (by value
+and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
+strings, stdlib, recursion, invariants, contract failure, bounds failure, and
+a multi-feature integration program. There are 25 `.saq` cases plus an
+`@test`-function file; `saq test .` reports 26 passing programs.
+
+### 4. Error diagnostics
+
+`crates/saq-driver/tests/errors.rs` exercises 31 stable diagnostics:
+
+- type mismatch, unknown type/variable/field, arg count, array length;
+- use after move, alias/borrow conflicts, immutable assignment, mutable borrow
+  of immutable value, dangling return;
+- non-exhaustive match;
+- hidden/public effects, FFI without unsafe, raw deref without unsafe;
+- generic inference failures, trait-bound failures;
+- contract `result` misuse, await outside async, `?`, tuple rejection, missing
+  module, break outside loop.
+
+### 5. Stress and scalability
+
+- 20-module import chain built as separate objects.
+- Generated 120-function/40-struct program compiled and run.
+- 80-level nested expression (test thread uses a larger stack; compiler uses
+  native recursion).
+- many generic instantiations (`Box<i64>`, `Box<i32>`, `Box<string>`).
+- 4 concurrent builds shared an action cache.
+
+### 6. Build system
+
+- first build compiles 2 modules; second build 0 compiled/2 cached;
+- changing `main` compiles 1 / caches 1;
+- adding a public function to `math` invalidates dependents;
+- `force` recompiles everything;
+- path dependency package links and runs;
+- effect policy denial is reported;
+- server-backed build after local cache deletion: `compiled=0`, `remote_hits=2`.
+
+### 7. Global manager
+
+- register + heartbeat + dependency reporting;
+- PUT/lookup/GET artifact;
+- deleting a client moves unreferenced artifacts to trash; restore works;
+- pin protects, unpin + GC trashes;
+- cache limit triggers eviction;
+- 16 concurrent claims for one action → exactly one acquired;
+- lease expiry removes a client;
+- dashboard, metrics, logs and config endpoints.
+
+## Run
+
+```bash
+./scripts/check.sh
+```
+
+`scripts/check.sh` runs:
+
+```bash
+cargo test --workspace -- --test-threads=1
+cargo run -q -p saq-cli -- test .
+cargo run -q -p saq-cli -- build examples/project
+examples/project/project-demo
+```
+
+The test suite intentionally uses real clang/native execution for conformance.
+This verifies the full pipeline instead of stopping at IR generation.
+
+## Current test inventory (indicative)
+
+| Suite | Tests |
+|---|---|
+| common | 6 |
+| lexer | 12 + 2 fuzz |
+| ast | 2 |
+| parser | 28 + 2 fuzz |
+| semantic | 5 + 4 inference |
+| codegen | 3 |
+| driver | conformance (25 programs + @test file) + errors (31 cases) + 3 stress |
+| build | 3 unit + 6 integration |
+| server | 10 integration |
+| **Total test functions** | 90 Rust test functions + 26 conformance programs + 31 diagnostic cases + fuzz |
+
+The conformance and error tables expand to hundreds of compiled/checked program
+cases.

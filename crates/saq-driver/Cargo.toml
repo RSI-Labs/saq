@@ -1,0 +1,16 @@
+[package]
+name = "saq-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-common = { path = "../saq-common" }
+saq-lexer = { path = "../saq-lexer" }
+saq-ast = { path = "../saq-ast" }
+saq-parser = { path = "../saq-parser" }
+saq-semantic = { path = "../saq-semantic" }
+saq-codegen = { path = "../saq-codegen" }
+
+[dev-dependencies]
+tempfile.workspace = true

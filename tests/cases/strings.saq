@@ -1,0 +1,14 @@
+module test.strings;
+// expect: true
+// expect: false
+// expect: hello world
+fn main() -> i64 {
+    print("hello" == "hello");
+    print("\n");
+    print("hello" == "world");
+    print("\n");
+    print("hello ");
+    print("world");
+    print("\n");
+    return 0;
+}

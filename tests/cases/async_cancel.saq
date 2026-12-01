@@ -1,0 +1,11 @@
+module test.async_cancel;
+// expect: cancelled
+async fn work() -> i64 effect pure {
+    return 42;
+}
+async fn main() -> i64 {
+    let task = work();
+    task.cancel();
+    print("cancelled\n");
+    return 0;
+}

@@ -1,0 +1,631 @@
+//! Semantic types used after name resolution.
+
+use saq_ast::PrimitiveType;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypePath {
+    pub module: String,
+    pub name: String,
+    pub args: Vec<Ty>,
+}
+
+impl TypePath {
+    pub fn display(&self) -> String {
+        if self.args.is_empty() {
+            self.name.clone()
+        } else {
+            let args = self
+                .args
+                .iter()
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}<{args}>", self.name)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ArraySize {
+    Const(u64),
+    Param(String),
+}
+
+impl ArraySize {
+    pub fn is_const(&self) -> bool {
+        matches!(self, Self::Const(_))
+    }
+
+    pub fn substitute(&self, consts: &BTreeMap<String, u64>) -> ArraySize {
+        match self {
+            Self::Param(name) => consts
+                .get(name)
+                .map(|value| Self::Const(*value))
+                .unwrap_or_else(|| self.clone()),
+            Self::Const(_) => self.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ty {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    Char,
+    String,
+    Void,
+    Struct(TypePath),
+    Enum(TypePath),
+    Array(Box<Ty>, ArraySize),
+    Slice(Box<Ty>),
+    Ref {
+        mutable: bool,
+        inner: Box<Ty>,
+    },
+    Ptr(Box<Ty>),
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
+    Closure {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
+    Dyn(Vec<String>),
+    Task(Box<Ty>),
+    Range(Box<Ty>),
+    /// A generic type parameter inside a template (`T`).
+    Param(String),
+    /// A fresh inference variable.
+    Infer(u32),
+    /// Diverging expression.
+    Never,
+    Error,
+}
+
+impl Ty {
+    pub fn primitive(primitive: PrimitiveType) -> Self {
+        match primitive {
+            PrimitiveType::Bool => Self::Bool,
+            PrimitiveType::I8 => Self::I8,
+            PrimitiveType::I16 => Self::I16,
+            PrimitiveType::I32 => Self::I32,
+            PrimitiveType::I64 => Self::I64,
+            PrimitiveType::U8 => Self::U8,
+            PrimitiveType::U16 => Self::U16,
+            PrimitiveType::U32 => Self::U32,
+            PrimitiveType::U64 => Self::U64,
+            PrimitiveType::Usize => Self::Usize,
+            PrimitiveType::F32 => Self::F32,
+            PrimitiveType::F64 => Self::F64,
+            PrimitiveType::Char => Self::Char,
+            PrimitiveType::String => Self::String,
+            PrimitiveType::Void => Self::Void,
+        }
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::Usize
+                | Self::Char
+        )
+    }
+
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Self::Bool
+            | Self::I8
+            | Self::I16
+            | Self::I32
+            | Self::I64
+            | Self::U8
+            | Self::U16
+            | Self::U32
+            | Self::U64
+            | Self::Usize
+            | Self::F32
+            | Self::F64
+            | Self::Char
+            | Self::Ref { .. }
+            | Self::Ptr(_)
+            | Self::Fn { .. }
+            | Self::Closure { .. }
+            | Self::Dyn(_)
+            | Self::Range(_)
+            | Self::Never
+            | Self::Error => true,
+            Self::Array(element, _) => element.is_copy(),
+            Self::String
+            | Self::Struct(_)
+            | Self::Enum(_)
+            | Self::Slice(_)
+            | Self::Void
+            | Self::Task(_)
+            | Self::Infer(_)
+            | Self::Param(_) => false,
+        }
+    }
+
+    pub fn is_unit(&self) -> bool {
+        matches!(self, Self::Void)
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error)
+    }
+
+    pub fn contains_infer(&self) -> bool {
+        match self {
+            Self::Infer(_) => true,
+            Self::Struct(path) | Self::Enum(path) => path.args.iter().any(Self::contains_infer),
+            Self::Array(element, _)
+            | Self::Slice(element)
+            | Self::Ptr(element)
+            | Self::Task(element)
+            | Self::Range(element) => element.contains_infer(),
+            Self::Ref { inner, .. } => inner.contains_infer(),
+            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+                params.iter().any(Self::contains_infer) || ret.contains_infer()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn contains_param(&self) -> bool {
+        match self {
+            Self::Param(_) => true,
+            Self::Struct(path) | Self::Enum(path) => path.args.iter().any(Self::contains_param),
+            Self::Array(element, size) => {
+                matches!(size, ArraySize::Param(_)) || element.contains_param()
+            }
+            Self::Slice(element)
+            | Self::Ptr(element)
+            | Self::Task(element)
+            | Self::Range(element) => element.contains_param(),
+            Self::Ref { inner, .. } => inner.contains_param(),
+            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+                params.iter().any(Self::contains_param) || ret.contains_param()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn substitute(&self, subst: &Subst) -> Ty {
+        match self {
+            Self::Struct(path) => Self::Struct(TypePath {
+                module: path.module.clone(),
+                name: path.name.clone(),
+                args: path.args.iter().map(|arg| arg.substitute(subst)).collect(),
+            }),
+            Self::Enum(path) => Self::Enum(TypePath {
+                module: path.module.clone(),
+                name: path.name.clone(),
+                args: path.args.iter().map(|arg| arg.substitute(subst)).collect(),
+            }),
+            Self::Array(element, size) => Self::Array(
+                Box::new(element.substitute(subst)),
+                size.substitute(&subst.consts),
+            ),
+            Self::Slice(element) => Self::Slice(Box::new(element.substitute(subst))),
+            Self::Ref { mutable, inner } => Self::Ref {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute(subst)),
+            },
+            Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(subst))),
+            Self::Fn { params, ret } => Self::Fn {
+                params: params.iter().map(|p| p.substitute(subst)).collect(),
+                ret: Box::new(ret.substitute(subst)),
+            },
+            Self::Closure { params, ret } => Self::Closure {
+                params: params.iter().map(|p| p.substitute(subst)).collect(),
+                ret: Box::new(ret.substitute(subst)),
+            },
+            Self::Task(element) => Self::Task(Box::new(element.substitute(subst))),
+            Self::Range(element) => Self::Range(Box::new(element.substitute(subst))),
+            Self::Param(name) => subst
+                .types
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| self.clone()),
+            _ => self.clone(),
+        }
+    }
+
+    /// Collect generic parameter names appearing in this type.
+    pub fn collect_params(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Param(name) => {
+                out.insert(name.clone());
+            }
+            Self::Struct(path) | Self::Enum(path) => {
+                for arg in &path.args {
+                    arg.collect_params(out);
+                }
+            }
+            Self::Array(element, size) => {
+                if let ArraySize::Param(name) = size {
+                    out.insert(name.clone());
+                }
+                element.collect_params(out);
+            }
+            Self::Slice(element)
+            | Self::Ptr(element)
+            | Self::Task(element)
+            | Self::Range(element) => element.collect_params(out),
+            Self::Ref { inner, .. } => inner.collect_params(out),
+            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+                for param in params {
+                    param.collect_params(out);
+                }
+                ret.collect_params(out);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn fn_params(&self) -> Option<(&[Ty], &Ty)> {
+        match self {
+            Self::Fn { params, ret } | Self::Closure { params, ret } => Some((params, ret)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool => f.write_str("bool"),
+            Self::I8 => f.write_str("i8"),
+            Self::I16 => f.write_str("i16"),
+            Self::I32 => f.write_str("i32"),
+            Self::I64 => f.write_str("i64"),
+            Self::U8 => f.write_str("u8"),
+            Self::U16 => f.write_str("u16"),
+            Self::U32 => f.write_str("u32"),
+            Self::U64 => f.write_str("u64"),
+            Self::Usize => f.write_str("usize"),
+            Self::F32 => f.write_str("f32"),
+            Self::F64 => f.write_str("f64"),
+            Self::Char => f.write_str("char"),
+            Self::String => f.write_str("string"),
+            Self::Void => f.write_str("void"),
+            Self::Struct(path) | Self::Enum(path) => f.write_str(&path.display()),
+            Self::Array(element, size) => match size {
+                ArraySize::Const(n) => write!(f, "[{element}; {n}]"),
+                ArraySize::Param(name) => write!(f, "[{element}; {name}]"),
+            },
+            Self::Slice(element) => write!(f, "[]{element}"),
+            Self::Ref { mutable, inner } => {
+                if *mutable {
+                    write!(f, "&mut {inner}")
+                } else {
+                    write!(f, "&{inner}")
+                }
+            }
+            Self::Ptr(inner) => write!(f, "*{inner}"),
+            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+                write!(f, "fn(")?;
+                for (i, param) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{param}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
+            Self::Dyn(traits) => write!(f, "dyn {}", traits.join(" + ")),
+            Self::Task(inner) => write!(f, "Task<{inner}>"),
+            Self::Range(inner) => write!(f, "Range<{inner}>"),
+            Self::Param(name) => f.write_str(name),
+            Self::Infer(id) => write!(f, "?{id}"),
+            Self::Never => f.write_str("!"),
+            Self::Error => f.write_str("<error>"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subst {
+    pub types: BTreeMap<String, Ty>,
+    pub consts: BTreeMap<String, u64>,
+}
+
+impl Subst {
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.consts.is_empty()
+    }
+
+    pub fn with_type(name: impl Into<String>, ty: Ty) -> Self {
+        let mut subst = Self::default();
+        subst.types.insert(name.into(), ty);
+        subst
+    }
+
+    pub fn extend(&mut self, other: &Subst) {
+        for (name, ty) in &other.types {
+            self.types.insert(name.clone(), ty.substitute(self));
+        }
+        for (name, value) in &other.consts {
+            self.consts.insert(name.clone(), *value);
+        }
+    }
+}
+
+/// Inference table for local type variables.
+#[derive(Clone, Debug, Default)]
+pub struct Inference {
+    next: u32,
+    bindings: HashMap<u32, Ty>,
+}
+
+impl Inference {
+    pub fn fresh(&mut self) -> Ty {
+        let id = self.next;
+        self.next += 1;
+        Ty::Infer(id)
+    }
+
+    pub fn resolve(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Infer(id) => match self.bindings.get(id) {
+                Some(bound) => self.resolve(bound),
+                None => ty.clone(),
+            },
+            Ty::Struct(path) => Ty::Struct(TypePath {
+                module: path.module.clone(),
+                name: path.name.clone(),
+                args: path.args.iter().map(|arg| self.resolve(arg)).collect(),
+            }),
+            Ty::Enum(path) => Ty::Enum(TypePath {
+                module: path.module.clone(),
+                name: path.name.clone(),
+                args: path.args.iter().map(|arg| self.resolve(arg)).collect(),
+            }),
+            Ty::Array(element, size) => Ty::Array(Box::new(self.resolve(element)), size.clone()),
+            Ty::Slice(element) => Ty::Slice(Box::new(self.resolve(element))),
+            Ty::Ref { mutable, inner } => Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve(inner)),
+            },
+            Ty::Ptr(element) => Ty::Ptr(Box::new(self.resolve(element))),
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params.iter().map(|p| self.resolve(p)).collect(),
+                ret: Box::new(self.resolve(ret)),
+            },
+            Ty::Closure { params, ret } => Ty::Closure {
+                params: params.iter().map(|p| self.resolve(p)).collect(),
+                ret: Box::new(self.resolve(ret)),
+            },
+            Ty::Task(element) => Ty::Task(Box::new(self.resolve(element))),
+            Ty::Range(element) => Ty::Range(Box::new(self.resolve(element))),
+            _ => ty.clone(),
+        }
+    }
+
+    pub fn unify(&mut self, a: &Ty, b: &Ty) -> UnifyResult {
+        let a = self.resolve(a);
+        let b = self.resolve(b);
+        if a == b {
+            return UnifyResult::Ok;
+        }
+        match (&a, &b) {
+            (Ty::Error, _) | (_, Ty::Error) => UnifyResult::Ok,
+            (Ty::Infer(id), other) | (other, Ty::Infer(id)) => {
+                if self.occurs(*id, other) {
+                    return UnifyResult::Error(format!(
+                        "cannot construct an infinite type from {a} and {b}"
+                    ));
+                }
+                self.bindings.insert(*id, other.clone());
+                UnifyResult::Ok
+            }
+            (Ty::Never, _) | (_, Ty::Never) => UnifyResult::Ok,
+            (Ty::Param(a_name), Ty::Param(b_name)) if a_name == b_name => UnifyResult::Ok,
+            (Ty::Struct(a_path), Ty::Struct(b_path)) | (Ty::Enum(a_path), Ty::Enum(b_path))
+                if a_path.module == b_path.module
+                    && a_path.name == b_path.name
+                    && a_path.args.len() == b_path.args.len() =>
+            {
+                self.unify_all(&a_path.args, &b_path.args)
+            }
+            (Ty::Array(a_el, a_len), Ty::Array(b_el, b_len)) if a_len == b_len => {
+                self.unify(a_el, b_el)
+            }
+            (Ty::Slice(a_el), Ty::Slice(b_el)) => self.unify(a_el, b_el),
+            (
+                Ty::Ref {
+                    mutable: a_mut,
+                    inner: a_inner,
+                },
+                Ty::Ref {
+                    mutable: b_mut,
+                    inner: b_inner,
+                },
+            ) if a_mut == b_mut => self.unify(a_inner, b_inner),
+            (Ty::Ptr(a_inner), Ty::Ptr(b_inner)) => self.unify(a_inner, b_inner),
+            (
+                Ty::Fn {
+                    params: a_params,
+                    ret: a_ret,
+                },
+                Ty::Fn {
+                    params: b_params,
+                    ret: b_ret,
+                },
+            )
+            | (
+                Ty::Closure {
+                    params: a_params,
+                    ret: a_ret,
+                },
+                Ty::Closure {
+                    params: b_params,
+                    ret: b_ret,
+                },
+            ) if a_params.len() == b_params.len() => {
+                if let UnifyResult::Error(message) = self.unify_all(a_params, b_params) {
+                    return UnifyResult::Error(message);
+                }
+                self.unify(a_ret, b_ret)
+            }
+            (Ty::Dyn(a_traits), Ty::Dyn(b_traits)) if a_traits == b_traits => UnifyResult::Ok,
+            (Ty::Task(a_inner), Ty::Task(b_inner)) => self.unify(a_inner, b_inner),
+            (Ty::Range(a_inner), Ty::Range(b_inner)) => self.unify(a_inner, b_inner),
+            _ => UnifyResult::Error(format!("expected `{a}`, found `{b}`")),
+        }
+    }
+
+    fn unify_all(&mut self, a: &[Ty], b: &[Ty]) -> UnifyResult {
+        for (a, b) in a.iter().zip(b) {
+            if let UnifyResult::Error(message) = self.unify(a, b) {
+                return UnifyResult::Error(message);
+            }
+        }
+        UnifyResult::Ok
+    }
+
+    fn occurs(&self, id: u32, ty: &Ty) -> bool {
+        match ty {
+            Ty::Infer(other) => {
+                if *other == id {
+                    true
+                } else if let Some(bound) = self.bindings.get(other) {
+                    self.occurs(id, bound)
+                } else {
+                    false
+                }
+            }
+            Ty::Struct(path) | Ty::Enum(path) => path.args.iter().any(|arg| self.occurs(id, arg)),
+            Ty::Array(element, _)
+            | Ty::Slice(element)
+            | Ty::Ptr(element)
+            | Ty::Task(element)
+            | Ty::Range(element) => self.occurs(id, element),
+            Ty::Ref { inner, .. } => self.occurs(id, inner),
+            Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+                params.iter().any(|p| self.occurs(id, p)) || self.occurs(id, ret)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnifyResult {
+    Ok,
+    Error(String),
+}
+
+impl UnifyResult {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Error(message) => Some(message),
+            Self::Ok => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inference_binds_and_resolves() {
+        let mut inference = Inference::default();
+        let a = inference.fresh();
+        let b = inference.fresh();
+        assert!(inference.unify(&a, &Ty::I64).is_ok());
+        assert!(inference.unify(&a, &b).is_ok());
+        assert_eq!(inference.resolve(&b), Ty::I64);
+    }
+
+    #[test]
+    fn occurs_check_rejects_infinite_types() {
+        let mut inference = Inference::default();
+        let a = inference.fresh();
+        let list = Ty::Slice(Box::new(a.clone()));
+        assert!(!inference.unify(&a, &list).is_ok());
+    }
+
+    #[test]
+    fn struct_unification() {
+        let mut inference = Inference::default();
+        let a = inference.fresh();
+        let left = Ty::Struct(TypePath {
+            module: "m".into(),
+            name: "Pair".into(),
+            args: vec![a.clone(), Ty::Bool],
+        });
+        let right = Ty::Struct(TypePath {
+            module: "m".into(),
+            name: "Pair".into(),
+            args: vec![Ty::I32, Ty::Bool],
+        });
+        assert!(inference.unify(&left, &right).is_ok());
+        assert_eq!(inference.resolve(&a), Ty::I32);
+    }
+
+    #[test]
+    fn substitution_is_recursive() {
+        let ty = Ty::Array(
+            Box::new(Ty::Param("T".into())),
+            ArraySize::Param("N".into()),
+        );
+        let mut subst = Subst::default();
+        subst.types.insert("T".into(), Ty::I64);
+        subst.consts.insert("N".into(), 4);
+        assert_eq!(
+            ty.substitute(&subst),
+            Ty::Array(Box::new(Ty::I64), ArraySize::Const(4))
+        );
+    }
+
+    #[test]
+    fn copy_classification() {
+        assert!(Ty::I64.is_copy());
+        assert!(Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::String)
+        }
+        .is_copy());
+        assert!(!Ty::String.is_copy());
+        assert!(Ty::Array(Box::new(Ty::I64), ArraySize::Const(3)).is_copy());
+    }
+}

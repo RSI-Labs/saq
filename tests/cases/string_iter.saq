@@ -1,0 +1,13 @@
+// expect: abc
+// expect: 😀
+module test.string_iter;
+fn main() -> i64 {
+    for c in "abc" {
+        print(c);
+    }
+    print("\n");
+    let face: char = '😀';
+    print(face);
+    print("\n");
+    return 0;
+}

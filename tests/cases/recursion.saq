@@ -1,0 +1,18 @@
+module test.recursion;
+// expect: 120
+// expect: 6765
+fn fact(n: i64) -> i64 effect pure {
+    if n <= 1 { return 1; }
+    return n * fact(n - 1);
+}
+fn fib(n: i64) -> i64 effect pure {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() -> i64 {
+    print(fact(5));
+    print("\n");
+    print(fib(20));
+    print("\n");
+    return 0;
+}

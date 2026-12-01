@@ -1,0 +1,855 @@
+//! Saq build system: manifest, module graph, content-addressed incremental
+//! artifacts, action locks and native linking.
+
+use saq_common::{
+    hash_bytes, hash_parts, CompileOptions, ContractMode, Diagnostic, Optimization, Target,
+};
+use saq_driver::SourceUnit;
+use saq_parser::parse_file;
+use saq_semantic::interface::ModuleInterface;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub mod cas;
+pub mod manifest;
+pub mod server_client;
+pub mod tests;
+
+pub use manifest::{BuildSettings, DependencySpec, Manifest, Package};
+
+#[derive(Clone, Debug)]
+pub struct BuildOptions {
+    pub cache_dir: PathBuf,
+    pub force: bool,
+    pub keep_ir: bool,
+    pub server: Option<String>,
+}
+
+impl BuildOptions {
+    pub fn for_project(_root: &Path) -> Self {
+        let cache_dir = std::env::var("SAQ_CACHE_DIR")
+            .map(PathBuf::from)
+            .or_else(|_| {
+                std::env::var("HOME").map(|home| PathBuf::from(home).join(".saq").join("cache"))
+            })
+            .unwrap_or_else(|_| PathBuf::from(".saq").join("cache"));
+        Self {
+            cache_dir,
+            force: false,
+            keep_ir: true,
+            server: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleBuildInfo {
+    pub module: String,
+    pub source_hash: String,
+    pub interface_hash: String,
+    pub action_key: String,
+    pub object: PathBuf,
+    pub from_cache: bool,
+    pub imports: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildResult {
+    pub executable: Option<PathBuf>,
+    pub modules: Vec<ModuleBuildInfo>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub compiled: usize,
+    pub cache_hits: usize,
+    pub remote_hits: usize,
+    pub interface_dir: Option<PathBuf>,
+}
+
+impl BuildResult {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ActionMetadata {
+    pub action_key: String,
+    pub module: String,
+    pub source_hash: String,
+    pub interface_hash: String,
+    pub object_hash: String,
+    pub optimization: String,
+    pub target: String,
+    pub contracts: String,
+    pub compiler_version: String,
+}
+
+pub struct Project {
+    pub root: PathBuf,
+    pub manifest: Manifest,
+    pub build: BuildSettings,
+    pub module_files: BTreeMap<String, PathBuf>,
+    pub sources: BTreeMap<String, String>,
+    pub imports: BTreeMap<String, Vec<String>>,
+    pub entry_module: String,
+    pub order: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Project {
+    pub fn load(root: &Path) -> Result<Self, Vec<Diagnostic>> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let manifest_path = root.join("saq.toml");
+        let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
+            vec![Diagnostic::error(
+                "B100",
+                format!("cannot read {}: {error}", manifest_path.display()),
+            )]
+        })?;
+        let manifest: Manifest = toml::from_str(&manifest_text).map_err(|error| {
+            vec![Diagnostic::error(
+                "B101",
+                format!("invalid saq.toml: {error}"),
+            )]
+        })?;
+        let build = manifest.build.clone();
+        let mut project = Self {
+            root: root.clone(),
+            manifest,
+            build,
+            module_files: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            entry_module: String::new(),
+            order: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        project.scan_package(&root, true, &mut BTreeSet::new());
+        for (module, unit) in saq_driver::std_sources() {
+            if project.module_files.contains_key(&module) {
+                continue;
+            }
+            let parsed = saq_parser::parse_file(unit.path.clone(), &unit.source);
+            let imports = parsed
+                .module
+                .as_ref()
+                .map(|module| {
+                    module
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            saq_ast::Item::Import(import) => Some(import.path.display()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            project
+                .module_files
+                .insert(module.clone(), unit.path.clone());
+            project.sources.insert(module.clone(), unit.source.clone());
+            project.imports.insert(module, imports);
+        }
+        project.find_entry()?;
+        project.resolve_graph()?;
+        if project.has_errors() {
+            return Err(project.diagnostics);
+        }
+        Ok(project)
+    }
+
+    fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+
+    fn package_root(&self, root: &Path, manifest: &Manifest) -> PathBuf {
+        let _ = manifest;
+        if root.join("src").is_dir() {
+            root.join("src")
+        } else {
+            root.to_path_buf()
+        }
+    }
+
+    fn scan_package(&mut self, root: &Path, is_root: bool, visited: &mut BTreeSet<PathBuf>) {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if !visited.insert(canonical.clone()) {
+            return;
+        }
+        let manifest_path = canonical.join("saq.toml");
+        let manifest = if is_root {
+            self.manifest.clone()
+        } else {
+            match fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|text| toml::from_str::<Manifest>(&text).ok())
+            {
+                Some(manifest) => manifest,
+                None => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "B102",
+                        format!(
+                            "dependency at {} has no valid saq.toml",
+                            canonical.display()
+                        ),
+                    ));
+                    return;
+                }
+            }
+        };
+        let source_root = self.package_root(&canonical, &manifest);
+        self.scan_sources(&source_root);
+        for (name, spec) in &manifest.dependencies {
+            let path = spec.path();
+            if path.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "B103",
+                    format!("dependency `{name}` needs a path in v0.1"),
+                ));
+                continue;
+            }
+            let dependency_root = canonical.join(path);
+            self.scan_package(&dependency_root, false, visited);
+        }
+    }
+
+    fn scan_sources(&mut self, root: &Path) {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|name| name.to_str()) == Some(".saq") {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("saq") {
+                    let Ok(source) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let parsed = parse_file(path.clone(), &source);
+                    if let Some(module) = parsed.module {
+                        let name = module.name.display();
+                        if let Some(existing) = self.module_files.get(&name) {
+                            if existing != &path {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "B104",
+                                    format!(
+                                        "duplicate module `{name}` at {} and {}",
+                                        existing.display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            continue;
+                        }
+                        let imports = module
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                saq_ast::Item::Import(import) => Some(import.path.display()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.module_files.insert(name.clone(), path.clone());
+                        self.imports.insert(name.clone(), imports);
+                        self.sources.insert(name, source);
+                    }
+                    self.diagnostics.extend(parsed.errors);
+                }
+            }
+        }
+    }
+
+    fn find_entry(&mut self) -> Result<(), Vec<Diagnostic>> {
+        let entry = self
+            .manifest
+            .package
+            .entry
+            .clone()
+            .unwrap_or_else(|| "src/main.saq".into());
+        let entry_path = self.root.join(&entry);
+        let source = fs::read_to_string(&entry_path).map_err(|error| {
+            self.diagnostics.push(Diagnostic::error(
+                "B105",
+                format!("cannot read entry {}: {error}", entry_path.display()),
+            ));
+            self.diagnostics.clone()
+        })?;
+        let parsed = parse_file(entry_path.clone(), &source);
+        self.diagnostics.extend(parsed.errors);
+        let Some(module) = parsed.module else {
+            return Err(self.diagnostics.clone());
+        };
+        let name = module.name.display();
+        self.entry_module = name.clone();
+        self.module_files.entry(name.clone()).or_insert(entry_path);
+        self.sources.entry(name).or_insert(source);
+        Ok(())
+    }
+
+    fn resolve_graph(&mut self) -> Result<(), Vec<Diagnostic>> {
+        let mut order = Vec::new();
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        self.visit(&self.entry_module.clone(), &mut state, &mut order);
+        if self.entry_module.is_empty() {
+            self.diagnostics
+                .push(Diagnostic::error("B106", "no entry module was found"));
+        }
+        self.order = order;
+        if self.has_errors() {
+            Err(self.diagnostics.clone())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn visit(&mut self, module: &str, state: &mut BTreeMap<String, u8>, order: &mut Vec<String>) {
+        match state.get(module).copied() {
+            Some(2) => return,
+            Some(1) => {
+                self.diagnostics.push(Diagnostic::error(
+                    "B107",
+                    format!("import cycle involving `{module}`"),
+                ));
+                return;
+            }
+            _ => {}
+        }
+        state.insert(module.to_string(), 1);
+        if !self.sources.contains_key(module) {
+            self.diagnostics.push(Diagnostic::error(
+                "B108",
+                format!("module `{module}` was not found in any package source root"),
+            ));
+            state.insert(module.to_string(), 2);
+            return;
+        }
+        let imports = self.imports.get(module).cloned().unwrap_or_default();
+        for import in imports {
+            if !self.module_files.contains_key(&import) {
+                self.diagnostics.push(Diagnostic::error(
+                    "B109",
+                    format!("`{module}` imports missing module `{import}`"),
+                ));
+                continue;
+            }
+            self.visit(&import, state, order);
+        }
+        state.insert(module.to_string(), 2);
+        order.push(module.to_string());
+    }
+
+    pub fn units(&self) -> Vec<SourceUnit> {
+        self.order
+            .iter()
+            .filter_map(|module| {
+                let path = self.module_files.get(module)?;
+                let source = self.sources.get(module)?;
+                Some(SourceUnit::new(path, source))
+            })
+            .collect()
+    }
+
+    pub fn options(&self) -> CompileOptions {
+        let mut options = CompileOptions::default();
+        options.optimization = self
+            .build
+            .optimization
+            .as_deref()
+            .and_then(Optimization::parse)
+            .unwrap_or(Optimization::O2);
+        options.contracts = self
+            .build
+            .contracts
+            .as_deref()
+            .and_then(ContractMode::parse)
+            .unwrap_or(ContractMode::Runtime);
+        options.target = self
+            .build
+            .target
+            .clone()
+            .map(Target::new)
+            .unwrap_or_else(Target::host);
+        options.allowed_effects = self.build.allowed_effects.clone();
+        options.denied_effects = self.build.denied_effects.clone();
+        options
+    }
+
+    pub fn check(&self) -> BuildResult {
+        let units = self.units();
+        let options = self.options();
+        let result = saq_driver::compile_units(units, &options);
+        BuildResult {
+            executable: None,
+            modules: Vec::new(),
+            diagnostics: result.diagnostics,
+            compiled: 0,
+            cache_hits: 0,
+            remote_hits: 0,
+            interface_dir: None,
+        }
+    }
+
+    pub fn build(&mut self, output: Option<PathBuf>, options: &BuildOptions) -> BuildResult {
+        let units = self.units();
+        let compile_options = self.options();
+        let result = saq_driver::compile_units(units.clone(), &compile_options);
+        let mut diagnostics = result.diagnostics.clone();
+        if result.has_errors() {
+            return BuildResult {
+                executable: None,
+                modules: Vec::new(),
+                diagnostics,
+                compiled: 0,
+                cache_hits: 0,
+                remote_hits: 0,
+                interface_dir: None,
+            };
+        }
+        let Some(program) = result.program else {
+            diagnostics.push(Diagnostic::error("B110", "analysis produced no program"));
+            return BuildResult {
+                executable: None,
+                modules: Vec::new(),
+                diagnostics,
+                compiled: 0,
+                cache_hits: 0,
+                remote_hits: 0,
+                interface_dir: None,
+            };
+        };
+
+        let mut interfaces = BTreeMap::new();
+        let mut source_hashes = BTreeMap::new();
+        for module in &self.order {
+            let interface = ModuleInterface::from_program(&program, module);
+            interfaces.insert(module.clone(), interface);
+            let source = self.sources.get(module).cloned().unwrap_or_default();
+            let path = self
+                .module_files
+                .get(module)
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default();
+            source_hashes.insert(
+                module.clone(),
+                hash_parts([path.as_bytes(), source.as_bytes()]),
+            );
+        }
+
+        // Transitive source hashes keep generic instantiations and inline
+        // implementation details correct.
+        let transitive = self.transitive_source_hashes(&source_hashes);
+        let interface_dir = self.root.join(".saq").join("interfaces");
+        let _ = fs::create_dir_all(&interface_dir);
+        for (module, interface) in &interfaces {
+            let json = interface.to_json();
+            let path = interface_dir.join(format!("{}.json", module.replace('.', "_")));
+            let _ = fs::write(path, json);
+        }
+
+        let mut modules = Vec::new();
+        let mut objects = Vec::new();
+        let mut compiled = 0;
+        let mut cache_hits = 0;
+        let mut remote_hits = 0;
+        let server_client = options
+            .server
+            .as_ref()
+            .map(server_client::ServerClient::new);
+        let client_id = format!(
+            "build-{}",
+            &hash_bytes(self.root.to_string_lossy().as_bytes())[..16]
+        );
+        let mut action_keys: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(server) = &server_client {
+            if let Ok(response) = server.register_client(
+                &client_id,
+                &self.root.to_string_lossy(),
+                &self.root.to_string_lossy(),
+                "native",
+            ) {
+                let _ = response;
+            }
+        }
+        for module in &self.order {
+            let interface = &interfaces[module];
+            let interface_hash = interface.hash();
+            let dependencies = transitive.get(module).cloned().unwrap_or_default();
+            let action_key = module_action_key(
+                module,
+                &source_hashes[module],
+                &interface_hash,
+                &dependencies,
+                &compile_options,
+            );
+            let dependency_action_keys = self
+                .imports
+                .get(module)
+                .into_iter()
+                .flatten()
+                .filter_map(|import| action_keys.get(import).cloned())
+                .collect::<Vec<_>>();
+            action_keys.insert(module.clone(), action_key.clone());
+            let cache = ModuleCache::new(&options.cache_dir, &action_key);
+            if !options.force {
+                if let Some(object) = cache.lookup() {
+                    modules.push(ModuleBuildInfo {
+                        module: module.clone(),
+                        source_hash: source_hashes[module].clone(),
+                        interface_hash,
+                        action_key: action_key.clone(),
+                        object: object.clone(),
+                        from_cache: true,
+                        imports: self.imports.get(module).cloned().unwrap_or_default(),
+                    });
+                    objects.push(object);
+                    cache_hits += 1;
+                    if let Some(server) = &server_client {
+                        let _ = server.add_dependency(&client_id, module, &action_key);
+                    }
+                    continue;
+                }
+            }
+            let _guard = cache.lock();
+            if !options.force {
+                if let Some(object) = cache.lookup() {
+                    modules.push(ModuleBuildInfo {
+                        module: module.clone(),
+                        source_hash: source_hashes[module].clone(),
+                        interface_hash,
+                        action_key: action_key.clone(),
+                        object: object.clone(),
+                        from_cache: true,
+                        imports: self.imports.get(module).cloned().unwrap_or_default(),
+                    });
+                    objects.push(object);
+                    cache_hits += 1;
+                    if let Some(server) = &server_client {
+                        let _ = server.add_dependency(&client_id, module, &action_key);
+                    }
+                    continue;
+                }
+            }
+            if !options.force {
+                if let Some(server) = &server_client {
+                    if let Ok(lookup) = server.lookup(&action_key) {
+                        if lookup.hit {
+                            if let Ok(bytes) = server.get(&action_key) {
+                                let object_path = cache.object_path();
+                                if let Some(parent) = object_path.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                if fs::write(&object_path, &bytes).is_ok() {
+                                    cache.write_metadata(&ActionMetadata {
+                                        action_key: action_key.clone(),
+                                        module: module.clone(),
+                                        source_hash: source_hashes[module].clone(),
+                                        interface_hash: interface_hash.clone(),
+                                        object_hash: saq_common::hash_bytes(&bytes),
+                                        optimization: compile_options.optimization.as_str().into(),
+                                        target: compile_options.target.triple.clone(),
+                                        contracts: compile_options.contracts.as_str().into(),
+                                        compiler_version: saq_common::compiler_version().into(),
+                                    });
+                                    let stored = cas::store(&options.cache_dir, &object_path)
+                                        .unwrap_or(object_path.clone());
+                                    modules.push(ModuleBuildInfo {
+                                        module: module.clone(),
+                                        source_hash: source_hashes[module].clone(),
+                                        interface_hash,
+                                        action_key: action_key.clone(),
+                                        object: stored.clone(),
+                                        from_cache: true,
+                                        imports: self
+                                            .imports
+                                            .get(module)
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    });
+                                    objects.push(stored);
+                                    cache_hits += 1;
+                                    remote_hits += 1;
+                                    let _ = server.add_dependency(&client_id, module, &action_key);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let codegen = saq_codegen::generate_module(&program, &compile_options, Some(module));
+            if codegen.has_errors() {
+                diagnostics.extend(codegen.diagnostics);
+                continue;
+            }
+            let ir_path = cache.ir_path();
+            let object_path = cache.object_path();
+            if let Err(error) = saq_codegen::compile_object(
+                &codegen.ir,
+                &object_path,
+                compile_options.optimization,
+                &[],
+            ) {
+                diagnostics.push(Diagnostic::error(
+                    "B111",
+                    format!("module `{module}`: {error}"),
+                ));
+                continue;
+            }
+            cache.write_metadata(&ActionMetadata {
+                action_key: action_key.clone(),
+                module: module.clone(),
+                source_hash: source_hashes[module].clone(),
+                interface_hash: interface_hash.clone(),
+                object_hash: file_hash(&object_path).unwrap_or_default(),
+                optimization: compile_options.optimization.as_str().into(),
+                target: compile_options.target.triple.clone(),
+                contracts: compile_options.contracts.as_str().into(),
+                compiler_version: saq_common::compiler_version().into(),
+            });
+            let _ = fs::write(&ir_path, &codegen.ir);
+            let stored =
+                cas::store(&options.cache_dir, &object_path).unwrap_or(object_path.clone());
+            modules.push(ModuleBuildInfo {
+                module: module.clone(),
+                source_hash: source_hashes[module].clone(),
+                interface_hash,
+                action_key: action_key.clone(),
+                object: stored.clone(),
+                from_cache: false,
+                imports: self.imports.get(module).cloned().unwrap_or_default(),
+            });
+            if let Some(server) = &server_client {
+                if let Ok(bytes) = fs::read(&stored) {
+                    let _ = server.put_with_deps(&action_key, &bytes, &dependency_action_keys);
+                }
+                let _ = server.add_dependency(&client_id, module, &action_key);
+            }
+            objects.push(stored);
+            compiled += 1;
+        }
+
+        if let Some(server) = &server_client {
+            let _ = server.heartbeat(&client_id);
+        }
+
+        if diagnostics.iter().any(Diagnostic::is_error) {
+            return BuildResult {
+                executable: None,
+                modules,
+                diagnostics,
+                compiled,
+                cache_hits,
+                remote_hits,
+                interface_dir: Some(interface_dir),
+            };
+        }
+
+        let output = output.unwrap_or_else(|| self.root.join(&self.manifest.package.name));
+        let executable = match link_project(
+            &objects,
+            &output,
+            compile_options.optimization,
+            &options.cache_dir,
+        ) {
+            Ok(()) => Some(output),
+            Err(message) => {
+                diagnostics.push(Diagnostic::error("B112", message));
+                None
+            }
+        };
+        BuildResult {
+            executable,
+            modules,
+            diagnostics,
+            compiled,
+            cache_hits,
+            remote_hits,
+            interface_dir: Some(interface_dir),
+        }
+    }
+
+    fn transitive_source_hashes(
+        &self,
+        hashes: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut result = BTreeMap::new();
+        for module in &self.order {
+            let mut seen = BTreeSet::new();
+            let mut stack = self.imports.get(module).cloned().unwrap_or_default();
+            while let Some(import) = stack.pop() {
+                if !seen.insert(import.clone()) {
+                    continue;
+                }
+                if let Some(children) = self.imports.get(&import) {
+                    stack.extend(children.iter().cloned());
+                }
+            }
+            let mut values = seen
+                .into_iter()
+                .filter_map(|module| hashes.get(&module).cloned())
+                .collect::<Vec<_>>();
+            values.sort();
+            result.insert(module.clone(), values);
+        }
+        result
+    }
+}
+
+fn module_action_key(
+    module: &str,
+    source_hash: &str,
+    interface_hash: &str,
+    dependencies: &[String],
+    options: &CompileOptions,
+) -> String {
+    let mut parts = vec![
+        "saq-module-v1".to_string(),
+        saq_common::compiler_version().to_string(),
+        module.to_string(),
+        source_hash.to_string(),
+        interface_hash.to_string(),
+        options.optimization.as_str().to_string(),
+        options.target.triple.clone(),
+        options.contracts.as_str().to_string(),
+        options.denied_effects.join(","),
+        options.allowed_effects.join(","),
+    ];
+    parts.extend(dependencies.iter().cloned());
+    hash_parts(parts)
+}
+
+fn file_hash(path: &Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(hash_bytes(&bytes))
+}
+
+struct ModuleCache {
+    dir: PathBuf,
+    action_key: String,
+}
+
+impl ModuleCache {
+    fn new(cache_dir: &Path, action_key: &str) -> Self {
+        Self {
+            dir: cache_dir.join("modules").join(action_key),
+            action_key: action_key.to_string(),
+        }
+    }
+
+    fn object_path(&self) -> PathBuf {
+        self.dir.join("module.o")
+    }
+
+    fn ir_path(&self) -> PathBuf {
+        self.dir.join("module.ll")
+    }
+
+    fn lookup(&self) -> Option<PathBuf> {
+        let object = self.object_path();
+        if object.is_file() {
+            Some(object)
+        } else {
+            None
+        }
+    }
+
+    fn lock(&self) -> CacheLock {
+        let _ = fs::create_dir_all(self.dir.join("locks"));
+        let path = self
+            .dir
+            .join("locks")
+            .join(format!("{}.lock", self.action_key));
+        let start = Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return CacheLock { path };
+                }
+                Err(_) if start.elapsed() < Duration::from_secs(120) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    return CacheLock { path };
+                }
+            }
+        }
+    }
+
+    fn write_metadata(&self, metadata: &ActionMetadata) {
+        let _ = fs::create_dir_all(&self.dir);
+        if let Ok(json) = serde_json::to_vec_pretty(metadata) {
+            let _ = fs::write(self.dir.join("metadata.json"), json);
+        }
+    }
+}
+
+struct CacheLock {
+    path: PathBuf,
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn link_project(
+    objects: &[PathBuf],
+    output: &Path,
+    optimization: Optimization,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    let runtime = saq_codegen::compile_runtime(&cache_dir.join("runtime"), optimization)?;
+    let mut command = std::process::Command::new("clang");
+    command.arg(format!("-{}", optimization.as_str()));
+    for object in objects {
+        command.arg(object);
+    }
+    command.arg(&runtime).arg("-o").arg(output);
+    if cfg!(target_os = "linux") {
+        command.arg("-lpthread");
+    }
+    let result = command.output().map_err(|error| error.to_string())?;
+    if !result.status.success() {
+        return Err(format!(
+            "link failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn action_key_changes_with_source() {
+        let options = CompileOptions::default();
+        let a = module_action_key("m", "a", "i", &[], &options);
+        let b = module_action_key("m", "b", "i", &[], &options);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn action_key_changes_with_optimization() {
+        let mut options = CompileOptions::default();
+        let a = module_action_key("m", "a", "i", &[], &options);
+        options.optimization = Optimization::O3;
+        let b = module_action_key("m", "a", "i", &[], &options);
+        assert_ne!(a, b);
+    }
+}

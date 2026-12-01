@@ -1,0 +1,24 @@
+module test.structs;
+// expect: 9 ok
+// expect: 9
+struct Point { x: i64; y: i64; }
+enum Status { Idle, Value(i64), Failed(string), }
+fn sum(p: &Point) -> i64 effect pure { return p.x + p.y; }
+fn main() -> i64 {
+    let mut p = Point { x: 3, y: 4 };
+    p.x = 5;
+    let status = Status.Value(sum(&p));
+    match status {
+        Status.Idle => { print("idle"); },
+        Status.Value(v) => { print(v); print(" ok"); },
+        Status.Failed(msg) => { print(msg); },
+    }
+    print("\n");
+    print(match p.x {
+        0 => 0,
+        5 => 9,
+        _ => 1,
+    });
+    print("\n");
+    return 0;
+}

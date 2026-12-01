@@ -1,0 +1,93 @@
+use saq_common::CompileOptions;
+use saq_driver::compile_source;
+
+struct Case {
+    name: &'static str,
+    source: &'static str,
+    expected: &'static str,
+}
+
+#[test]
+fn static_contract_mode_rejects_false_preconditions() {
+    let source = "module m; fn f() -> i64 effect pure contract { requires false; } { return 1; } fn main() -> i64 { return 0; }";
+    let mut options = CompileOptions::default();
+    options.contracts = saq_common::ContractMode::Static;
+    let result = compile_source("test.saq", source, &options);
+    assert!(result.has_errors());
+    assert!(result
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "T124"));
+}
+
+#[test]
+fn diagnostics_are_stable() {
+    let cases = [
+        Case { name: "type mismatch", source: "module m; fn main() -> i64 { let x: i64 = \"s\"; return 0; }", expected: "T001" },
+        Case { name: "use after move", source: "module m; struct U { s: string; } fn main() -> i64 { let a = U { s: \"x\" }; let b = a; print(a.s); return 0; }", expected: "B001" },
+        Case { name: "mutable alias", source: "module m; fn main() -> i64 { let mut x: i64 = 1; let a = &mut x; let b = &x; *a = 2; print(b); return 0; }", expected: "B00" },
+        Case { name: "immutable assignment", source: "module m; fn main() -> i64 { let x: i64 = 1; x = 2; return 0; }", expected: "B005" },
+        Case { name: "dangling return", source: "module m; fn bad() -> &i64 { let x: i64 = 1; return &x; } fn main() -> i64 { return 0; }", expected: "B009" },
+        Case { name: "non-exhaustive match", source: "module m; enum E { A, B } fn main() -> i64 { let e = E.A; match e { E.A => {}, } return 0; }", expected: "T067" },
+        Case { name: "unknown variable", source: "module m; fn main() -> i64 { return missing; }", expected: "T022" },
+        Case { name: "unknown type", source: "module m; fn main() -> Missing { return 0; }", expected: "S029" },
+        Case { name: "public effect", source: "module m; fn helper() -> void effect [io] { print(\"x\"); } export fn public() -> void { helper(); } fn main() -> i64 { return 0; }", expected: "E002" },
+        Case { name: "hidden effect", source: "module m; fn helper() -> void effect [io] { print(\"x\"); } fn caller() -> void effect pure { helper(); } fn main() -> i64 { return 0; }", expected: "E001" },
+        Case { name: "ffi needs unsafe", source: "module m; extern \"C\" { fn labs(x: i64) -> i64; } fn main() -> i64 { return labs(1); }", expected: "T107" },
+        Case { name: "raw deref needs unsafe", source: "module m; fn main() -> i64 { let p = alloc<i64>(); let x = *p; return x; }", expected: "T052" },
+        Case { name: "duplicate field", source: "module m; struct P { x: i64; } fn main() -> i64 { let p = P { x: 1, x: 2 }; return 0; }", expected: "T034" },
+        Case { name: "argument count", source: "module m; fn f(a: i64) -> i64 { return a; } fn main() -> i64 { return f(); }", expected: "T103" },
+        Case { name: "trait bound", source: "module m; trait T { fn f(a: &Self) -> void; } fn g<X: T>(x: X) -> void {} fn main() -> i64 { g(1i64); return 0; }", expected: "T110" },
+        Case { name: "result outside contract", source: "module m; fn main() -> i64 { return result; }", expected: "T013" },
+        Case { name: "await outside async", source: "module m; async fn f() -> i64 { return 1; } fn main() -> i64 { let x = await f(); return x; }", expected: "T010" },
+        Case { name: "question operator", source: "module m; fn main() -> i64 { let x = 1?; return x; }", expected: "P019" },
+        Case { name: "tuple", source: "module m; fn main() -> i64 { let x = (1, 2); return 0; }", expected: "P020" },
+        Case { name: "missing module", source: "fn main() -> i64 { return 0; }", expected: "P001" },
+        Case { name: "break outside loop", source: "module m; fn main() -> i64 { break; return 0; }", expected: "T006" },
+        Case { name: "generic inference", source: "module m; fn id<T>(x: T) -> T { return x; } fn main() -> i64 { let x = id(); return 0; }", expected: "T103" },
+        Case { name: "array length", source: "module m; fn main() -> i64 { let x: [i64; 2] = [1, 2, 3]; return 0; }", expected: "T118" },
+        Case { name: "unknown field", source: "module m; struct P { x: i64; } fn main() -> i64 { let p = P { x: 1 }; return p.y; }", expected: "T044" },
+        Case { name: "immutable mutable borrow", source: "module m; fn main() -> i64 { let x: i64 = 1; let y = &mut x; return 0; }", expected: "B011" },
+        Case { name: "valid move", source: "module m; struct S { s: string; } fn main() -> i64 { let s = S { s: \"a\" }; match s { _ => {} } return 0; }", expected: "" },
+        Case { name: "duplicate impl", source: "module m; trait T { fn f(a: &Self) -> void; } struct S { x: i64; } impl T for S { fn f(a: &S) -> void {} } impl T for S { fn f(a: &S) -> void {} } fn main() -> i64 { return 0; }", expected: "S038" },
+        Case { name: "orphan impl", source: "module m; import std.string; trait T { fn f(a: &Self) -> void; } impl T for string { fn f(a: &string) -> void {} } fn main() -> i64 { return 0; }", expected: "" },
+        Case { name: "async reference", source: "module m; async fn f(x: &i64) -> i64 effect pure { return *x; } fn main() -> i64 { return 0; }", expected: "S037" },
+        Case { name: "or pattern binding", source: "module m; enum E { A(i64), B(i64) } fn main() -> i64 { let e = E.A(1); match e { E.A(x) | E.B(x) => { print(x); }, } return 0; }", expected: "T122" },
+    ];
+    let options = CompileOptions::default();
+    let mut failures = Vec::new();
+    for case in cases {
+        let result = compile_source("test.saq", case.source, &options);
+        if case.expected.is_empty() {
+            if result.has_errors() {
+                failures.push(format!(
+                    "{} unexpectedly failed: {:?}",
+                    case.name, result.diagnostics
+                ));
+            }
+            continue;
+        }
+        let codes = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect::<Vec<_>>();
+        if !result.has_errors() {
+            failures.push(format!("{}: expected error {}", case.name, case.expected));
+        } else if !codes.iter().any(|code| code.starts_with(case.expected)) {
+            failures.push(format!(
+                "{}: expected {}, got {:?}: {}",
+                case.name,
+                case.expected,
+                codes,
+                result
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

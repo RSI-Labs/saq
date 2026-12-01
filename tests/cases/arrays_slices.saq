@@ -1,0 +1,23 @@
+module test.arrays;
+// expect: 1 5 3 
+// expect: 3:8:9
+fn main() -> i64 {
+    let mut values: [i64; 3] = [1, 2, 3];
+    values[1] = 5;
+    let mut first = true;
+    for value in values {
+        if !first { print(" "); }
+        first = false;
+        print(value);
+    }
+    print("\n");
+    let source: [i64; 3] = [7, 8, 9];
+    let slice = cast<[]i64>(&source);
+    print(len(slice));
+    print(":");
+    print(slice[1]);
+    print(":");
+    print(slice[2]);
+    print("\n");
+    return 0;
+}

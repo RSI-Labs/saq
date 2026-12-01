@@ -1,0 +1,14 @@
+module test.async_case;
+// expect: 42
+// expect: hello async
+async fn compute(x: i64, y: i64) -> i64 effect pure { return x + y; }
+async fn text() -> string effect pure { return "hello async"; }
+async fn main() -> i64 {
+    let value = await compute(20, 22);
+    print(value);
+    print("\n");
+    let s = await text();
+    print(s);
+    print("\n");
+    return 0;
+}

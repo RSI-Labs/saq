@@ -1,0 +1,1261 @@
+//! Global Saq build manager: artifact store, reference graph, leases, pins,
+//! trash, cost-aware GC, action deduplication and an operable web dashboard.
+
+use saq_common::hash_bytes;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub mod dashboard;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub root: String,
+    #[serde(default = "default_cache_size")]
+    pub cache_size_bytes: u64,
+    #[serde(default = "default_log_size")]
+    pub log_size: usize,
+    #[serde(default = "default_opt")]
+    pub default_optimization: String,
+    #[serde(default = "default_true")]
+    pub pin_enabled: bool,
+    #[serde(default = "default_true")]
+    pub trash_enabled: bool,
+    #[serde(default = "default_lease")]
+    pub lease_seconds: u64,
+    #[serde(default = "default_lease")]
+    pub lease_grace_seconds: u64,
+    #[serde(default = "default_concurrency")]
+    pub max_concurrent_compiles: usize,
+}
+
+fn default_cache_size() -> u64 {
+    8 * 1024 * 1024 * 1024
+}
+fn default_log_size() -> usize {
+    10_000
+}
+fn default_opt() -> String {
+    "O2".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_lease() -> u64 {
+    300
+}
+fn default_concurrency() -> usize {
+    8
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:7878".into(),
+            root: "~/.saq/global".into(),
+            cache_size_bytes: default_cache_size(),
+            log_size: default_log_size(),
+            default_optimization: default_opt(),
+            pin_enabled: true,
+            trash_enabled: true,
+            lease_seconds: default_lease(),
+            lease_grace_seconds: default_lease(),
+            max_concurrent_compiles: default_concurrency(),
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn load_or_default(path: &Path) -> std::io::Result<Self> {
+        if path.is_file() {
+            let text = fs::read_to_string(path)?;
+            Ok(toml::from_str(&text).unwrap_or_default())
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    pub fn root_path(&self) -> PathBuf {
+        expand_tilde(&self.root)
+    }
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientDependency {
+    pub name: String,
+    pub checksum: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub optimization: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Client {
+    pub id: String,
+    pub repo: String,
+    pub mode: String,
+    pub path: String,
+    pub host: String,
+    pub capabilities: Vec<String>,
+    pub registered_at: u64,
+    pub last_seen: u64,
+    pub dependencies: BTreeMap<String, ClientDependency>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Artifact {
+    pub key: String,
+    pub size: u64,
+    pub created_at: u64,
+    pub last_access: u64,
+    pub hits: u64,
+    pub fetch_cost: f64,
+    pub pinned_by: BTreeSet<String>,
+    pub deps: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrashEntry {
+    pub key: String,
+    pub size: u64,
+    pub trashed_at: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActionClaim {
+    pub key: String,
+    pub client: String,
+    pub started_at: u64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: String,
+    pub capabilities: Vec<String>,
+    pub last_seen: u64,
+    pub current_action: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: u64,
+    pub at: u64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Metrics {
+    pub requests: u64,
+    pub artifact_hits: u64,
+    pub artifact_misses: u64,
+    pub cache_bytes_uploaded: u64,
+    pub compiles_claimed: u64,
+    pub gc_runs: u64,
+    pub evicted_artifacts: u64,
+    pub evicted_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct State {
+    pub clients: BTreeMap<String, Client>,
+    pub artifacts: BTreeMap<String, Artifact>,
+    pub trash: BTreeMap<String, TrashEntry>,
+    pub actions: BTreeMap<String, ActionClaim>,
+    pub workers: BTreeMap<String, Worker>,
+    pub config: ServerConfig,
+    pub logs: Vec<LogEntry>,
+    pub metrics: Metrics,
+    pub next_client: u64,
+    pub next_log: u64,
+    pub started_at: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            clients: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            trash: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            config: ServerConfig::default(),
+            logs: Vec::new(),
+            metrics: Metrics::default(),
+            next_client: 1,
+            next_log: 1,
+            started_at: now(),
+        }
+    }
+}
+
+impl State {
+    fn log(&mut self, level: &str, message: impl Into<String>) {
+        let id = self.next_log;
+        self.next_log += 1;
+        self.logs.push(LogEntry {
+            id,
+            at: now(),
+            level: level.into(),
+            message: message.into(),
+        });
+        while self.logs.len() > self.config.log_size.max(100) {
+            self.logs.remove(0);
+        }
+    }
+
+    fn cache_bytes(&self) -> u64 {
+        self.artifacts.values().map(|artifact| artifact.size).sum()
+    }
+
+    fn expire_clients(&mut self) {
+        let current = now();
+        let lease = self.config.lease_seconds + self.config.lease_grace_seconds;
+        let expired = self
+            .clients
+            .values()
+            .filter(|client| current.saturating_sub(client.last_seen) > lease)
+            .map(|client| client.id.clone())
+            .collect::<Vec<_>>();
+        for id in expired {
+            if let Some(client) = self.clients.remove(&id) {
+                self.log(
+                    "warn",
+                    format!("client `{id}` lease expired; releasing references"),
+                );
+                for artifact in self.artifacts.values_mut() {
+                    artifact.pinned_by.remove(&id);
+                }
+                let _ = client;
+            }
+        }
+    }
+}
+
+pub struct Manager {
+    pub root: PathBuf,
+    pub state: State,
+}
+
+impl Manager {
+    pub fn open(root: PathBuf, config: ServerConfig) -> Self {
+        let _ = fs::create_dir_all(root.join("artifacts"));
+        let _ = fs::create_dir_all(root.join("trash"));
+        let state_path = root.join("state.json");
+        let mut state = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<State>(&text).ok())
+            .unwrap_or_default();
+        state.config = config;
+        for key in state.artifacts.keys().cloned().collect::<Vec<_>>() {
+            if !artifact_path(&root, &key).is_file() {
+                state.artifacts.remove(&key);
+            }
+        }
+        Self { root, state }
+    }
+
+    pub fn save(&self) {
+        let _ = fs::create_dir_all(&self.root);
+        let path = self.root.join("state.json");
+        let temporary = self
+            .root
+            .join(format!("state.json.tmp.{}", std::process::id()));
+        if let Ok(json) = serde_json::to_vec_pretty(&self.state) {
+            if fs::write(&temporary, json).is_ok() {
+                let _ = fs::rename(&temporary, &path);
+            }
+        }
+    }
+
+    fn artifact_file(&self, key: &str) -> PathBuf {
+        artifact_path(&self.root, key)
+    }
+
+    fn trash_file(&self, key: &str) -> PathBuf {
+        self.root.join("trash").join(safe_key(key))
+    }
+
+    pub fn register_client(&mut self, body: RegisterClient) -> Client {
+        let id = body.id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
+            let id = format!("client-{}", self.state.next_client);
+            self.state.next_client += 1;
+            id
+        });
+        let current = now();
+        let client = Client {
+            id: id.clone(),
+            repo: body.repo,
+            mode: body.mode.unwrap_or_else(|| "native".into()),
+            path: body.path,
+            host: body.host.unwrap_or_default(),
+            capabilities: body.capabilities,
+            registered_at: current,
+            last_seen: current,
+            dependencies: BTreeMap::new(),
+        };
+        self.state.clients.insert(id.clone(), client.clone());
+        self.state.log(
+            "info",
+            format!(
+                "client `{id}` registered ({} references)",
+                client.dependencies.len()
+            ),
+        );
+        self.save();
+        client
+    }
+
+    pub fn heartbeat(&mut self, id: &str) -> Result<(), String> {
+        let Some(client) = self.state.clients.get_mut(id) else {
+            return Err(format!("unknown client `{id}`"));
+        };
+        client.last_seen = now();
+        self.save();
+        Ok(())
+    }
+
+    pub fn remove_client(&mut self, id: &str) -> Result<Vec<String>, String> {
+        let Some(client) = self.state.clients.remove(id) else {
+            return Err(format!("unknown client `{id}`"));
+        };
+        for artifact in self.state.artifacts.values_mut() {
+            artifact.pinned_by.remove(id);
+        }
+        self.state.log(
+            "info",
+            format!(
+                "client `{id}` removed; {} dependencies released",
+                client.dependencies.len()
+            ),
+        );
+        let report = self.gc(false);
+        self.save();
+        Ok(report.trashed)
+    }
+
+    pub fn add_dependency(&mut self, client_id: &str, dep: ClientDependency) -> Result<(), String> {
+        let Some(client) = self.state.clients.get_mut(client_id) else {
+            return Err(format!("unknown client `{client_id}`"));
+        };
+        client.last_seen = now();
+        client.dependencies.insert(dep.name.clone(), dep.clone());
+        self.state.log(
+            "info",
+            format!(
+                "client `{client_id}` references `{}` ({})",
+                dep.name, dep.checksum
+            ),
+        );
+        self.save();
+        Ok(())
+    }
+
+    pub fn remove_dependency(&mut self, client_id: &str, name: &str) -> Result<(), String> {
+        let Some(client) = self.state.clients.get_mut(client_id) else {
+            return Err(format!("unknown client `{client_id}`"));
+        };
+        client.dependencies.remove(name);
+        client.last_seen = now();
+        self.state
+            .log("info", format!("client `{client_id}` released `{name}`"));
+        self.gc(false);
+        self.save();
+        Ok(())
+    }
+
+    pub fn put_artifact(
+        &mut self,
+        key: &str,
+        bytes: Vec<u8>,
+        deps: Vec<String>,
+    ) -> Result<Artifact, String> {
+        let key = safe_key(key);
+        if key.is_empty() {
+            return Err("invalid artifact key".into());
+        }
+        let path = self.artifact_file(&key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        let size = bytes.len() as u64;
+        self.state.metrics.cache_bytes_uploaded += size;
+        let current = now();
+        let artifact = self
+            .state
+            .artifacts
+            .entry(key.clone())
+            .and_modify(|artifact| {
+                artifact.size = size;
+                artifact.last_access = current;
+                artifact.deps.extend(deps.iter().cloned());
+            })
+            .or_insert_with(|| Artifact {
+                key: key.clone(),
+                size,
+                created_at: current,
+                last_access: current,
+                hits: 0,
+                fetch_cost: 1.0,
+                pinned_by: BTreeSet::new(),
+                deps: deps.into_iter().collect(),
+            })
+            .clone();
+        self.state.artifacts.insert(key.clone(), artifact.clone());
+        self.state
+            .log("info", format!("artifact `{key}` stored ({} bytes)", size));
+        self.save();
+        Ok(artifact)
+    }
+
+    pub fn lookup(&mut self, key: &str) -> Option<Artifact> {
+        let key = safe_key(key);
+        let mut artifact = self.state.artifacts.get(&key).cloned()?;
+        if !self.artifact_file(&key).is_file() {
+            self.state.artifacts.remove(&key);
+            return None;
+        }
+        artifact.hits += 1;
+        artifact.last_access = now();
+        self.state.artifacts.insert(key.clone(), artifact.clone());
+        self.state.metrics.artifact_hits += 1;
+        self.save();
+        Some(artifact)
+    }
+
+    pub fn read_artifact(&mut self, key: &str) -> Option<Vec<u8>> {
+        let key = safe_key(key);
+        let path = self.artifact_file(&key);
+        if !path.is_file() {
+            return None;
+        }
+        fs::read(path).ok()
+    }
+
+    pub fn pin(&mut self, key: &str, client: &str) -> Result<(), String> {
+        let key = safe_key(key);
+        let Some(artifact) = self.state.artifacts.get_mut(&key) else {
+            return Err(format!("unknown artifact `{key}`"));
+        };
+        artifact.pinned_by.insert(client.to_string());
+        self.state
+            .log("info", format!("artifact `{key}` pinned by `{client}`"));
+        self.save();
+        Ok(())
+    }
+
+    pub fn unpin(&mut self, key: &str, client: &str) -> Result<(), String> {
+        let key = safe_key(key);
+        let Some(artifact) = self.state.artifacts.get_mut(&key) else {
+            return Err(format!("unknown artifact `{key}`"));
+        };
+        artifact.pinned_by.remove(client);
+        self.state
+            .log("info", format!("artifact `{key}` unpinned by `{client}`"));
+        self.save();
+        Ok(())
+    }
+
+    pub fn claim_action(&mut self, key: &str, client: &str) -> bool {
+        let key = safe_key(key);
+        if let Some(existing) = self.state.actions.get(&key) {
+            if existing.status == "running" {
+                return false;
+            }
+        }
+        if self.state.actions.len() >= self.state.config.max_concurrent_compiles {
+            return false;
+        }
+        self.state.actions.insert(
+            key.clone(),
+            ActionClaim {
+                key: key.clone(),
+                client: client.into(),
+                started_at: now(),
+                status: "running".into(),
+            },
+        );
+        self.state.metrics.compiles_claimed += 1;
+        self.state.log(
+            "info",
+            format!("compile action `{key}` claimed by `{client}`"),
+        );
+        self.save();
+        true
+    }
+
+    pub fn complete_action(&mut self, key: &str) -> Result<(), String> {
+        let key = safe_key(key);
+        self.state
+            .actions
+            .remove(&key)
+            .ok_or_else(|| format!("unknown action `{key}`"))?;
+        self.state
+            .log("info", format!("compile action `{key}` completed"));
+        self.save();
+        Ok(())
+    }
+
+    pub fn register_worker(&mut self, id: String, capabilities: Vec<String>) -> Worker {
+        let worker = Worker {
+            id: id.clone(),
+            capabilities,
+            last_seen: now(),
+            current_action: None,
+        };
+        self.state.workers.insert(id, worker.clone());
+        self.save();
+        worker
+    }
+
+    pub fn gc(&mut self, dry_run: bool) -> GcReport {
+        self.state.expire_clients();
+        let pin_enabled = self.state.config.pin_enabled;
+        let mut roots = BTreeSet::new();
+        for client in self.state.clients.values() {
+            for dep in client.dependencies.values() {
+                roots.insert(safe_key(&dep.checksum));
+                roots.insert(safe_key(&dep.name));
+            }
+        }
+        if pin_enabled {
+            for artifact in self.state.artifacts.values() {
+                if !artifact.pinned_by.is_empty() {
+                    roots.insert(artifact.key.clone());
+                }
+            }
+        }
+        // Reachable dependencies.
+        let mut stack = roots.iter().cloned().collect::<Vec<_>>();
+        while let Some(key) = stack.pop() {
+            if let Some(artifact) = self.state.artifacts.get(&key) {
+                for dep in artifact.deps.iter() {
+                    if roots.insert(dep.clone()) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+
+        let mut report = GcReport::default();
+        let mut candidates = self
+            .state
+            .artifacts
+            .values()
+            .filter(|artifact| {
+                (!roots.contains(&artifact.key)
+                    || self.state.cache_bytes() > self.state.config.cache_size_bytes)
+                    && (!pin_enabled || artifact.pinned_by.is_empty())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        // Cost-aware ordering: lower score is evicted first.
+        candidates.sort_by(|a, b| {
+            score(a)
+                .partial_cmp(&score(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for artifact in candidates {
+            let over_limit = self.state.cache_bytes() > self.state.config.cache_size_bytes;
+            let unreferenced = !roots.contains(&artifact.key);
+            if !unreferenced && !over_limit {
+                continue;
+            }
+            report.trashed.push(artifact.key.clone());
+            report.bytes += artifact.size;
+            if dry_run {
+                continue;
+            }
+            let file = self.artifact_file(&artifact.key);
+            if self.state.config.trash_enabled {
+                let trashed = self.trash_file(&artifact.key);
+                let _ = fs::create_dir_all(trashed.parent().unwrap_or(Path::new(".")));
+                let _ = fs::rename(&file, &trashed);
+                self.state.trash.insert(
+                    artifact.key.clone(),
+                    TrashEntry {
+                        key: artifact.key.clone(),
+                        size: artifact.size,
+                        trashed_at: now(),
+                        reason: if unreferenced {
+                            "unreferenced".into()
+                        } else {
+                            "cache-limit".into()
+                        },
+                    },
+                );
+            } else {
+                let _ = fs::remove_file(&file);
+            }
+            self.state.artifacts.remove(&artifact.key);
+            self.state.metrics.evicted_artifacts += 1;
+            self.state.metrics.evicted_bytes += artifact.size;
+        }
+        self.state.metrics.gc_runs += 1;
+        self.state.log(
+            "info",
+            format!(
+                "gc{}: {} artifact(s), {} bytes",
+                if dry_run { " (dry run)" } else { "" },
+                report.trashed.len(),
+                report.bytes
+            ),
+        );
+        if !dry_run {
+            self.save();
+        }
+        report
+    }
+
+    pub fn restore(&mut self, key: &str) -> Result<(), String> {
+        let key = safe_key(key);
+        let Some(entry) = self.state.trash.remove(&key) else {
+            return Err(format!("artifact `{key}` is not in trash"));
+        };
+        let source = self.trash_file(&key);
+        let target = self.artifact_file(&key);
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::rename(&source, &target).map_err(|error| error.to_string())?;
+        let current = now();
+        self.state.artifacts.insert(
+            key.clone(),
+            Artifact {
+                key: key.clone(),
+                size: entry.size,
+                created_at: current,
+                last_access: current,
+                hits: 0,
+                fetch_cost: 1.0,
+                pinned_by: BTreeSet::new(),
+                deps: BTreeSet::new(),
+            },
+        );
+        self.state
+            .log("info", format!("artifact `{key}` restored from trash"));
+        self.save();
+        Ok(())
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "clients": self.state.clients.len(),
+            "artifacts": self.state.artifacts.len(),
+            "trash": self.state.trash.len(),
+            "actions": self.state.actions.len(),
+            "workers": self.state.workers.len(),
+            "cache_bytes": self.state.cache_bytes(),
+            "cache_limit": self.state.config.cache_size_bytes,
+            "pin_enabled": self.state.config.pin_enabled,
+            "trash_enabled": self.state.config.trash_enabled,
+            "default_optimization": self.state.config.default_optimization,
+            "metrics": self.state.metrics,
+            "uptime_seconds": now().saturating_sub(self.state.started_at),
+        })
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct GcReport {
+    pub trashed: Vec<String>,
+    pub bytes: u64,
+}
+
+fn score(artifact: &Artifact) -> f64 {
+    let age = now().saturating_sub(artifact.last_access) as f64;
+    artifact.hits as f64 * 100.0 + artifact.fetch_cost * 10.0 - age / 60.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RegisterClient {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub struct Server {
+    pub manager: Arc<Mutex<Manager>>,
+    listener: TcpListener,
+    pub addr: SocketAddr,
+}
+
+impl Server {
+    pub fn bind(config: ServerConfig) -> std::io::Result<Self> {
+        let root = config.root_path();
+        let manager = Manager::open(root, config);
+        let listener = TcpListener::bind(&manager.state.config.bind)?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            manager: Arc::new(Mutex::new(manager)),
+            listener,
+            addr,
+        })
+    }
+
+    pub fn serve(self) -> std::io::Result<ServerHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let manager = Arc::clone(&self.manager);
+        let listener = self.listener;
+        let addr = self.addr;
+        let stop_thread = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let manager = Arc::clone(&manager);
+                        thread::spawn(move || {
+                            let _ = handle_connection(stream, manager);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(ServerHandle {
+            addr,
+            stop,
+            join: Some(join),
+        })
+    }
+}
+
+fn artifact_path(root: &Path, key: &str) -> PathBuf {
+    let key = safe_key(key);
+    if key.len() >= 2 {
+        root.join("artifacts").join(&key[..2]).join(&key)
+    } else {
+        root.join("artifacts").join(&key)
+    }
+}
+
+fn safe_key(key: &str) -> String {
+    key.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-' || *ch == '.')
+        .collect()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn handle_connection(mut stream: TcpStream, manager: Arc<Mutex<Manager>>) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(index) = find_header_end(&buffer) {
+            header_end = index;
+            break;
+        }
+        if buffer.len() > 64 * 1024 {
+            return respond_json(
+                &mut stream,
+                431,
+                serde_json::json!({"error":"headers too large"}),
+            );
+        }
+    }
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut pieces = request_line.split_whitespace();
+    let method = pieces.next().unwrap_or("GET").to_string();
+    let target = pieces.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    let mut deps = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                "x-saq-deps" => {
+                    deps = value
+                        .trim()
+                        .split(',')
+                        .filter(|value| !value.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let response = route(&method, path, query, &body, &deps, &manager);
+    match response {
+        Response::Json(status, value) => respond_json(&mut stream, status, value),
+        Response::Html(status, html) => respond(
+            &mut stream,
+            status,
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+        ),
+        Response::Bytes(status, bytes) => {
+            respond(&mut stream, status, "application/octet-stream", &bytes)
+        }
+        Response::Text(status, text) => respond(
+            &mut stream,
+            status,
+            "text/plain; charset=utf-8",
+            text.as_bytes(),
+        ),
+    }
+}
+
+enum Response {
+    Json(u16, serde_json::Value),
+    Html(u16, String),
+    Bytes(u16, Vec<u8>),
+    Text(u16, String),
+}
+
+fn route(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    deps: &[String],
+    manager: &Arc<Mutex<Manager>>,
+) -> Response {
+    if method == "GET" && path == "/" {
+        return Response::Html(200, dashboard::render());
+    }
+    if method == "GET" && path == "/metrics" {
+        let manager = manager.lock().unwrap();
+        return Response::Text(200, dashboard::metrics(&manager));
+    }
+    let mut state = manager.lock().unwrap();
+    state.state.metrics.requests += 1;
+    if method == "GET" && path == "/v1/status" {
+        return Response::Json(200, state.status_json());
+    }
+    if method == "GET" && path == "/v1/clients" {
+        return Response::Json(200, serde_json::json!({ "clients": state.state.clients }));
+    }
+    if method == "GET" && path == "/v1/artifacts" {
+        return Response::Json(
+            200,
+            serde_json::json!({ "artifacts": state.state.artifacts }),
+        );
+    }
+    if method == "GET" && path == "/v1/references" {
+        return Response::Json(
+            200,
+            serde_json::json!({
+                "clients": state.state.clients,
+                "artifacts": state.state.artifacts,
+            }),
+        );
+    }
+    if method == "GET" && path == "/v1/trash" {
+        return Response::Json(200, serde_json::json!({ "trash": state.state.trash }));
+    }
+    if method == "GET" && path == "/v1/actions" {
+        return Response::Json(200, serde_json::json!({ "actions": state.state.actions }));
+    }
+    if method == "GET" && path == "/v1/workers" {
+        return Response::Json(200, serde_json::json!({ "workers": state.state.workers }));
+    }
+    if path == "/v1/logs" {
+        let limit = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("limit="))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(200);
+        let logs = state
+            .state
+            .logs
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+        return Response::Json(200, serde_json::json!({ "logs": logs }));
+    }
+    if path == "/v1/config" {
+        match method {
+            "GET" => {
+                return Response::Json(200, serde_json::to_value(&state.state.config).unwrap())
+            }
+            "PUT" | "POST" => {
+                if let Ok(config) = serde_json::from_slice::<ServerConfig>(body) {
+                    state.state.config = config;
+                    state.state.log("info", "server configuration updated");
+                    state.save();
+                    return Response::Json(200, serde_json::json!({"ok": true}));
+                }
+                return Response::Json(400, serde_json::json!({"error":"invalid config"}));
+            }
+            _ => {}
+        }
+    }
+    if method == "POST" && path == "/v1/clients/register" {
+        let Ok(body) = serde_json::from_slice::<RegisterClient>(body) else {
+            return Response::Json(400, serde_json::json!({"error":"invalid register body"}));
+        };
+        let client = state.register_client(body);
+        return Response::Json(
+            200,
+            serde_json::json!({"client": client, "lease_seconds": state.state.config.lease_seconds}),
+        );
+    }
+    if method == "POST" && path == "/v1/gc" {
+        let dry_run = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value.get("dry_run").and_then(|value| value.as_bool()))
+            .unwrap_or(false);
+        let report = state.gc(dry_run);
+        return Response::Json(200, serde_json::json!({"report": report}));
+    }
+    if method == "POST" && path == "/v1/workers/register" {
+        let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let id = value
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("worker")
+            .to_string();
+        let capabilities = value
+            .get("capabilities")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let worker = state.register_worker(id, capabilities);
+        return Response::Json(200, serde_json::json!({ "worker": worker }));
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/clients/") {
+        let mut parts = rest.split('/');
+        let client_id = parts.next().unwrap_or("");
+        match (method, parts.next()) {
+            ("POST", None) => match state.heartbeat(client_id) {
+                Ok(()) => return Response::Json(200, serde_json::json!({"ok": true})),
+                Err(error) => return Response::Json(404, serde_json::json!({"error":error})),
+            },
+            ("DELETE", None) => match state.remove_client(client_id) {
+                Ok(trashed) => {
+                    return Response::Json(200, serde_json::json!({"ok": true, "trashed": trashed}))
+                }
+                Err(error) => return Response::Json(404, serde_json::json!({"error":error})),
+            },
+            ("POST", Some("dependencies")) => {
+                let Ok(dependency) = serde_json::from_slice::<ClientDependency>(body) else {
+                    return Response::Json(400, serde_json::json!({"error":"invalid dependency"}));
+                };
+                match state.add_dependency(client_id, dependency) {
+                    Ok(()) => return Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => return Response::Json(404, serde_json::json!({"error":error})),
+                }
+            }
+            ("DELETE", Some("dependencies")) => {
+                let name = percent_decode(parts.next().unwrap_or(""));
+                return match state.remove_dependency(client_id, &name) {
+                    Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+                };
+            }
+            ("POST", Some("heartbeat")) => match state.heartbeat(client_id) {
+                Ok(()) => return Response::Json(200, serde_json::json!({"ok": true})),
+                Err(error) => return Response::Json(404, serde_json::json!({"error":error})),
+            },
+            _ => {}
+        }
+    }
+
+    if method == "POST" && path == "/v1/artifacts/lookup" {
+        let key = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("key")
+                    .and_then(|value| value.as_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_default();
+        return match state.lookup(&key) {
+            Some(artifact) => Response::Json(
+                200,
+                serde_json::json!({"key": artifact.key, "hit": true, "size": artifact.size}),
+            ),
+            None => {
+                state.state.metrics.artifact_misses += 1;
+                Response::Json(200, serde_json::json!({"key": key, "hit": false}))
+            }
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/artifacts/") {
+        let mut parts = rest.split('/');
+        let key = parts.next().unwrap_or("");
+        let action = parts.next();
+        match (method, action) {
+            ("GET", Some("data")) => {
+                if let Some(bytes) = state.read_artifact(key) {
+                    return Response::Bytes(200, bytes);
+                }
+                return Response::Json(404, serde_json::json!({"error":"artifact not found"}));
+            }
+            ("GET", Some("metadata")) => {
+                if let Some(artifact) = state.state.artifacts.get(&safe_key(key)) {
+                    return Response::Json(200, serde_json::to_value(artifact).unwrap());
+                }
+                return Response::Json(404, serde_json::json!({"error":"artifact not found"}));
+            }
+            ("PUT", None) => {
+                return match state.put_artifact(key, body.to_vec(), deps.to_vec()) {
+                    Ok(artifact) => Response::Json(200, serde_json::json!({"artifact": artifact})),
+                    Err(error) => Response::Json(400, serde_json::json!({"error":error})),
+                }
+            }
+            ("POST", Some("pin")) => {
+                let client = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("client")
+                            .and_then(|value| value.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default();
+                return match state.pin(key, &client) {
+                    Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+                };
+            }
+            ("POST", Some("unpin")) | ("DELETE", Some("pin")) => {
+                let client = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("client")
+                            .and_then(|value| value.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default();
+                return match state.unpin(key, &client) {
+                    Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+                };
+            }
+            ("POST", Some("deps")) => {
+                let deps = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("deps")
+                            .and_then(|value| value.as_array())
+                            .map(|values| {
+                                values
+                                    .iter()
+                                    .filter_map(|value| value.as_str().map(ToString::to_string))
+                                    .collect::<Vec<_>>()
+                            })
+                    })
+                    .unwrap_or_default();
+                if let Some(artifact) = state.state.artifacts.get_mut(&safe_key(key)) {
+                    artifact.deps.extend(deps);
+                    state.save();
+                    return Response::Json(200, serde_json::json!({"ok": true}));
+                }
+                return Response::Json(404, serde_json::json!({"error":"artifact not found"}));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/trash/restore/") {
+        if method == "POST" {
+            return match state.restore(rest) {
+                Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+            };
+        }
+    }
+
+    if method == "POST" && path == "/v1/actions/claim" {
+        let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        let key = value
+            .get("key")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let client = value
+            .get("client")
+            .and_then(|value| value.as_str())
+            .unwrap_or("anonymous");
+        let acquired = state.claim_action(key, client);
+        return Response::Json(200, serde_json::json!({"acquired": acquired, "key": key}));
+    }
+    if let Some(rest) = path.strip_prefix("/v1/actions/") {
+        if let Some(key) = rest.strip_suffix("/complete") {
+            if method == "POST" {
+                return match state.complete_action(key) {
+                    Ok(()) => Response::Json(200, serde_json::json!({"ok": true})),
+                    Err(error) => Response::Json(404, serde_json::json!({"error":error})),
+                };
+            }
+        }
+    }
+
+    if method == "GET" && path == "/v1/dashboard" {
+        return Response::Html(200, dashboard::render());
+    }
+    if method == "GET" && path == "/v1/dashboard/data" {
+        return Response::Json(200, state.status_json());
+    }
+
+    Response::Json(404, serde_json::json!({"error":"not found", "path": path}))
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn respond_json(
+    stream: &mut TcpStream,
+    status: u16,
+    value: serde_json::Value,
+) -> std::io::Result<()> {
+    respond(
+        stream,
+        status,
+        "application/json",
+        serde_json::to_vec(&value).unwrap_or_default().as_slice(),
+    )
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+pub fn config_from_args(bind: Option<String>, root: Option<String>) -> ServerConfig {
+    let mut config = ServerConfig::default();
+    if let Some(bind) = bind {
+        config.bind = bind;
+    }
+    if let Some(root) = root {
+        config.root = root;
+    }
+    config
+}
+
+#[allow(dead_code)]
+fn artifact_digest(bytes: &[u8]) -> String {
+    hash_bytes(bytes)
+}

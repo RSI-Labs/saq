@@ -1,0 +1,200 @@
+//! Compiler driver: source loading, diagnostics, LLVM generation and linking.
+
+use saq_codegen::llvm::{self, CodegenOutput};
+use saq_common::{CompileOptions, Diagnostic, SourceFile, Span};
+use saq_parser::parse_file;
+use saq_semantic::{analyze, HirProgram};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct SourceUnit {
+    pub path: PathBuf,
+    pub source: String,
+}
+
+impl SourceUnit {
+    pub fn new(path: impl Into<PathBuf>, source: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: source.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompileResult {
+    pub program: Option<HirProgram>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ir: Option<String>,
+}
+
+impl CompileResult {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+}
+
+pub fn std_sources() -> Vec<(String, SourceUnit)> {
+    vec![
+        (
+            "std.io".into(),
+            SourceUnit::new("<std>/io.saq", include_str!("../../../libs/std/src/io.saq")),
+        ),
+        (
+            "std.math".into(),
+            SourceUnit::new(
+                "<std>/math.saq",
+                include_str!("../../../libs/std/src/math.saq"),
+            ),
+        ),
+        (
+            "std.option".into(),
+            SourceUnit::new(
+                "<std>/option.saq",
+                include_str!("../../../libs/std/src/option.saq"),
+            ),
+        ),
+        (
+            "std.result".into(),
+            SourceUnit::new(
+                "<std>/result.saq",
+                include_str!("../../../libs/std/src/result.saq"),
+            ),
+        ),
+        (
+            "std.string".into(),
+            SourceUnit::new(
+                "<std>/string.saq",
+                include_str!("../../../libs/std/src/string.saq"),
+            ),
+        ),
+    ]
+}
+
+pub fn compile_units(units: Vec<SourceUnit>, options: &CompileOptions) -> CompileResult {
+    let mut diagnostics = Vec::new();
+    let mut modules = Vec::new();
+    let mut parsed_ok = true;
+    let mut present = std::collections::BTreeSet::new();
+    for unit in &units {
+        let output = parse_file(unit.path.clone(), &unit.source);
+        if let Some(module) = &output.module {
+            present.insert(module.name.display());
+        }
+        diagnostics.extend(output.errors);
+        match output.module {
+            Some(module) => modules.push(module),
+            None => parsed_ok = false,
+        }
+    }
+    for (module, unit) in std_sources() {
+        if present.contains(&module) {
+            continue;
+        }
+        let output = parse_file(unit.path.clone(), &unit.source);
+        diagnostics.extend(output.errors);
+        match output.module {
+            Some(module) => modules.push(module),
+            None => parsed_ok = false,
+        }
+    }
+    if !parsed_ok || diagnostics.iter().any(Diagnostic::is_error) {
+        return CompileResult {
+            program: None,
+            diagnostics,
+            ir: None,
+        };
+    }
+
+    let analysis = analyze(modules, options);
+    diagnostics.extend(analysis.diagnostics);
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return CompileResult {
+            program: Some(analysis.program),
+            diagnostics,
+            ir: None,
+        };
+    }
+
+    let codegen: CodegenOutput = llvm::generate(&analysis.program, options);
+    diagnostics.extend(codegen.diagnostics);
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return CompileResult {
+            program: Some(analysis.program),
+            diagnostics,
+            ir: None,
+        };
+    }
+    CompileResult {
+        program: Some(analysis.program),
+        diagnostics,
+        ir: Some(codegen.ir),
+    }
+}
+
+pub fn compile_source(name: &str, source: &str, options: &CompileOptions) -> CompileResult {
+    compile_units(vec![SourceUnit::new(name, source)], options)
+}
+
+pub fn compile_file(path: impl AsRef<Path>, options: &CompileOptions) -> CompileResult {
+    let path = path.as_ref();
+    match std::fs::read_to_string(path) {
+        Ok(source) => compile_units(vec![SourceUnit::new(path, source)], options),
+        Err(error) => CompileResult {
+            program: None,
+            diagnostics: vec![Diagnostic::error(
+                "D001",
+                format!("cannot read `{}`: {error}", path.display()),
+            )
+            .in_file(path)],
+            ir: None,
+        },
+    }
+}
+
+pub fn build_executable(
+    units: Vec<SourceUnit>,
+    output: &Path,
+    options: &CompileOptions,
+    work_dir: &Path,
+) -> CompileResult {
+    let result = compile_units(units, options);
+    if result.has_errors() {
+        return result;
+    }
+    let Some(ir) = result.ir.clone() else {
+        return CompileResult {
+            program: result.program,
+            diagnostics: vec![Diagnostic::error("D002", "no IR was generated")],
+            ir: None,
+        };
+    };
+    if let Err(message) = saq_codegen::build_executable(&ir, output, options.optimization, work_dir)
+    {
+        let mut result = result;
+        result.diagnostics.push(Diagnostic::error("D003", message));
+        result.ir = None;
+        return result;
+    }
+    result
+}
+
+pub fn render_diagnostics(units: &[SourceUnit], diagnostics: &[Diagnostic]) -> String {
+    let files = units
+        .iter()
+        .map(|unit| SourceFile::new(&unit.path, &unit.source))
+        .collect::<Vec<_>>();
+    let mut out = String::new();
+    for diagnostic in diagnostics {
+        let source = diagnostic
+            .path
+            .as_ref()
+            .and_then(|path| files.iter().find(|file| file.path == *path));
+        out.push_str(&diagnostic.render(source));
+    }
+    out
+}
+
+pub fn span_is_empty(span: Span) -> bool {
+    span.is_empty()
+}

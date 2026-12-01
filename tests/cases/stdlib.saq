@@ -1,0 +1,22 @@
+module test.stdlib;
+// expect: 9
+// expect: 3
+// expect: true
+// expect: 11
+// expect: 13
+import std.io;
+import std.math;
+import std.option;
+import std.result;
+import std.string;
+fn main() -> i64 {
+    std.io.println_i64(std.math.max_i64(9, 3));
+    std.io.println_i64(std.math.abs_i64(-3));
+    std.io.print_bool(std.string.equal("saq", "saq"));
+    std.io.newline();
+    let option = Option.Some(11i64);
+    std.io.println_i64(std.option.unwrap<i64>(option));
+    let outcome: Result<i64, string> = Result.Ok(13i64);
+    std.io.println_i64(std.result.unwrap<i64, string>(outcome));
+    return 0;
+}

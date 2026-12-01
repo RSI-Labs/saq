@@ -1,0 +1,9 @@
+// exit: 134
+module test.contract_failure;
+fn main() -> i64 {
+    let x = divide(1, 0);
+    return x;
+}
+fn divide(a: i64, b: i64) -> i64 effect pure
+    contract { requires b != 0; }
+{ return a / b; }

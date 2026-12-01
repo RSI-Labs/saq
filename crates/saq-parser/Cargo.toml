@@ -1,0 +1,13 @@
+[package]
+name = "saq-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-common = { path = "../saq-common" }
+saq-ast = { path = "../saq-ast" }
+saq-lexer = { path = "../saq-lexer" }
+thiserror.workspace = true
+
+[dev-dependencies]

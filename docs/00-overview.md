@@ -1,0 +1,75 @@
+# 00 — Overview and draft traceability
+
+Saq v0.1 implements the draft as a native compiler plus a global build
+infrastructure. The implementation is split so that each stage has a stable
+input/output boundary and can be cached independently.
+
+## Pipeline
+
+| Stage | Crate | Output |
+|---|---|---|
+| Lexing | `saq-lexer` | token stream + spans + lex diagnostics |
+| Parsing | `saq-parser` | `saq-ast::Module` + parser diagnostics |
+| Collection/name resolution | `saq-semantic::program` | module scopes, symbols, `HirProgram` skeleton |
+| Type checking | `saq-semantic::checker` | checked HIR with resolved call targets/locals |
+| Effects | `saq-semantic::effects` | inferred/validated effect sets, policy checks |
+| Ownership | `saq-semantic::borrow` | move/borrow diagnostics |
+| Interface | `saq-semantic::interface` | deterministic ABI JSON + hash |
+| LLVM lowering | `saq-codegen::llvm` | textual LLVM IR |
+| Native build | `saq-codegen::link` | object files and executables via clang |
+| Build orchestration | `saq-build` | module graph, action cache, CAS, link |
+| Global cache | `saq-server` | reference graph, GC, action queue, dashboard |
+
+## Draft-to-implementation map
+
+### Language
+
+| Draft requirement | Implementation |
+|---|---|
+| Minimal syntax, no class/inheritance/operator overloading/implicit conversion | parser rejects these; only explicit `cast<T>` |
+| Module/import/export | `module a.b; import std.io as io; export fn ...` |
+| `let`, `mut`, `const`, local inference | checker + HIR locals |
+| Primitive types and explicit casts | `saq-semantic::ty`, `cast<T>` lowering |
+| Structs, tagged-union enums, fixed arrays, slices | AST/HIR/codegen/layout |
+| Functions, async, unsafe, effects | parser + checker + runtime |
+| Static trait dispatch, `dyn Trait` vtable | `HirImpl` lookup, vtable generation |
+| Generic monomorphization + const generics | HIR templates, call-site substitution |
+| Effect set propagation and policy | `effects.rs` fixed point |
+| Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |
+| Contracts (`requires`, `ensures`, `old`, `result`, invariant) | checker + LLVM runtime checks |
+| Async/await as opaque handle | LLVM wrapper + pthread task runtime |
+| Exhaustive matching with bindings/guards | checker coverage + codegen |
+| Explicit unsafe and FFI | unsafe depth, ABI declarations |
+| Stable module ABI metadata | interface JSON with symbols/effects/layout strings |
+
+### Build system
+
+| Draft requirement | Implementation |
+|---|---|
+| Fine-grained action cache | per-module `ActionKey`, module object + IR + metadata |
+| Stable module checksum | source hash + interface hash |
+| Global cache folder | default `~/.saq/cache` (`SAQ_CACHE_DIR` override) |
+| Build once/share everywhere | server artifact Put/Lookup/Get + local cache |
+| Dependency reference graph | clients → dependencies → artifacts → transitive deps |
+| Trash/pin/restore | server state + endpoints + tests |
+| Cost-aware GC | reachability + cache limit + score (hits/fetch cost/age) |
+| Per-client optimization/target | action key and artifact metadata include both |
+| Server config/log/metrics/dashboard | `ServerConfig`, `/v1/config`, `/metrics`, `/`, `/v1/logs` |
+| Native/local Docker/remote modes | client `mode` recorded; lease expiry handles unreachable clients |
+| Compile queue dedup | `/v1/actions/claim` per-key ownership |
+| Workers | worker registration + action claim surface; local execution is the current worker |
+
+## Deliberate v0.1 choices
+
+1. **Textual LLVM IR instead of linking libLLVM.** Reproducible across LLVM
+   versions and easy to inspect. `clang` applies optimization and target codegen.
+2. **Stackful async behind an opaque handle.** Keeps the public ABI stable and
+   avoids exposing state-machine layout. Replacing it with lowering is a
+   backend-only change.
+3. **Conservative borrow checker.** Last-use based loan expiry catches common
+   NLL cases without a full region solver. It rejects some complex escaping
+   patterns rather than accepting unsound ones.
+4. **Path dependencies for v0.1.** Package versions are recorded in manifests
+   and interfaces; a semver registry/downloader is roadmap work.
+5. **Explicit raw memory.** `alloc<T>()/free(ptr)` and `*T` are unsafe; no
+   hidden GC or destructor glue yet.

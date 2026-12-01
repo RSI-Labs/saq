@@ -1,0 +1,17 @@
+module test.contracts;
+// expect: 5
+// expect: 12
+fn divide(a: i64, b: i64) -> i64 effect pure
+    contract { requires b != 0; ensures result == a / b; }
+{ return a / b; }
+fn increment(value: &mut i64) -> i64 effect pure
+    contract { ensures result == old(*value) + 1; }
+{ *value += 1; return *value; }
+fn main() -> i64 {
+    print(divide(10, 2));
+    print("\n");
+    let mut x: i64 = 11;
+    print(increment(&mut x));
+    print("\n");
+    return 0;
+}

@@ -1,0 +1,11 @@
+// expect: 42
+module test.ffi;
+extern "C" {
+    fn labs(value: i64) -> i64;
+}
+fn main() -> i64 {
+    let value = unsafe { labs(-42) };
+    print(value);
+    print("\n");
+    return 0;
+}

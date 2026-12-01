@@ -1,0 +1,15 @@
+module test.unsafe_alloc;
+// expect: 33
+// expect: 8
+fn main() -> i64 {
+    let pointer = alloc<i64>();
+    unsafe {
+        *pointer = 33;
+        print(*pointer);
+        print("\n");
+    }
+    free(pointer);
+    print(size_of<i64>());
+    print("\n");
+    return 0;
+}

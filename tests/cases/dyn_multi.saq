@@ -1,0 +1,14 @@
+// expect: 63
+module test.dyn_multi;
+trait A { fn a(self: &Self) -> i64; }
+trait B { fn b(self: &Self) -> i64; }
+struct S { value: i64; }
+impl A for S { fn a(self: &S) -> i64 effect pure { return self.value; } }
+impl B for S { fn b(self: &S) -> i64 effect pure { return self.value * 2; } }
+fn main() -> i64 {
+    let s = S { value: 21 };
+    let both = cast<dyn A + B>(&s);
+    print(both.a() + both.b());
+    print("\n");
+    return 0;
+}

@@ -1,0 +1,25 @@
+module test.generics;
+// expect: 10
+// expect: 42
+struct Pair<T> { first: T; second: T; }
+trait Comparable { fn compare(a: &Self, b: &Self) -> i64; }
+impl Comparable for i64 {
+    fn compare(a: &i64, b: &i64) -> i64 effect pure {
+        if *a < *b { return -1; }
+        if *a > *b { return 1; }
+        return 0;
+    }
+}
+fn identity<T>(x: T) -> T effect pure { return x; }
+fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
+    if Comparable.compare(&a, &b) > 0 { return a; }
+    return b;
+}
+fn main() -> i64 {
+    let p = Pair<i64> { first: 1, second: 2 };
+    print(maximum<i64>(identity<i64>(p.first), 10));
+    print("\n");
+    print(maximum<i64>(40, 42));
+    print("\n");
+    return 0;
+}

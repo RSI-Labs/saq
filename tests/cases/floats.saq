@@ -1,0 +1,15 @@
+// expect: 2
+// expect: 1.4142135381698608
+// expect: 3
+module test.floats;
+fn main() -> i64 {
+    let x: f32 = 2.0f32;
+    print(x);
+    print("\n");
+    print(sqrt(x));
+    print("\n");
+    let y: f64 = 9.0;
+    print(sqrt(y));
+    print("\n");
+    return 0;
+}

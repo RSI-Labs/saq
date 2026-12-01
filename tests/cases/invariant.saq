@@ -1,0 +1,10 @@
+module test.inv;
+// expect: 10
+struct Account { balance: i64; }
+invariant { balance >= 0; }
+fn main() -> i64 {
+    let account = Account { balance: 10 };
+    print(account.balance);
+    print("\n");
+    return 0;
+}

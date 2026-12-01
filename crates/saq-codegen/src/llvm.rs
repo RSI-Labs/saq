@@ -1,0 +1,3655 @@
+//! LLVM IR backend.
+//!
+//! We emit textual LLVM IR and let clang assemble/link it. This keeps the
+//! compiler independent of the installed LLVM library version while still
+//! producing optimized native code.
+
+use crate::layout::{self, align_up};
+use crate::subst::substitute_function;
+use saq_ast::UnaryOp;
+use saq_common::{CompileOptions, Diagnostic, Span};
+use saq_semantic::hir::*;
+use saq_semantic::ty::{ArraySize, Subst, Ty};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+#[derive(Clone, Debug)]
+pub struct CodegenOutput {
+    pub ir: String,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl CodegenOutput {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+}
+
+pub fn generate(program: &HirProgram, options: &CompileOptions) -> CodegenOutput {
+    generate_module(program, options, None)
+}
+
+pub fn generate_module(
+    program: &HirProgram,
+    options: &CompileOptions,
+    local_module: Option<&str>,
+) -> CodegenOutput {
+    let mut backend = Backend::new(program, options, local_module.map(str::to_string));
+    backend.run();
+    backend.finish()
+}
+
+struct StringConst {
+    content: String,
+    symbol: String,
+}
+
+struct Backend<'a> {
+    program: &'a HirProgram,
+    options: &'a CompileOptions,
+    strings: Vec<StringConst>,
+    string_map: HashMap<String, String>,
+    globals: String,
+    declarations: BTreeSet<String>,
+    definitions: String,
+    vtables: String,
+    vtable_map: HashMap<String, String>,
+    symbols: HashMap<String, String>,
+    base_symbols: HashMap<FunctionId, String>,
+    scheduled: BTreeSet<String>,
+    pending: Vec<(HirFunction, String, bool)>,
+    errors: Vec<Diagnostic>,
+    entry_symbol: Option<String>,
+    invariant_map: HashMap<String, String>,
+    local_module: Option<String>,
+}
+
+impl<'a> Backend<'a> {
+    fn new(
+        program: &'a HirProgram,
+        options: &'a CompileOptions,
+        local_module: Option<String>,
+    ) -> Self {
+        let mut backend = Self {
+            program,
+            options,
+            strings: Vec::new(),
+            string_map: HashMap::new(),
+            globals: String::new(),
+            declarations: BTreeSet::new(),
+            definitions: String::new(),
+            vtables: String::new(),
+            vtable_map: HashMap::new(),
+            symbols: HashMap::new(),
+            base_symbols: HashMap::new(),
+            scheduled: BTreeSet::new(),
+            pending: Vec::new(),
+            errors: Vec::new(),
+            entry_symbol: None,
+            invariant_map: HashMap::new(),
+            local_module,
+        };
+        backend.register_functions();
+        backend.predeclare_runtime();
+        backend
+    }
+
+    fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        self.errors.push(Diagnostic::error(code, message).at(span));
+    }
+
+    fn register_functions(&mut self) {
+        let ids = self.program.functions.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let Some(function) = self.program.functions.get(&id).cloned() else {
+                continue;
+            };
+            let symbol = if function.abi.is_some() {
+                function.name.clone()
+            } else {
+                format!("saq_f_{}", &saq_common::hash_bytes(id.as_bytes())[..16])
+            };
+            self.base_symbols.insert(id.clone(), symbol.clone());
+            self.symbols.insert(id.clone(), symbol.clone());
+            if function.abi.is_some() || function.body.is_none() {
+                self.emit_extern_declaration(&function);
+                continue;
+            }
+            let is_local = self
+                .local_module
+                .as_deref()
+                .map(|module| module == function.module)
+                .unwrap_or(true);
+            if !is_local && function.generics.is_empty() && function.name != "__invariant" {
+                self.emit_symbol_declaration(&function, &symbol);
+                continue;
+            }
+            if is_local
+                && function.body.is_some()
+                && function.generics.is_empty()
+                && function.name != "__invariant"
+                && !self.scheduled.contains(&id)
+            {
+                if let Some(function) = self.program.functions.get(&id).cloned() {
+                    self.scheduled.insert(id.clone());
+                    self.pending.push((function, symbol, false));
+                }
+            }
+        }
+    }
+
+    fn predeclare_runtime(&mut self) {
+        for (name, signature) in [
+            ("saq_print_i64", "declare void @saq_print_i64(i64)"),
+            ("saq_print_u64", "declare void @saq_print_u64(i64)"),
+            ("saq_print_f64", "declare void @saq_print_f64(double)"),
+            ("saq_print_bool", "declare void @saq_print_bool(i64)"),
+            ("saq_print_char", "declare void @saq_print_char(i32)"),
+            ("saq_print_str", "declare void @saq_print_str(ptr, i64)"),
+            ("saq_print_newline", "declare void @saq_print_newline()"),
+            ("saq_panic", "declare void @saq_panic(ptr, i64)"),
+            (
+                "saq_contract_fail",
+                "declare void @saq_contract_fail(ptr, i64)",
+            ),
+            ("saq_bounds_fail", "declare void @saq_bounds_fail(ptr, i64)"),
+            ("saq_div_zero", "declare void @saq_div_zero()"),
+            ("saq_assert_fail", "declare void @saq_assert_fail(ptr, i64)"),
+            ("saq_alloc", "declare ptr @saq_alloc(i64)"),
+            ("saq_alloc_zeroed", "declare ptr @saq_alloc_zeroed(i64)"),
+            ("saq_free", "declare void @saq_free(ptr)"),
+            ("saq_str_eq", "declare i32 @saq_str_eq(ptr, i64, ptr, i64)"),
+            (
+                "saq_str_cmp",
+                "declare i32 @saq_str_cmp(ptr, i64, ptr, i64)",
+            ),
+            ("saq_task_spawn", "declare ptr @saq_task_spawn(ptr, ptr)"),
+            ("saq_task_await", "declare ptr @saq_task_await(ptr)"),
+            ("saq_task_cancel", "declare void @saq_task_cancel(ptr)"),
+            ("exit", "declare void @exit(i32)"),
+        ] {
+            self.declarations.insert(signature.to_string());
+            let _ = name;
+        }
+    }
+
+    fn emit_extern_declaration(&mut self, function: &HirFunction) {
+        let symbol = function.name.clone();
+        let subst = Subst::default();
+        let ret = match layout::llvm_ty(self.program, &function.ret, &subst) {
+            Ok(ty) => ty,
+            Err(message) => {
+                self.error("G001", message, function.span);
+                return;
+            }
+        };
+        let mut params = Vec::new();
+        for param in &function.params {
+            match layout::llvm_ty(self.program, &param.ty, &subst) {
+                Ok(ty) => params.push(ty),
+                Err(message) => {
+                    self.error("G002", message, param.span);
+                    return;
+                }
+            }
+        }
+        let declaration = format!(
+            "declare {} @{}({})",
+            ret,
+            sanitize_symbol(&symbol),
+            params.join(", ")
+        );
+        self.declarations.insert(declaration);
+    }
+
+    fn emit_symbol_declaration(&mut self, function: &HirFunction, symbol: &str) {
+        let subst = Subst::default();
+        let ret = if function.is_async {
+            "ptr".to_string()
+        } else {
+            match layout::llvm_ty(self.program, &function.ret, &subst) {
+                Ok(ty) => ty,
+                Err(message) => {
+                    self.error("G008", message, function.span);
+                    return;
+                }
+            }
+        };
+        let mut params = Vec::new();
+        for param in &function.params {
+            match layout::llvm_ty(self.program, &param.ty, &subst) {
+                Ok(ty) => params.push(ty),
+                Err(message) => {
+                    self.error("G009", message, param.span);
+                    return;
+                }
+            }
+        }
+        let declaration = format!("declare {} @{}({})", ret, symbol, params.join(", "));
+        self.declarations.insert(declaration);
+    }
+
+    fn run(&mut self) {
+        // Entry point symbol must exist even before wrappers are generated.
+        if let Some(entry) = self.program.entry.clone() {
+            if let Ok(symbol) = self.ensure_function(&entry, &[], &[]) {
+                self.entry_symbol = Some(symbol);
+            }
+        }
+        let mut guard = 0;
+        while !self.pending.is_empty() {
+            guard += 1;
+            if guard > 20_000 {
+                self.error(
+                    "G003",
+                    "codegen instantiation limit reached",
+                    Span::empty(0),
+                );
+                break;
+            }
+            let (function, symbol, linkonce) = self.pending.remove(0);
+            if let Err(message) = self.generate_function(&function, &symbol, linkonce) {
+                self.error(
+                    "G004",
+                    format!("function `{}`: {message}", function.id),
+                    function.span,
+                );
+            }
+        }
+        self.emit_entry_wrapper();
+    }
+
+    fn finish(self) -> CodegenOutput {
+        let mut output = String::new();
+        let target = &self.options.target.triple;
+        let _ = writeln!(output, "; Saq LLVM IR (generated)");
+        if !target.is_empty() && target != "unknown-unknown" {
+            let _ = writeln!(output, "target triple = \"{}\"", target);
+        }
+        let _ = writeln!(output);
+        for string in &self.strings {
+            let bytes = escape_llvm_bytes(string.content.as_bytes());
+            let _ = writeln!(
+                output,
+                "{} = private unnamed_addr constant [{} x i8] c\"{}\"",
+                string.symbol,
+                string.content.len(),
+                bytes
+            );
+        }
+        if !self.strings.is_empty() {
+            let _ = writeln!(output);
+        }
+        output.push_str(&self.vtables);
+        output.push_str(&self.globals);
+        for declaration in &self.declarations {
+            let _ = writeln!(output, "{declaration}");
+        }
+        if !self.declarations.is_empty() {
+            let _ = writeln!(output);
+        }
+        output.push_str(&self.definitions);
+        CodegenOutput {
+            ir: output,
+            diagnostics: self.errors,
+        }
+    }
+
+    fn intern_string(&mut self, content: &str) -> String {
+        if let Some(symbol) = self.string_map.get(content) {
+            return symbol.clone();
+        }
+        let symbol = format!("@.saq_str{}", self.strings.len());
+        self.strings.push(StringConst {
+            content: content.to_string(),
+            symbol: symbol.clone(),
+        });
+        self.string_map.insert(content.to_string(), symbol.clone());
+        symbol
+    }
+
+    fn ensure_function(
+        &mut self,
+        id: &str,
+        type_args: &[Ty],
+        const_args: &[u64],
+    ) -> Result<String, String> {
+        let Some(function) = self.program.functions.get(id).cloned() else {
+            return Err(format!("unknown function `{id}`"));
+        };
+        let type_generics = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .map(|generic| generic.name.clone())
+            .collect::<Vec<_>>();
+        let const_generics = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
+            .map(|generic| generic.name.clone())
+            .collect::<Vec<_>>();
+        if function.generics.is_empty()
+            || (type_args.is_empty()
+                && const_args.is_empty()
+                && function
+                    .generics
+                    .iter()
+                    .all(|g| matches!(g.kind, GenericKind::Lifetime)))
+        {
+            return self
+                .base_symbols
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("unknown function symbol `{id}`"));
+        }
+        if type_args.len() != type_generics.len() {
+            return Err(format!(
+                "function `{}` expects {} type arguments, found {}",
+                function.name,
+                type_generics.len(),
+                type_args.len()
+            ));
+        }
+        if const_args.len() != const_generics.len() {
+            return Err(format!(
+                "function `{}` expects {} const arguments, found {}",
+                function.name,
+                const_generics.len(),
+                const_args.len()
+            ));
+        }
+        let key = instantiation_key(id, type_args, const_args);
+        if let Some(symbol) = self.symbols.get(&key) {
+            return Ok(symbol.clone());
+        }
+        let mut subst = Subst::default();
+        for (name, ty) in type_generics.iter().zip(type_args) {
+            subst.types.insert(name.clone(), ty.clone());
+        }
+        for (name, value) in const_generics.iter().zip(const_args) {
+            subst.consts.insert(name.clone(), *value);
+        }
+        let instantiated = substitute_function(&function, &subst);
+        let symbol = format!("saq_f_{}", &saq_common::hash_bytes(key.as_bytes())[..16]);
+        self.symbols.insert(key, symbol.clone());
+        let linkonce = self
+            .local_module
+            .as_deref()
+            .map(|module| module != function.module)
+            .unwrap_or(false);
+        self.pending.push((instantiated, symbol.clone(), linkonce));
+        Ok(symbol)
+    }
+
+    fn generate_function(
+        &mut self,
+        function: &HirFunction,
+        symbol: &str,
+        linkonce: bool,
+    ) -> Result<(), String> {
+        if function.is_async {
+            self.generate_async_function(function, symbol, linkonce)
+        } else {
+            let mut generator = FunctionGen::new(self, function, symbol.to_string(), linkonce);
+            let body = generator.generate()?;
+            self.definitions.push_str(&body);
+            Ok(())
+        }
+    }
+
+    fn generate_async_function(
+        &mut self,
+        function: &HirFunction,
+        symbol: &str,
+        linkonce: bool,
+    ) -> Result<(), String> {
+        let body_symbol = format!("{symbol}.body");
+        let mut generator = FunctionGen::new(self, function, body_symbol.clone(), linkonce);
+        let body = generator.generate()?;
+        self.definitions.push_str(&body);
+        let prefix = if linkonce { "linkonce_odr " } else { "" };
+
+        let subst = Subst::default();
+        let ret_ty = layout::llvm_ty(self.program, &function.ret, &subst)?;
+        let mut param_tys = Vec::new();
+        for param in &function.params {
+            param_tys.push((
+                param.ty.clone(),
+                layout::llvm_ty(self.program, &param.ty, &subst)?,
+            ));
+        }
+        let result_layout = layout::layout(self.program, &function.ret, &subst, 0)?;
+        let box_size = result_layout.size.max(1);
+
+        // Runner: unpack the argument context, call the body, box the result.
+        let mut runner = String::new();
+        let _ = writeln!(
+            runner,
+            "define {}ptr @{}.runner(ptr %ctx) {{",
+            prefix, symbol
+        );
+        let _ = writeln!(runner, "entry:");
+        let mut call_args = Vec::new();
+        for (index, (ty, llvm_ty)) in param_tys.iter().enumerate() {
+            let _ = writeln!(
+                runner,
+                "  %p{index} = getelementptr inbounds {{ {} }}, ptr %ctx, i32 0, i32 {index}",
+                param_tys
+                    .iter()
+                    .map(|(_, ty)| ty.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let _ = writeln!(runner, "  %a{index} = load {llvm_ty}, ptr %p{index}");
+            call_args.push(format!("{llvm_ty} %a{index}"));
+            let _ = ty;
+        }
+        let call = format!("call {} @{}({})", ret_ty, body_symbol, call_args.join(", "));
+        if ret_ty == "void" {
+            let _ = writeln!(runner, "  {call}");
+            let _ = writeln!(runner, "  ret ptr null");
+        } else {
+            let _ = writeln!(runner, "  %result = {call}");
+            let _ = writeln!(runner, "  %box = call ptr @saq_alloc(i64 {box_size})");
+            let _ = writeln!(runner, "  store {ret_ty} %result, ptr %box");
+            let _ = writeln!(runner, "  ret ptr %box");
+        }
+        let _ = writeln!(runner, "}}");
+        self.definitions.push_str(&runner);
+
+        // Spawn wrapper: copy arguments into a heap context and start a task.
+        let mut wrapper = String::new();
+        let params = function
+            .params
+            .iter()
+            .map(|param| {
+                param_tys
+                    .iter()
+                    .find(|(ty, _)| ty == &param.ty)
+                    .map(|(_, llvm)| format!("{llvm} %a{}", param.slot))
+                    .unwrap_or_else(|| "ptr %invalid".into())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(wrapper, "define {}ptr @{symbol}({params}) {{", prefix);
+        let _ = writeln!(wrapper, "entry:");
+        let ctx_layout = function
+            .params
+            .iter()
+            .map(|param| layout::layout(self.program, &param.ty, &subst, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ctx_size = {
+            let mut offset = 0u64;
+            let mut align = 1u64;
+            for field in &ctx_layout {
+                align = align.max(field.align);
+                offset = align_up(offset, field.align) + field.size;
+            }
+            align_up(offset, align).max(1)
+        };
+        let _ = writeln!(wrapper, "  %ctx = call ptr @saq_alloc(i64 {ctx_size})");
+        if !function.params.is_empty() {
+            let ctx_ty = format!(
+                "{{ {} }}",
+                param_tys
+                    .iter()
+                    .map(|(_, ty)| ty.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for (index, (_, llvm_ty)) in param_tys.iter().enumerate() {
+                let param = &function.params[index];
+                let _ = writeln!(
+                    wrapper,
+                    "  %p{index} = getelementptr inbounds {ctx_ty}, ptr %ctx, i32 0, i32 {index}"
+                );
+                let _ = writeln!(wrapper, "  store {llvm_ty} %a{}, ptr %p{index}", param.slot);
+            }
+        }
+        let _ = writeln!(
+            wrapper,
+            "  %task = call ptr @saq_task_spawn(ptr @{symbol}.runner, ptr %ctx)"
+        );
+        let _ = writeln!(wrapper, "  ret ptr %task");
+        let _ = writeln!(wrapper, "}}");
+        self.definitions.push_str(&wrapper);
+        Ok(())
+    }
+
+    fn emit_entry_wrapper(&mut self) {
+        let Some(entry_symbol) = self.entry_symbol.clone() else {
+            return;
+        };
+        let Some(entry_id) = self.program.entry.clone() else {
+            return;
+        };
+        if let Some(local) = &self.local_module {
+            let entry_module = self
+                .program
+                .functions
+                .get(&entry_id)
+                .map(|function| function.module.as_str())
+                .unwrap_or("");
+            if local != entry_module {
+                return;
+            }
+        }
+        let Some(entry) = self.program.functions.get(&entry_id) else {
+            return;
+        };
+        if !entry.params.is_empty() {
+            self.error("G005", "`main` must not take parameters", entry.span);
+            return;
+        }
+        let subst = Subst::default();
+        let ret_ty = match layout::llvm_ty(self.program, &entry.ret, &subst) {
+            Ok(ty) => ty,
+            Err(message) => {
+                self.error("G006", message, entry.span);
+                return;
+            }
+        };
+        let mut out = String::new();
+        let _ = writeln!(out, "define i32 @main() {{");
+        let _ = writeln!(out, "entry:");
+        if entry.is_async {
+            let _ = writeln!(out, "  %task = call ptr @{entry_symbol}()");
+            let _ = writeln!(out, "  %box = call ptr @saq_task_await(ptr %task)");
+            if ret_ty == "void" {
+                let _ = writeln!(out, "  ret i32 0");
+            } else {
+                let _ = writeln!(out, "  %value = load {ret_ty}, ptr %box");
+                let _ = writeln!(out, "  call void @saq_free(ptr %box)");
+                self.emit_main_return(&mut out, &entry.ret, "%value");
+            }
+        } else if ret_ty == "void" {
+            let _ = writeln!(out, "  call void @{entry_symbol}()");
+            let _ = writeln!(out, "  ret i32 0");
+        } else {
+            let _ = writeln!(out, "  %value = call {ret_ty} @{entry_symbol}()");
+            self.emit_main_return(&mut out, &entry.ret, "%value");
+        }
+        let _ = writeln!(out, "}}");
+        self.definitions.push_str(&out);
+    }
+
+    fn emit_main_return(&mut self, out: &mut String, ty: &Ty, value: &str) {
+        match ty {
+            Ty::Void => {
+                let _ = writeln!(out, "  ret i32 0");
+            }
+            Ty::I64 | Ty::U64 | Ty::Usize => {
+                let _ = writeln!(out, "  %code = trunc i64 {value} to i32");
+                let _ = writeln!(out, "  ret i32 %code");
+            }
+            Ty::I32 | Ty::U32 => {
+                let _ = writeln!(out, "  ret i32 {value}");
+            }
+            Ty::I16 | Ty::U16 => {
+                let _ = writeln!(out, "  %code = zext i16 {value} to i32");
+                let _ = writeln!(out, "  ret i32 %code");
+            }
+            Ty::I8 | Ty::U8 => {
+                let _ = writeln!(out, "  %code = zext i8 {value} to i32");
+                let _ = writeln!(out, "  ret i32 %code");
+            }
+            Ty::Bool => {
+                let _ = writeln!(out, "  %code = zext i8 {value} to i32");
+                let _ = writeln!(out, "  ret i32 %code");
+            }
+            other => {
+                self.error(
+                    "G007",
+                    format!("`main` cannot return `{other}`"),
+                    Span::empty(0),
+                );
+                let _ = writeln!(out, "  ret i32 0");
+            }
+        }
+    }
+
+    fn ensure_vtable(&mut self, traits: &[String], self_ty: &Ty) -> Result<String, String> {
+        let key = format!("{}|{}", traits.join("+"), self_ty);
+        if let Some(symbol) = self.vtable_map.get(&key) {
+            return Ok(symbol.clone());
+        }
+        let symbol = format!("@.saq_vtable_{}", self.vtable_map.len());
+        let mut slots = Vec::new();
+        for trait_id in traits {
+            let trait_def = self
+                .program
+                .traits
+                .get(trait_id)
+                .ok_or_else(|| format!("unknown trait `{trait_id}`"))?;
+            let (implementation, subst) = self
+                .program
+                .find_impl(trait_id, self_ty)
+                .ok_or_else(|| format!("no implementation of `{trait_id}` for `{self_ty}`"))?;
+            for method in &trait_def.methods {
+                let function_id = implementation
+                    .methods
+                    .get(&method.name)
+                    .ok_or_else(|| format!("missing method `{}`", method.name))?;
+                let type_args = implementation
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .map(|generic| subst.types.get(&generic.name).cloned().unwrap_or(Ty::Error))
+                    .collect::<Vec<_>>();
+                let function_symbol = self.ensure_function(function_id, &type_args, &[])?;
+                slots.push(function_symbol);
+            }
+        }
+        let mut out = String::new();
+        let slot_count = slots.len().max(1);
+        let slots = slots
+            .iter()
+            .map(|slot| format!("ptr @{slot}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let linkage = if self.local_module.is_some() {
+            "linkonce_odr "
+        } else {
+            "private "
+        };
+        let _ = writeln!(
+            out,
+            "{} = {}unnamed_addr constant [{} x ptr] [{}]",
+            symbol, linkage, slot_count, slots
+        );
+        self.vtables.push_str(&out);
+        self.vtable_map.insert(key, symbol.clone());
+        Ok(symbol)
+    }
+
+    fn ensure_invariant(
+        &mut self,
+        struct_id: &str,
+        type_args: &[Ty],
+    ) -> Result<Option<String>, String> {
+        let Some(structure) = self.program.structs.get(struct_id) else {
+            return Ok(None);
+        };
+        if structure.invariants.is_empty() {
+            return Ok(None);
+        }
+        let key = format!("{struct_id}|{:?}", type_args);
+        if let Some(symbol) = self.invariant_map.get(&key) {
+            return Ok(Some(symbol.clone()));
+        }
+        let function_id = format!("{struct_id}::__invariant");
+        let Some(function) = self.program.functions.get(&function_id).cloned() else {
+            return Ok(None);
+        };
+        let mut subst = Subst::default();
+        for (generic, arg) in structure.generics.iter().zip(type_args) {
+            if matches!(generic.kind, GenericKind::Type) {
+                subst.types.insert(generic.name.clone(), arg.clone());
+            }
+        }
+        let instantiated = substitute_function(&function, &subst);
+        let symbol = format!("saq_inv_{}", &saq_common::hash_bytes(key.as_bytes())[..16]);
+        self.symbols.insert(key, symbol.clone());
+        let linkonce = self
+            .local_module
+            .as_deref()
+            .map(|module| module != structure.module)
+            .unwrap_or(false);
+        self.pending.push((instantiated, symbol.clone(), linkonce));
+        self.invariant_map
+            .insert(format!("{struct_id}|{:?}", type_args), symbol.clone());
+        Ok(Some(symbol))
+    }
+}
+
+fn instantiation_key(id: &str, type_args: &[Ty], const_args: &[u64]) -> String {
+    let mut key = String::from(id);
+    key.push('|');
+    for ty in type_args {
+        key.push_str(&ty.to_string());
+        key.push(',');
+    }
+    key.push('|');
+    for value in const_args {
+        key.push_str(&value.to_string());
+        key.push(',');
+    }
+    key
+}
+
+fn sanitize_symbol(symbol: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in symbol.chars().enumerate() {
+        if (index == 0 && ch.is_ascii_digit())
+            || !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '.')
+        {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn escape_llvm_bytes(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        match byte {
+            b'\n' => out.push_str("\\0A"),
+            b'\r' => out.push_str("\\0D"),
+            b'\t' => out.push_str("\\09"),
+            b'\\' => out.push_str("\\5C"),
+            b'"' => out.push_str("\\22"),
+            0x20..=0x7e => out.push(*byte as char),
+            other => out.push_str(&format!("\\{:02X}", other)),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct Value {
+    repr: String,
+    ty: Ty,
+}
+
+impl Value {
+    fn void() -> Self {
+        Self {
+            repr: String::new(),
+            ty: Ty::Void,
+        }
+    }
+}
+
+struct FunctionGen<'a, 'b> {
+    backend: &'a mut Backend<'b>,
+    function: HirFunction,
+    symbol: String,
+    subst: Subst,
+    entry_allocas: String,
+    body: String,
+    terminated: bool,
+    label_counter: usize,
+    temp_counter: usize,
+    ret_slot: Option<String>,
+    exit_label: String,
+    locals: HashMap<LocalId, String>,
+    local_types: HashMap<LocalId, Ty>,
+    loop_stack: Vec<(String, String)>,
+    old_values: HashMap<usize, String>,
+    current_span: Span,
+    linkonce: bool,
+}
+
+impl<'a, 'b> FunctionGen<'a, 'b> {
+    fn new(
+        backend: &'a mut Backend<'b>,
+        function: &HirFunction,
+        symbol: String,
+        linkonce: bool,
+    ) -> Self {
+        let exit_label = "exit".to_string();
+        let mut local_types = HashMap::new();
+        for param in &function.params {
+            local_types.insert(param.slot, param.ty.clone());
+        }
+        for capture in &function.captures {
+            local_types.insert(capture.slot, capture.ty.clone());
+        }
+        Self {
+            backend,
+            function: function.clone(),
+            symbol,
+            subst: Subst::default(),
+            entry_allocas: String::new(),
+            body: String::new(),
+            terminated: false,
+            label_counter: 0,
+            temp_counter: 0,
+            ret_slot: None,
+            exit_label,
+            locals: HashMap::new(),
+            local_types,
+            loop_stack: Vec::new(),
+            old_values: HashMap::new(),
+            current_span: function.span,
+            linkonce,
+        }
+    }
+
+    fn generate(&mut self) -> Result<String, String> {
+        let subst = self.subst.clone();
+        let ret_ty = layout::llvm_ty(self.backend.program, &self.function.ret, &subst)?;
+        let mut params = Vec::new();
+        if self.function.is_closure {
+            params.push("ptr %env".to_string());
+        }
+        for param in &self.function.params {
+            let ty = layout::llvm_ty(self.backend.program, &param.ty, &subst)?;
+            params.push(format!("{ty} %a{}", param.slot));
+        }
+        let mut out = String::new();
+        let linkage = if self.linkonce { "linkonce_odr " } else { "" };
+        let _ = writeln!(
+            out,
+            "define {}{} @{}({}) {{",
+            linkage,
+            ret_ty,
+            self.symbol,
+            params.join(", ")
+        );
+        let _ = writeln!(out, "entry:");
+        // Allocate parameter and closure-capture locals.
+        if self.function.is_closure {
+            let env_ty = layout::closure_env_ty(
+                self.backend.program,
+                &self
+                    .function
+                    .captures
+                    .iter()
+                    .map(|capture| capture.ty.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+            for (index, capture) in self.function.captures.clone().iter().enumerate() {
+                let llvm_ty = layout::llvm_ty(self.backend.program, &capture.ty, &subst)?;
+                let slot = self.alloca(&llvm_ty);
+                let _ = writeln!(
+                    self.entry_allocas,
+                    "  %ep{index} = getelementptr inbounds {env_ty}, ptr %env, i32 0, i32 {index}"
+                );
+                let _ = writeln!(
+                    self.entry_allocas,
+                    "  %ec{index} = load {llvm_ty}, ptr %ep{index}"
+                );
+                let _ = writeln!(
+                    self.entry_allocas,
+                    "  store {llvm_ty} %ec{index}, ptr {slot}"
+                );
+                self.locals.insert(capture.slot, slot);
+            }
+        }
+        for param in self.function.params.clone() {
+            let llvm_ty = layout::llvm_ty(self.backend.program, &param.ty, &subst)?;
+            let slot = self.alloca(&llvm_ty);
+            let _ = writeln!(
+                self.entry_allocas,
+                "  store {llvm_ty} %a{}, ptr {slot}",
+                param.slot
+            );
+            self.locals.insert(param.slot, slot);
+        }
+        if !matches!(self.function.ret, Ty::Void) {
+            let slot = self.alloca(&ret_ty);
+            self.ret_slot = Some(slot);
+        }
+        if let Some(result_slot) = self.function.contract.result_slot {
+            if let Some(ret_slot) = &self.ret_slot {
+                self.locals.insert(result_slot, ret_slot.clone());
+                self.local_types
+                    .insert(result_slot, self.function.ret.clone());
+            }
+        }
+
+        // Contract preconditions and `old` snapshots.
+        if self.backend.options.contracts == saq_common::ContractMode::Runtime {
+            let requires = self.function.contract.requires.clone();
+            for (index, requirement) in requires.iter().enumerate() {
+                let value = self.gen_expr(requirement)?;
+                let cond = self.to_i1(&value)?;
+                let ok = self.new_label("req.ok");
+                let fail = self.new_label("req.fail");
+                self.cond_br(&cond, &ok, &fail);
+                self.label(&fail);
+                let message = format!(
+                    "precondition #{} of `{}` failed",
+                    index + 1,
+                    self.function.name
+                );
+                self.call_panic_runtime("saq_contract_fail", &message)?;
+                self.label(&ok);
+            }
+            // Snapshot all `old(...)` expressions in ensures clauses.
+            let ensures = self.function.contract.ensures.clone();
+            for ensure in &ensures {
+                self.collect_old_values(ensure)?;
+            }
+        }
+
+        let body = self.function.body.clone();
+        let tail_value = if let Some(body) = &body {
+            self.gen_block(body)?
+        } else {
+            None
+        };
+        if !self.terminated {
+            if let Some(ret_slot) = &self.ret_slot {
+                if let Some(value) = tail_value {
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &subst)?;
+                    let _ = writeln!(self.body, "  store {ty} {}, ptr {ret_slot}", value.repr);
+                } else if !matches!(self.function.ret, Ty::Void) {
+                    let _ = writeln!(
+                        self.body,
+                        "  store {ret_ty} zeroinitializer, ptr {ret_slot}"
+                    );
+                }
+            }
+            self.br(&self.exit_label.clone());
+        }
+
+        // Exit block: postconditions, then return.
+        let _ = writeln!(self.body, "{}:", self.exit_label);
+        self.terminated = false;
+        if self.backend.options.contracts == saq_common::ContractMode::Runtime {
+            let ensures = self.function.contract.ensures.clone();
+            for (index, ensure) in ensures.iter().enumerate() {
+                let value = self.gen_expr(ensure)?;
+                let cond = self.to_i1(&value)?;
+                let ok = self.new_label("ens.ok");
+                let fail = self.new_label("ens.fail");
+                self.cond_br(&cond, &ok, &fail);
+                self.label(&fail);
+                let message = format!(
+                    "postcondition #{} of `{}` failed",
+                    index + 1,
+                    self.function.name
+                );
+                self.call_panic_runtime("saq_contract_fail", &message)?;
+                self.label(&ok);
+            }
+        }
+        if let Some(ret_slot) = &self.ret_slot {
+            let _ = writeln!(self.body, "  %retval = load {ret_ty}, ptr {ret_slot}");
+            let _ = writeln!(self.body, "  ret {ret_ty} %retval");
+        } else {
+            let _ = writeln!(self.body, "  ret void");
+        }
+
+        out.push_str(&self.entry_allocas);
+        out.push_str(&self.body);
+        let _ = writeln!(out, "}}");
+        Ok(out)
+    }
+
+    fn alloca(&mut self, ty: &str) -> String {
+        let name = self.temp();
+        let _ = writeln!(self.entry_allocas, "  {name} = alloca {ty}");
+        name
+    }
+
+    fn temp(&mut self) -> String {
+        let name = format!("%t{}", self.temp_counter);
+        self.temp_counter += 1;
+        name
+    }
+
+    fn label_name(&mut self, prefix: &str) -> String {
+        let name = format!("{}.{}", prefix, self.label_counter);
+        self.label_counter += 1;
+        name
+    }
+
+    fn new_label(&mut self, prefix: &str) -> String {
+        self.label_name(prefix)
+    }
+
+    fn label(&mut self, name: &str) {
+        let _ = writeln!(self.body, "{name}:");
+        self.terminated = false;
+    }
+
+    fn emit(&mut self, line: &str) {
+        let _ = writeln!(self.body, "  {line}");
+    }
+
+    fn br(&mut self, label: &str) {
+        self.emit(&format!("br label %{label}"));
+        self.terminated = true;
+    }
+
+    fn cond_br(&mut self, cond: &str, then_label: &str, else_label: &str) {
+        self.emit(&format!(
+            "br i1 {cond}, label %{then_label}, label %{else_label}"
+        ));
+        self.terminated = true;
+    }
+
+    fn to_i1(&mut self, value: &Value) -> Result<String, String> {
+        match &value.ty {
+            Ty::Bool | Ty::I8 | Ty::U8 => {
+                let name = self.temp();
+                self.emit(&format!(
+                    "{name} = trunc {} {} to i1",
+                    llvm_int_ty(&value.ty)?,
+                    value.repr
+                ));
+                Ok(name)
+            }
+            Ty::I32 | Ty::Char => {
+                let name = self.temp();
+                self.emit(&format!("{name} = icmp ne i32 {}, 0", value.repr));
+                Ok(name)
+            }
+            Ty::I64 | Ty::U64 | Ty::Usize => {
+                let name = self.temp();
+                self.emit(&format!("{name} = icmp ne i64 {}, 0", value.repr));
+                Ok(name)
+            }
+            _ => Err(format!("expected a boolean, found `{}`", value.ty)),
+        }
+    }
+
+    fn call_panic_runtime(&mut self, function: &str, message: &str) -> Result<(), String> {
+        let (setup, value) = self.string_value(message)?;
+        self.body.push_str(&setup);
+        let pointer = self.temp();
+        self.emit(&format!(
+            "{pointer} = extractvalue {{ ptr, i64 }} {value}, 0"
+        ));
+        self.emit(&format!(
+            "call void @{function}(ptr {pointer}, i64 {})",
+            message.len()
+        ));
+        self.emit("unreachable");
+        self.terminated = true;
+        Ok(())
+    }
+
+    fn string_value(&mut self, content: &str) -> Result<(String, String), String> {
+        let symbol = self.backend.intern_string(content);
+        let first = self.temp();
+        let second = self.temp();
+        let setup = format!(
+            "  {first} = insertvalue {{ ptr, i64 }} undef, ptr {symbol}, 0\n  {second} = insertvalue {{ ptr, i64 }} {first}, i64 {}, 1\n",
+            content.len()
+        );
+        Ok((setup, second))
+    }
+
+    fn string_value_emit(&mut self, content: &str) -> Result<String, String> {
+        let (setup, value) = self.string_value(content)?;
+        self.body.push_str(&setup);
+        Ok(value)
+    }
+
+    fn collect_old_values(&mut self, expr: &HirExpr) -> Result<(), String> {
+        match &expr.kind {
+            HirExprKind::Old(inner) => {
+                let key = inner.span.start;
+                if self.old_values.contains_key(&key) {
+                    return Ok(());
+                }
+                let value = self.gen_expr(inner)?;
+                let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                let slot = self.alloca(&llvm_ty);
+                self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+                self.old_values.insert(key, slot);
+                Ok(())
+            }
+            HirExprKind::Unary { expr, .. }
+            | HirExprKind::Cast { expr }
+            | HirExprKind::Borrow { expr, .. }
+            | HirExprKind::Deref(expr)
+            | HirExprKind::Await(expr) => self.collect_old_values(expr),
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                self.collect_old_values(lhs)?;
+                self.collect_old_values(rhs)
+            }
+            HirExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.collect_old_values(arg)?;
+                }
+                Ok(())
+            }
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                self.collect_old_values(condition)?;
+                self.collect_old_block(then_block)?;
+                if let Some(branch) = else_branch {
+                    self.collect_old_values(branch)?;
+                }
+                Ok(())
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                self.collect_old_values(scrutinee)?;
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.collect_old_values(guard)?;
+                    }
+                    self.collect_old_values(&arm.body)?;
+                }
+                Ok(())
+            }
+            HirExprKind::Block(block) => self.collect_old_block(block),
+            HirExprKind::Unsafe(block) => self.collect_old_block(block),
+            _ => Ok(()),
+        }
+    }
+
+    fn collect_old_block(&mut self, block: &HirBlock) -> Result<(), String> {
+        for statement in &block.statements {
+            match &statement.kind {
+                HirStmtKind::Let { init, .. } => {
+                    if let Some(init) = init {
+                        self.collect_old_values(init)?;
+                    }
+                }
+                HirStmtKind::Expr(expr) => self.collect_old_values(expr)?,
+                HirStmtKind::Return(expr) => {
+                    if let Some(expr) = expr {
+                        self.collect_old_values(expr)?;
+                    }
+                }
+                HirStmtKind::While { condition, body } => {
+                    self.collect_old_values(condition)?;
+                    self.collect_old_block(body)?;
+                }
+                HirStmtKind::For { iter, body, .. } => {
+                    self.collect_old_values(iter)?;
+                    self.collect_old_block(body)?;
+                }
+                HirStmtKind::Loop { body } => self.collect_old_block(body)?,
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_old_values(tail)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // statements
+
+    fn gen_block(&mut self, block: &HirBlock) -> Result<Option<Value>, String> {
+        for statement in &block.statements {
+            self.gen_stmt(statement)?;
+            if self.terminated {
+                return Ok(None);
+            }
+        }
+        match &block.tail {
+            Some(tail) => Ok(Some(self.gen_expr(tail)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn gen_stmt(&mut self, statement: &HirStmt) -> Result<(), String> {
+        self.current_span = statement.span;
+        match &statement.kind {
+            HirStmtKind::Let { slot, ty, init, .. } => {
+                let llvm_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+                let addr = self.alloca(&llvm_ty);
+                self.locals.insert(*slot, addr.clone());
+                self.local_types.insert(*slot, ty.clone());
+                if let Some(init) = init {
+                    let value = self.gen_expr(init)?;
+                    self.emit(&format!("store {llvm_ty} {}, ptr {addr}", value.repr));
+                }
+                Ok(())
+            }
+            HirStmtKind::Expr(expr) => {
+                let _ = self.gen_expr(expr)?;
+                Ok(())
+            }
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    let value = self.gen_expr(expr)?;
+                    if let Some(ret_slot) = self.ret_slot.clone() {
+                        let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                        self.emit(&format!("store {ty} {}, ptr {ret_slot}", value.repr));
+                    }
+                }
+                self.br(&self.exit_label.clone());
+                Ok(())
+            }
+            HirStmtKind::Break => {
+                let Some((break_label, _)) = self.loop_stack.last().cloned() else {
+                    return Err("`break` outside loop".into());
+                };
+                self.br(&break_label);
+                Ok(())
+            }
+            HirStmtKind::Continue => {
+                let Some((_, continue_label)) = self.loop_stack.last().cloned() else {
+                    return Err("`continue` outside loop".into());
+                };
+                self.br(&continue_label);
+                Ok(())
+            }
+            HirStmtKind::While { condition, body } => {
+                let head = self.new_label("while.head");
+                let body_label = self.new_label("while.body");
+                let exit = self.new_label("while.exit");
+                self.br(&head);
+                self.label(&head);
+                let value = self.gen_expr(condition)?;
+                let cond = self.to_i1(&value)?;
+                self.cond_br(&cond, &body_label, &exit);
+                self.label(&body_label);
+                self.loop_stack.push((exit.clone(), head.clone()));
+                let _ = self.gen_block(body)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.br(&head);
+                }
+                self.label(&exit);
+                Ok(())
+            }
+            HirStmtKind::Loop { body } => {
+                let head = self.new_label("loop.head");
+                let body_label = self.new_label("loop.body");
+                let exit = self.new_label("loop.exit");
+                self.br(&head);
+                self.label(&head);
+                self.br(&body_label);
+                self.label(&body_label);
+                self.loop_stack.push((exit.clone(), head.clone()));
+                let _ = self.gen_block(body)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.br(&head);
+                }
+                self.label(&exit);
+                Ok(())
+            }
+            HirStmtKind::For {
+                slot,
+                mutable: _,
+                element_ty,
+                iter,
+                kind,
+                body,
+                ..
+            } => self.gen_for(*slot, element_ty, iter, *kind, body),
+        }
+    }
+
+    fn gen_for(
+        &mut self,
+        slot: LocalId,
+        element_ty: &Ty,
+        iter: &HirExpr,
+        kind: ForKind,
+        body: &HirBlock,
+    ) -> Result<(), String> {
+        match kind {
+            ForKind::Range { inclusive } => {
+                let (start, end) = match &iter.kind {
+                    HirExprKind::Range { start, end, .. } => (start.as_deref(), end.as_deref()),
+                    _ => (None, None),
+                };
+                let element = match &iter.ty {
+                    Ty::Range(element) => (**element).clone(),
+                    _ => element_ty.clone(),
+                };
+                let llvm_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let start_val = match start {
+                    Some(start) => self.gen_expr(start)?,
+                    None => Value {
+                        repr: int_constant(0, &element)?,
+                        ty: element.clone(),
+                    },
+                };
+                let end_val = match end {
+                    Some(end) => self.gen_expr(end)?,
+                    None => Value {
+                        repr: int_constant(i64::MAX as u128, &element)?,
+                        ty: element.clone(),
+                    },
+                };
+                let index_slot = self.alloca(&llvm_ty);
+                let end_slot = self.alloca(&llvm_ty);
+                let var_slot = self.alloca(&llvm_ty);
+                self.locals.insert(slot, var_slot.clone());
+                self.local_types.insert(slot, element.clone());
+                self.emit(&format!(
+                    "store {llvm_ty} {}, ptr {index_slot}",
+                    start_val.repr
+                ));
+                self.emit(&format!("store {llvm_ty} {}, ptr {end_slot}", end_val.repr));
+                let head = self.new_label("for.head");
+                let body_label = self.new_label("for.body");
+                let step = self.new_label("for.step");
+                let exit = self.new_label("for.exit");
+                self.br(&head);
+                self.label(&head);
+                let index = self.load_slot(&llvm_ty, &index_slot);
+                let end = self.load_slot(&llvm_ty, &end_slot);
+                let cmp = self.temp();
+                let predicate = if element.is_signed() {
+                    if inclusive {
+                        "sle"
+                    } else {
+                        "slt"
+                    }
+                } else {
+                    if inclusive {
+                        "ule"
+                    } else {
+                        "ult"
+                    }
+                };
+                self.emit(&format!(
+                    "{cmp} = icmp {predicate} {llvm_ty} {index}, {end}"
+                ));
+                self.cond_br(&cmp, &body_label, &exit);
+                self.label(&body_label);
+                self.emit(&format!("store {llvm_ty} {index}, ptr {var_slot}"));
+                self.loop_stack.push((exit.clone(), step.clone()));
+                let _ = self.gen_block(body)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.br(&step);
+                }
+                self.label(&step);
+                let index = self.load_slot(&llvm_ty, &index_slot);
+                let next = self.temp();
+                let one = int_constant(1, &element)?;
+                self.emit(&format!("{next} = add {llvm_ty} {index}, {one}"));
+                self.emit(&format!("store {llvm_ty} {next}, ptr {index_slot}"));
+                self.br(&head);
+                self.label(&exit);
+                Ok(())
+            }
+            ForKind::Array | ForKind::Slice | ForKind::String => {
+                let value = self.gen_expr(iter)?;
+                let element = element_ty.clone();
+                let element_llvm = if kind == ForKind::String {
+                    "i8".to_string()
+                } else {
+                    layout::llvm_ty(self.backend.program, &element, &self.subst)?
+                };
+                let var_llvm = if kind == ForKind::String {
+                    "i32".to_string()
+                } else {
+                    element_llvm.clone()
+                };
+                let head = self.new_label("for.head");
+                let body_label = self.new_label("for.body");
+                let step = self.new_label("for.step");
+                let exit = self.new_label("for.exit");
+                let (pointer_slot, len_slot, bounds) = match kind {
+                    ForKind::Array => {
+                        let array_llvm =
+                            layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                        let array_slot = self.alloca(&array_llvm);
+                        self.emit(&format!(
+                            "store {array_llvm} {}, ptr {array_slot}",
+                            value.repr
+                        ));
+                        let len = match &value.ty {
+                            Ty::Array(_, ArraySize::Const(n)) => *n,
+                            _ => 0,
+                        };
+                        let ptr = self.temp();
+                        self.emit(&format!(
+                            "{ptr} = getelementptr inbounds {array_llvm}, ptr {array_slot}, i64 0, i64 0"
+                        ));
+                        let ptr_slot = self.alloca("ptr");
+                        self.emit(&format!("store ptr {ptr}, ptr {ptr_slot}"));
+                        (ptr_slot, None, Some(len))
+                    }
+                    ForKind::Slice | ForKind::String => {
+                        let slice_ty =
+                            layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                        let slice_slot = self.alloca(&slice_ty);
+                        self.emit(&format!(
+                            "store {slice_ty} {}, ptr {slice_slot}",
+                            value.repr
+                        ));
+                        let ptr = self.temp();
+                        let len = self.temp();
+                        self.emit(&format!(
+                            "{ptr} = extractvalue {slice_ty} {}, 0",
+                            value.repr
+                        ));
+                        self.emit(&format!(
+                            "{len} = extractvalue {slice_ty} {}, 1",
+                            value.repr
+                        ));
+                        let ptr_slot = self.alloca("ptr");
+                        let len_slot = self.alloca("i64");
+                        self.emit(&format!("store ptr {ptr}, ptr {ptr_slot}"));
+                        self.emit(&format!("store i64 {len}, ptr {len_slot}"));
+                        (ptr_slot, Some(len_slot), None)
+                    }
+                    _ => unreachable!(),
+                };
+                let index_slot = self.alloca("i64");
+                let var_slot = self.alloca(&var_llvm);
+                self.locals.insert(slot, var_slot.clone());
+                self.local_types.insert(slot, element.clone());
+                self.emit(&format!("store i64 0, ptr {index_slot}"));
+                self.br(&head);
+                self.label(&head);
+                let index = self.load_slot("i64", &index_slot);
+                let bound = match &len_slot {
+                    Some(len_slot) => self.load_slot("i64", len_slot.as_str()),
+                    None => bounds.unwrap_or(0).to_string(),
+                };
+                let cmp = self.temp();
+                self.emit(&format!("{cmp} = icmp ult i64 {index}, {bound}"));
+                self.cond_br(&cmp, &body_label, &exit);
+                self.label(&body_label);
+                let base = self.load_slot("ptr", &pointer_slot);
+                let element_ptr = self.temp();
+                self.emit(&format!(
+                    "{element_ptr} = getelementptr inbounds {element_llvm}, ptr {base}, i64 {index}"
+                ));
+                let loaded = self.temp();
+                self.emit(&format!(
+                    "{loaded} = load {element_llvm}, ptr {element_ptr}"
+                ));
+                if kind == ForKind::String {
+                    let extended = self.temp();
+                    self.emit(&format!("{extended} = zext i8 {loaded} to i32"));
+                    self.emit(&format!("store i32 {extended}, ptr {var_slot}"));
+                } else {
+                    self.emit(&format!("store {element_llvm} {loaded}, ptr {var_slot}"));
+                }
+                self.loop_stack.push((exit.clone(), step.clone()));
+                let _ = self.gen_block(body)?;
+                self.loop_stack.pop();
+                if !self.terminated {
+                    self.br(&step);
+                }
+                self.label(&step);
+                let index = self.load_slot("i64", &index_slot);
+                let next = self.temp();
+                self.emit(&format!("{next} = add i64 {index}, 1"));
+                self.emit(&format!("store i64 {next}, ptr {index_slot}"));
+                self.br(&head);
+                self.label(&exit);
+                Ok(())
+            }
+        }
+    }
+
+    fn load_slot(&mut self, ty: &str, slot: &str) -> String {
+        let name = self.temp();
+        self.emit(&format!("{name} = load {ty}, ptr {slot}"));
+        name
+    }
+
+    // ------------------------------------------------------------------
+    // expressions
+
+    fn gen_expr(&mut self, expr: &HirExpr) -> Result<Value, String> {
+        self.current_span = expr.span;
+        match &expr.kind {
+            HirExprKind::Int { value } => Ok(Value {
+                repr: int_constant(*value, &expr.ty)?,
+                ty: expr.ty.clone(),
+            }),
+            HirExprKind::Float { value } => Ok(Value {
+                repr: float_constant(*value, &expr.ty)?,
+                ty: expr.ty.clone(),
+            }),
+            HirExprKind::Bool(value) => Ok(Value {
+                repr: if *value { "1".into() } else { "0".into() },
+                ty: Ty::Bool,
+            }),
+            HirExprKind::Char(value) => Ok(Value {
+                repr: format!("{}", *value as u32),
+                ty: Ty::Char,
+            }),
+            HirExprKind::Str(value) => {
+                let repr = self.string_value_emit(value)?;
+                Ok(Value {
+                    repr,
+                    ty: Ty::String,
+                })
+            }
+            HirExprKind::Unit => Ok(Value::void()),
+            HirExprKind::SizeOf(ty) => {
+                let layout = layout::layout(self.backend.program, ty, &self.subst, 0)?;
+                Ok(Value {
+                    repr: layout.size.to_string(),
+                    ty: Ty::Usize,
+                })
+            }
+            HirExprKind::Array(values) => self.gen_array(values, &expr.ty),
+            HirExprKind::Local(slot) => {
+                let addr = self
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown local {slot}"))?;
+                self.load_value(&expr.ty, &addr)
+            }
+            HirExprKind::Const(id) => self.gen_const(id, &expr.ty),
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
+                let addr = self.gen_place_addr(expr)?;
+                self.load_value(&expr.ty, &addr)
+            }
+            HirExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Neg => {
+                    let value = self.gen_expr(inner)?;
+                    let result = self.temp();
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    if value.ty.is_float() {
+                        self.emit(&format!("{result} = fneg {ty} {}", value.repr));
+                    } else {
+                        self.emit(&format!("{result} = sub {ty} 0, {}", value.repr));
+                    }
+                    Ok(Value {
+                        repr: result,
+                        ty: value.ty,
+                    })
+                }
+                UnaryOp::Not => {
+                    let value = self.gen_expr(inner)?;
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    let result = self.temp();
+                    if matches!(value.ty, Ty::Bool) {
+                        self.emit(&format!("{result} = xor i8 {}, 1", value.repr));
+                    } else {
+                        self.emit(&format!("{result} = xor {ty} {}, -1", value.repr));
+                    }
+                    Ok(Value {
+                        repr: result,
+                        ty: value.ty,
+                    })
+                }
+                UnaryOp::Deref => {
+                    let pointer = self.gen_expr(inner)?;
+                    self.load_value(&expr.ty, &pointer.repr)
+                }
+                UnaryOp::Ref | UnaryOp::RefMut => {
+                    let addr = self.gen_place_addr(inner)?;
+                    Ok(Value {
+                        repr: addr,
+                        ty: expr.ty.clone(),
+                    })
+                }
+            },
+            HirExprKind::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs, &expr.ty),
+            HirExprKind::Assign { target, op, value } => {
+                self.gen_assign(target, *op, value)?;
+                Ok(Value::void())
+            }
+            HirExprKind::Call { target, args } => self.gen_call(target, args, &expr.ty),
+            HirExprKind::Cast { expr: inner } => self.gen_cast(inner, &expr.ty),
+            HirExprKind::StructLit { struct_id, fields } => {
+                self.gen_struct_lit(struct_id, fields, &expr.ty)
+            }
+            HirExprKind::EnumCtor {
+                enum_id,
+                variant,
+                fields,
+            } => self.gen_enum_ctor(enum_id, *variant, fields, &expr.ty),
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => self.gen_if(condition, then_block, else_branch.as_deref(), &expr.ty),
+            HirExprKind::Match { scrutinee, arms } => self.gen_match(scrutinee, arms, &expr.ty),
+            HirExprKind::Block(block) => {
+                let value = self.gen_block(block)?;
+                Ok(value.unwrap_or_else(Value::void))
+            }
+            HirExprKind::Borrow { expr: inner, .. } => {
+                let addr = self.gen_place_addr(inner)?;
+                Ok(Value {
+                    repr: addr,
+                    ty: expr.ty.clone(),
+                })
+            }
+            HirExprKind::Await(inner) => {
+                let task = self.gen_expr(inner)?;
+                let boxed = self.temp();
+                self.emit(&format!(
+                    "{boxed} = call ptr @saq_task_await(ptr {})",
+                    task.repr
+                ));
+                let inner_ty = match &expr.ty {
+                    Ty::Void => {
+                        return Ok(Value::void());
+                    }
+                    _ => expr.ty.clone(),
+                };
+                let llvm_ty = layout::llvm_ty(self.backend.program, &inner_ty, &self.subst)?;
+                let loaded = self.temp();
+                self.emit(&format!("{loaded} = load {llvm_ty}, ptr {boxed}"));
+                self.emit(&format!("call void @saq_free(ptr {boxed})"));
+                Ok(Value {
+                    repr: loaded,
+                    ty: inner_ty,
+                })
+            }
+            HirExprKind::Old(inner) => {
+                let key = inner.span.start;
+                let slot = self
+                    .old_values
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| "internal error: old value was not captured".to_string())?;
+                self.load_value(&expr.ty, &slot)
+            }
+            HirExprKind::Unsafe(block) => {
+                let value = self.gen_block(block)?;
+                Ok(value.unwrap_or_else(Value::void))
+            }
+            HirExprKind::Closure { function, captures } => {
+                self.gen_closure(function, captures, &expr.ty)
+            }
+            HirExprKind::FnRef {
+                function,
+                type_args,
+                const_args,
+            } => {
+                let symbol = self
+                    .backend
+                    .ensure_function(function, type_args, const_args)?;
+                Ok(Value {
+                    repr: format!("@{symbol}"),
+                    ty: expr.ty.clone(),
+                })
+            }
+            HirExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let element = match &expr.ty {
+                    Ty::Range(element) => (**element).clone(),
+                    _ => Ty::I64,
+                };
+                let element_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let range_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
+                let start = match start {
+                    Some(start) => self.gen_expr(start)?,
+                    None => Value {
+                        repr: int_constant(0, &element)?,
+                        ty: element.clone(),
+                    },
+                };
+                let end = match end {
+                    Some(end) => self.gen_expr(end)?,
+                    None => Value {
+                        repr: int_constant(0, &element)?,
+                        ty: element.clone(),
+                    },
+                };
+                let first = self.temp();
+                let second = self.temp();
+                let third = self.temp();
+                self.emit(&format!(
+                    "{first} = insertvalue {range_ty} undef, {element_ty} {}, 0",
+                    start.repr
+                ));
+                self.emit(&format!(
+                    "{second} = insertvalue {range_ty} {first}, {element_ty} {}, 1",
+                    end.repr
+                ));
+                self.emit(&format!(
+                    "{third} = insertvalue {range_ty} {second}, i8 {}, 2",
+                    if *inclusive { 1 } else { 0 }
+                ));
+                Ok(Value {
+                    repr: third,
+                    ty: expr.ty.clone(),
+                })
+            }
+        }
+    }
+
+    fn load_value(&mut self, ty: &Ty, addr: &str) -> Result<Value, String> {
+        if matches!(ty, Ty::Void) {
+            return Ok(Value::void());
+        }
+        let llvm_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+        let name = self.temp();
+        self.emit(&format!("{name} = load {llvm_ty}, ptr {addr}"));
+        Ok(Value {
+            repr: name,
+            ty: ty.clone(),
+        })
+    }
+
+    fn gen_place_addr(&mut self, expr: &HirExpr) -> Result<String, String> {
+        match &expr.kind {
+            HirExprKind::Local(slot) => self
+                .locals
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| format!("unknown local {slot}")),
+            HirExprKind::Field { base, index, .. } => {
+                let base_addr = self.materialize_addr(base)?;
+                let base_ty = layout::llvm_ty(self.backend.program, &base.ty, &self.subst)?;
+                let name = self.temp();
+                self.emit(&format!(
+                    "{name} = getelementptr inbounds {base_ty}, ptr {base_addr}, i32 0, i32 {index}"
+                ));
+                Ok(name)
+            }
+            HirExprKind::Index { base, index } => {
+                let index_value = self.gen_expr(index)?;
+                let index = self.coerce_to_i64(&index_value)?;
+                let base_ty = self.resolve_ty(&base.ty);
+                match &base_ty {
+                    Ty::Array(element, size) => {
+                        let base_addr = self.materialize_addr(base)?;
+                        let array_ty =
+                            layout::llvm_ty(self.backend.program, &base_ty, &self.subst)?;
+                        let element_ty =
+                            layout::llvm_ty(self.backend.program, element, &self.subst)?;
+                        let len = match size {
+                            ArraySize::Const(value) => *value,
+                            _ => 0,
+                        };
+                        self.emit_bounds_check(&index, &format!("{len}"))?;
+                        let name = self.temp();
+                        self.emit(&format!(
+                            "{name} = getelementptr inbounds {array_ty}, ptr {base_addr}, i64 0, i64 {index}"
+                        ));
+                        let _ = element_ty;
+                        Ok(name)
+                    }
+                    Ty::Slice(_) | Ty::String => {
+                        let value = self.gen_expr(base)?;
+                        let slice_ty =
+                            layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                        let ptr = self.temp();
+                        let len = self.temp();
+                        self.emit(&format!(
+                            "{ptr} = extractvalue {slice_ty} {}, 0",
+                            value.repr
+                        ));
+                        self.emit(&format!(
+                            "{len} = extractvalue {slice_ty} {}, 1",
+                            value.repr
+                        ));
+                        self.emit_bounds_check(&index, &len)?;
+                        let element_ty = match &base_ty {
+                            Ty::String => "i8".to_string(),
+                            Ty::Slice(element) => {
+                                layout::llvm_ty(self.backend.program, element, &self.subst)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        let name = self.temp();
+                        self.emit(&format!(
+                            "{name} = getelementptr inbounds {element_ty}, ptr {ptr}, i64 {index}"
+                        ));
+                        Ok(name)
+                    }
+                    other => Err(format!("cannot index `{other}`")),
+                }
+            }
+            HirExprKind::Deref(inner) => {
+                let value = self.gen_expr(inner)?;
+                Ok(value.repr)
+            }
+            _ => {
+                let value = self.gen_expr(expr)?;
+                let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                let slot = self.alloca(&llvm_ty);
+                self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+                Ok(slot)
+            }
+        }
+    }
+
+    fn materialize_addr(&mut self, expr: &HirExpr) -> Result<String, String> {
+        if expr.is_place() {
+            self.gen_place_addr(expr)
+        } else {
+            let value = self.gen_expr(expr)?;
+            let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+            let slot = self.alloca(&llvm_ty);
+            self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+            Ok(slot)
+        }
+    }
+
+    fn emit_bounds_check(&mut self, index: &str, len: &str) -> Result<(), String> {
+        let ok = self.temp();
+        self.emit(&format!("{ok} = icmp ult i64 {index}, {len}"));
+        let pass = self.new_label("bounds.ok");
+        let fail = self.new_label("bounds.fail");
+        self.cond_br(&ok, &pass, &fail);
+        self.label(&fail);
+        self.call_panic_runtime("saq_bounds_fail", "index out of bounds")?;
+        self.label(&pass);
+        Ok(())
+    }
+
+    fn resolve_ty(&self, ty: &Ty) -> Ty {
+        ty.substitute(&self.subst)
+    }
+
+    fn gen_array(&mut self, values: &[HirExpr], ty: &Ty) -> Result<Value, String> {
+        let array_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+        let slot = self.alloca(&array_ty);
+        let element = match ty {
+            Ty::Array(element, _) => (**element).clone(),
+            _ => Ty::Error,
+        };
+        let element_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+        for (index, value) in values.iter().enumerate() {
+            let value = self.gen_expr(value)?;
+            let ptr = self.temp();
+            self.emit(&format!(
+                "{ptr} = getelementptr inbounds {array_ty}, ptr {slot}, i64 0, i64 {index}"
+            ));
+            self.emit(&format!("store {element_ty} {}, ptr {ptr}", value.repr));
+        }
+        self.load_value(ty, &slot)
+    }
+
+    fn gen_const(&mut self, id: &ConstId, ty: &Ty) -> Result<Value, String> {
+        let constant = self
+            .backend
+            .program
+            .consts
+            .get(id)
+            .ok_or_else(|| format!("unknown constant `{id}`"))?;
+        self.const_value(&constant.value, ty)
+    }
+
+    fn const_value(&mut self, value: &ConstValue, ty: &Ty) -> Result<Value, String> {
+        match value {
+            ConstValue::Int(value) => Ok(Value {
+                repr: int_constant(*value as u128, ty)?,
+                ty: ty.clone(),
+            }),
+            ConstValue::UInt(value) => Ok(Value {
+                repr: int_constant(*value, ty)?,
+                ty: ty.clone(),
+            }),
+            ConstValue::Float(value) => Ok(Value {
+                repr: float_constant(*value, ty)?,
+                ty: ty.clone(),
+            }),
+            ConstValue::Bool(value) => Ok(Value {
+                repr: if *value { "1".into() } else { "0".into() },
+                ty: Ty::Bool,
+            }),
+            ConstValue::Char(value) => Ok(Value {
+                repr: format!("{}", *value as u32),
+                ty: Ty::Char,
+            }),
+            ConstValue::Str(value) => {
+                let repr = self.string_value_emit(value)?;
+                Ok(Value {
+                    repr,
+                    ty: Ty::String,
+                })
+            }
+            ConstValue::Unit => Ok(Value::void()),
+            ConstValue::Array(values) => {
+                let array_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+                let slot = self.alloca(&array_ty);
+                let element = match ty {
+                    Ty::Array(element, _) => (**element).clone(),
+                    _ => Ty::Error,
+                };
+                let element_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                for (index, value) in values.iter().enumerate() {
+                    let value = self.const_value(value, &element)?;
+                    let ptr = self.temp();
+                    self.emit(&format!(
+                        "{ptr} = getelementptr inbounds {array_ty}, ptr {slot}, i64 0, i64 {index}"
+                    ));
+                    self.emit(&format!("store {element_ty} {}, ptr {ptr}", value.repr));
+                }
+                self.load_value(ty, &slot)
+            }
+        }
+    }
+
+    fn gen_struct_lit(
+        &mut self,
+        struct_id: &str,
+        fields: &[HirExpr],
+        ty: &Ty,
+    ) -> Result<Value, String> {
+        let struct_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+        let slot = self.alloca(&struct_ty);
+        for (index, field) in fields.iter().enumerate() {
+            let value = self.gen_expr(field)?;
+            let field_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+            let ptr = self.temp();
+            if struct_ty == "[0 x i8]" {
+                continue;
+            }
+            self.emit(&format!(
+                "{ptr} = getelementptr inbounds {struct_ty}, ptr {slot}, i32 0, i32 {index}"
+            ));
+            self.emit(&format!("store {field_ty} {}, ptr {ptr}", value.repr));
+        }
+        if let Ty::Struct(path) = ty {
+            if let Some(invariant) = self.backend.ensure_invariant(struct_id, &path.args)? {
+                let ok = self.temp();
+                self.emit(&format!("{ok} = call i8 @{invariant}(ptr {slot})"));
+                let cond = self.temp();
+                self.emit(&format!("{cond} = trunc i8 {ok} to i1"));
+                let pass = self.new_label("inv.ok");
+                let fail = self.new_label("inv.fail");
+                self.cond_br(&cond, &pass, &fail);
+                self.label(&fail);
+                self.call_panic_runtime("saq_contract_fail", "struct invariant violated")?;
+                self.label(&pass);
+            }
+        }
+        self.load_value(ty, &slot)
+    }
+
+    fn gen_enum_ctor(
+        &mut self,
+        enum_id: &str,
+        variant: usize,
+        fields: &[HirExpr],
+        ty: &Ty,
+    ) -> Result<Value, String> {
+        let enum_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+        let slot = self.alloca(&enum_ty);
+        let tag_ptr = self.temp();
+        self.emit(&format!(
+            "{tag_ptr} = getelementptr inbounds {enum_ty}, ptr {slot}, i32 0, i32 0"
+        ));
+        self.emit(&format!("store i32 {variant}, ptr {tag_ptr}"));
+        if !fields.is_empty() {
+            let Ty::Enum(path) = ty else {
+                return Err("enum constructor has a non-enum type".into());
+            };
+            let enumeration = self
+                .backend
+                .program
+                .enums
+                .get(enum_id)
+                .ok_or_else(|| format!("unknown enum `{enum_id}`"))?;
+            let (enum_layout, _) =
+                layout::enum_layout(self.backend.program, enumeration, &path.args, 0)?;
+            let variant_ty =
+                layout::variant_llvm_ty(self.backend.program, enumeration, variant, &path.args)?;
+            let payload = self.temp();
+            self.emit(&format!(
+                "{payload} = getelementptr inbounds i8, ptr {slot}, i64 {}",
+                enum_layout.payload_offset
+            ));
+            for (index, field) in fields.iter().enumerate() {
+                let value = self.gen_expr(field)?;
+                let field_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                let ptr = self.temp();
+                self.emit(&format!(
+                    "{ptr} = getelementptr inbounds {variant_ty}, ptr {payload}, i32 0, i32 {index}"
+                ));
+                self.emit(&format!("store {field_ty} {}, ptr {ptr}", value.repr));
+            }
+        }
+        self.load_value(ty, &slot)
+    }
+
+    fn gen_if(
+        &mut self,
+        condition: &HirExpr,
+        then_block: &HirBlock,
+        else_branch: Option<&HirExpr>,
+        ty: &Ty,
+    ) -> Result<Value, String> {
+        let cond = self.gen_expr(condition)?;
+        let cond = self.to_i1(&cond)?;
+        let then_label = self.new_label("if.then");
+        let else_label = self.new_label("if.else");
+        let merge = self.new_label("if.merge");
+        self.cond_br(&cond, &then_label, &else_label);
+        let result_slot = if matches!(ty, Ty::Void | Ty::Never) {
+            None
+        } else {
+            let llvm_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+            Some((self.alloca(&llvm_ty), llvm_ty))
+        };
+        self.label(&then_label);
+        let then_value = self.gen_block(then_block)?;
+        if !self.terminated {
+            if let (Some(value), Some((slot, llvm_ty))) = (then_value, &result_slot) {
+                self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+            }
+            self.br(&merge);
+        }
+        self.label(&else_label);
+        if let Some(branch) = else_branch {
+            let value = self.gen_expr(branch)?;
+            if !self.terminated {
+                if let Some((slot, llvm_ty)) = &result_slot {
+                    self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+                }
+                self.br(&merge);
+            }
+        } else if !self.terminated {
+            self.br(&merge);
+        }
+        self.label(&merge);
+        match result_slot {
+            Some((slot, llvm_ty)) => {
+                let name = self.temp();
+                self.emit(&format!("{name} = load {llvm_ty}, ptr {slot}"));
+                Ok(Value {
+                    repr: name,
+                    ty: ty.clone(),
+                })
+            }
+            None => Ok(Value::void()),
+        }
+    }
+
+    fn gen_match(
+        &mut self,
+        scrutinee: &HirExpr,
+        arms: &[HirArm],
+        ty: &Ty,
+    ) -> Result<Value, String> {
+        let value = self.gen_expr(scrutinee)?;
+        let scrutinee_ty = value.ty.clone();
+        let llvm_ty = layout::llvm_ty(self.backend.program, &scrutinee_ty, &self.subst)?;
+        let scrutinee_slot = self.alloca(&llvm_ty);
+        self.emit(&format!(
+            "store {llvm_ty} {}, ptr {scrutinee_slot}",
+            value.repr
+        ));
+        let result_slot = if matches!(ty, Ty::Void | Ty::Never) {
+            None
+        } else {
+            let result_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
+            Some((self.alloca(&result_ty), result_ty))
+        };
+        let merge = self.new_label("match.merge");
+        let fail = self.new_label("match.fail");
+        for arm in arms {
+            let test = self.new_label("match.arm");
+            let next = self.new_label("match.next");
+            let body = self.new_label("match.body");
+            self.br(&test);
+            self.label(&test);
+            self.gen_pattern(&arm.pattern, &scrutinee_slot, &scrutinee_ty, &next)?;
+            if let Some(guard) = &arm.guard {
+                let guard_value = self.gen_expr(guard)?;
+                let guard_cond = self.to_i1(&guard_value)?;
+                self.cond_br(&guard_cond, &body, &next);
+            } else {
+                self.br(&body);
+            }
+            self.label(&body);
+            let body_value = self.gen_expr(&arm.body)?;
+            if !self.terminated {
+                if let (Some((slot, result_ty)), false) = (&result_slot, matches!(ty, Ty::Void)) {
+                    self.emit(&format!(
+                        "store {result_ty} {}, ptr {slot}",
+                        body_value.repr
+                    ));
+                }
+                self.br(&merge);
+            }
+            self.label(&next);
+        }
+        self.br(&fail);
+        self.label(&fail);
+        self.call_panic_runtime("saq_panic", "non-exhaustive match")?;
+        self.label(&merge);
+        match result_slot {
+            Some((slot, result_ty)) => {
+                let name = self.temp();
+                self.emit(&format!("{name} = load {result_ty}, ptr {slot}"));
+                Ok(Value {
+                    repr: name,
+                    ty: ty.clone(),
+                })
+            }
+            None => Ok(Value::void()),
+        }
+    }
+
+    fn gen_pattern(
+        &mut self,
+        pattern: &HirPattern,
+        value_slot: &str,
+        value_ty: &Ty,
+        fail: &str,
+    ) -> Result<(), String> {
+        match &pattern.kind {
+            HirPatternKind::Wildcard => Ok(()),
+            HirPatternKind::Binding { slot, .. } => {
+                let llvm_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
+                let value = self.load_slot(&llvm_ty, value_slot);
+                let addr = self.alloca(&llvm_ty);
+                self.locals.insert(*slot, addr.clone());
+                self.local_types.insert(*slot, value_ty.clone());
+                self.emit(&format!("store {llvm_ty} {value}, ptr {addr}"));
+                Ok(())
+            }
+            HirPatternKind::Or(alternatives) => {
+                if alternatives.iter().any(|pattern| patterns_bind(pattern)) {
+                    return Err("or-patterns with bindings are not supported by codegen".into());
+                }
+                // Evaluate each alternative into a boolean OR.
+                let mut any = None::<String>;
+                for alternative in alternatives {
+                    let ok = self.gen_pattern_test(alternative, value_slot, value_ty, fail)?;
+                    any = Some(match any {
+                        None => ok,
+                        Some(previous) => {
+                            let next = self.temp();
+                            self.emit(&format!("{next} = or i1 {previous}, {ok}"));
+                            next
+                        }
+                    });
+                }
+                if let Some(any) = any {
+                    let pass = self.new_label("pat.ok");
+                    self.cond_br(&any, &pass, fail);
+                    self.label(&pass);
+                }
+                Ok(())
+            }
+            HirPatternKind::Literal(literal) => {
+                let ok = self.literal_test(literal, value_slot, value_ty)?;
+                let pass = self.new_label("pat.ok");
+                self.cond_br(&ok, &pass, fail);
+                self.label(&pass);
+                Ok(())
+            }
+            HirPatternKind::Enum {
+                enum_id,
+                variant,
+                payload,
+            } => {
+                let Ty::Enum(path) = value_ty else {
+                    return Err("enum pattern on a non-enum value".into());
+                };
+                let enum_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
+                let tag_ptr = self.temp();
+                self.emit(&format!(
+                    "{tag_ptr} = getelementptr inbounds {enum_ty}, ptr {value_slot}, i32 0, i32 0"
+                ));
+                let tag = self.temp();
+                self.emit(&format!("{tag} = load i32, ptr {tag_ptr}"));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp eq i32 {tag}, {variant}"));
+                let pass = self.new_label("enum.ok");
+                self.cond_br(&ok, &pass, fail);
+                self.label(&pass);
+                if !payload.is_empty() {
+                    let enumeration = self
+                        .backend
+                        .program
+                        .enums
+                        .get(enum_id)
+                        .ok_or_else(|| format!("unknown enum `{enum_id}`"))?;
+                    let (enum_layout, _) =
+                        layout::enum_layout(self.backend.program, enumeration, &path.args, 0)?;
+                    let variant_ty = layout::variant_llvm_ty(
+                        self.backend.program,
+                        enumeration,
+                        *variant,
+                        &path.args,
+                    )?;
+                    let payload_ptr = self.temp();
+                    self.emit(&format!(
+                        "{payload_ptr} = getelementptr inbounds i8, ptr {value_slot}, i64 {}",
+                        enum_layout.payload_offset
+                    ));
+                    for (index, pattern) in payload.iter().enumerate() {
+                        let field_ty = match &pattern.ty {
+                            ty => layout::llvm_ty(self.backend.program, ty, &self.subst)?,
+                        };
+                        let field_ptr = self.temp();
+                        self.emit(&format!(
+                            "{field_ptr} = getelementptr inbounds {variant_ty}, ptr {payload_ptr}, i32 0, i32 {index}"
+                        ));
+                        self.gen_pattern(pattern, &field_ptr, &pattern.ty, fail)?;
+                        let _ = field_ty;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn gen_pattern_test(
+        &mut self,
+        pattern: &HirPattern,
+        value_slot: &str,
+        value_ty: &Ty,
+        fail: &str,
+    ) -> Result<String, String> {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Binding { .. } => Ok("1".into()),
+            HirPatternKind::Literal(literal) => self.literal_test(literal, value_slot, value_ty),
+            HirPatternKind::Enum { variant, .. } => {
+                let enum_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
+                let tag_ptr = self.temp();
+                self.emit(&format!(
+                    "{tag_ptr} = getelementptr inbounds {enum_ty}, ptr {value_slot}, i32 0, i32 0"
+                ));
+                let tag = self.temp();
+                self.emit(&format!("{tag} = load i32, ptr {tag_ptr}"));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp eq i32 {tag}, {variant}"));
+                Ok(ok)
+            }
+            HirPatternKind::Or(alternatives) => {
+                let mut any = None::<String>;
+                for alternative in alternatives {
+                    let ok = self.gen_pattern_test(alternative, value_slot, value_ty, fail)?;
+                    any = Some(match any {
+                        None => ok,
+                        Some(previous) => {
+                            let next = self.temp();
+                            self.emit(&format!("{next} = or i1 {previous}, {ok}"));
+                            next
+                        }
+                    });
+                }
+                let _ = fail;
+                Ok(any.unwrap_or_else(|| "1".into()))
+            }
+        }
+    }
+
+    fn literal_test(
+        &mut self,
+        literal: &saq_ast::LiteralPattern,
+        value_slot: &str,
+        value_ty: &Ty,
+    ) -> Result<String, String> {
+        let llvm_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
+        let value = self.load_slot(&llvm_ty, value_slot);
+        match literal {
+            saq_ast::LiteralPattern::Bool(expected) => {
+                let ok = self.temp();
+                self.emit(&format!(
+                    "{ok} = icmp eq i8 {value}, {}",
+                    if *expected { 1 } else { 0 }
+                ));
+                Ok(ok)
+            }
+            saq_ast::LiteralPattern::Int(expected) => {
+                let constant = int_constant(*expected, value_ty)?;
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp eq {llvm_ty} {value}, {constant}"));
+                Ok(ok)
+            }
+            saq_ast::LiteralPattern::NegativeInt(expected) => {
+                let constant = int_constant(*expected, value_ty)?;
+                let negative = self.temp();
+                self.emit(&format!("{negative} = sub {llvm_ty} 0, {constant}"));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp eq {llvm_ty} {value}, {negative}"));
+                Ok(ok)
+            }
+            saq_ast::LiteralPattern::Char(expected) => {
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp eq i32 {value}, {}", *expected as u32));
+                Ok(ok)
+            }
+            saq_ast::LiteralPattern::Str(expected) => {
+                let ptr = self.temp();
+                let len = self.temp();
+                self.emit(&format!("{ptr} = extractvalue {llvm_ty} {value}, 0"));
+                self.emit(&format!("{len} = extractvalue {llvm_ty} {value}, 1"));
+                let expected_ptr = self.string_value_emit(expected)?;
+                let expected_len = self.temp();
+                self.emit(&format!(
+                    "{expected_len} = extractvalue {{ ptr, i64 }} {expected_ptr}, 1"
+                ));
+                let expected_data = self.temp();
+                self.emit(&format!(
+                    "{expected_data} = extractvalue {{ ptr, i64 }} {expected_ptr}, 0"
+                ));
+                let eq = self.temp();
+                self.emit(&format!(
+                    "{eq} = call i32 @saq_str_eq(ptr {ptr}, i64 {len}, ptr {expected_data}, i64 {expected_len})"
+                ));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp ne i32 {eq}, 0"));
+                Ok(ok)
+            }
+        }
+    }
+
+    fn gen_assign(
+        &mut self,
+        target: &HirPlace,
+        op: saq_ast::AssignOp,
+        value: &HirExpr,
+    ) -> Result<(), String> {
+        let addr = self.gen_place_addr_place(target)?;
+        let target_ty = self.place_ty(target)?;
+        let llvm_ty = layout::llvm_ty(self.backend.program, &target_ty, &self.subst)?;
+        if op == saq_ast::AssignOp::Assign {
+            let value = self.gen_expr(value)?;
+            self.emit(&format!("store {llvm_ty} {}, ptr {addr}", value.repr));
+        } else {
+            let old = self.load_value(&target_ty, &addr)?;
+            let rhs = self.gen_expr(value)?;
+            let binary = assign_binary(op);
+            let result = self.gen_binary_values(binary, old, rhs, &target_ty)?;
+            self.emit(&format!("store {llvm_ty} {}, ptr {addr}", result.repr));
+        }
+        self.check_place_invariant(target)?;
+        Ok(())
+    }
+
+    fn root_place_owned(place: &HirPlace) -> HirPlace {
+        match place {
+            HirPlace::Field { base, .. } => Self::root_place_owned(base),
+            HirPlace::Index { base, .. } => Self::root_place_owned(base),
+            HirPlace::Local(slot) => HirPlace::Local(*slot),
+            HirPlace::Deref(expr) => HirPlace::Deref(expr.clone()),
+        }
+    }
+
+    fn check_place_invariant(&mut self, place: &HirPlace) -> Result<(), String> {
+        let root = Self::root_place_owned(place);
+        let root_ty = self.resolve_ty(&self.place_ty(&root)?);
+        let Ty::Struct(path) = &root_ty else {
+            return Ok(());
+        };
+        let struct_id = format!("{}::{}", path.module, path.name);
+        let Some(structure) = self.backend.program.structs.get(&struct_id) else {
+            return Ok(());
+        };
+        if structure.invariants.is_empty() {
+            return Ok(());
+        }
+        let invariant = self.backend.ensure_invariant(&struct_id, &path.args)?;
+        let Some(invariant) = invariant else {
+            return Ok(());
+        };
+        let addr = self.gen_place_addr_place(&root)?;
+        let ok = self.temp();
+        self.emit(&format!("{ok} = call i8 @{invariant}(ptr {addr})"));
+        let cond = self.temp();
+        self.emit(&format!("{cond} = trunc i8 {ok} to i1"));
+        let pass = self.new_label("inv.ok");
+        let fail = self.new_label("inv.fail");
+        self.cond_br(&cond, &pass, &fail);
+        self.label(&fail);
+        self.call_panic_runtime("saq_contract_fail", "struct invariant violated")?;
+        self.label(&pass);
+        Ok(())
+    }
+
+    fn gen_place_addr_place(&mut self, place: &HirPlace) -> Result<String, String> {
+        match place {
+            HirPlace::Local(slot) => self
+                .locals
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| format!("unknown local {slot}")),
+            HirPlace::Field { base, index } => {
+                let base_addr = self.gen_place_addr_place(base)?;
+                let base_ty = self.place_ty(base)?;
+                let llvm_ty = layout::llvm_ty(self.backend.program, &base_ty, &self.subst)?;
+                let name = self.temp();
+                self.emit(&format!(
+                    "{name} = getelementptr inbounds {llvm_ty}, ptr {base_addr}, i32 0, i32 {index}"
+                ));
+                Ok(name)
+            }
+            HirPlace::Index { base, index } => {
+                let index_value = self.gen_expr(index)?;
+                let index = self.coerce_to_i64(&index_value)?;
+                let base_ty = self.place_ty(base)?;
+                match &base_ty {
+                    Ty::Array(element, size) => {
+                        let base_addr = self.gen_place_addr_place(base)?;
+                        let array_ty =
+                            layout::llvm_ty(self.backend.program, &base_ty, &self.subst)?;
+                        let len = match size {
+                            ArraySize::Const(value) => *value,
+                            _ => 0,
+                        };
+                        self.emit_bounds_check(&index, &format!("{len}"))?;
+                        let _ = element;
+                        let name = self.temp();
+                        self.emit(&format!(
+                            "{name} = getelementptr inbounds {array_ty}, ptr {base_addr}, i64 0, i64 {index}"
+                        ));
+                        Ok(name)
+                    }
+                    Ty::Slice(_) | Ty::String => {
+                        let base_value = self.gen_place_read_value(base)?;
+                        let slice_ty =
+                            layout::llvm_ty(self.backend.program, &base_ty, &self.subst)?;
+                        let ptr = self.temp();
+                        let len = self.temp();
+                        self.emit(&format!(
+                            "{ptr} = extractvalue {slice_ty} {}, 0",
+                            base_value.repr
+                        ));
+                        self.emit(&format!(
+                            "{len} = extractvalue {slice_ty} {}, 1",
+                            base_value.repr
+                        ));
+                        self.emit_bounds_check(&index, &len)?;
+                        let element_ty = match &base_ty {
+                            Ty::String => "i8".to_string(),
+                            Ty::Slice(element) => {
+                                layout::llvm_ty(self.backend.program, element, &self.subst)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        let name = self.temp();
+                        self.emit(&format!(
+                            "{name} = getelementptr inbounds {element_ty}, ptr {ptr}, i64 {index}"
+                        ));
+                        Ok(name)
+                    }
+                    other => Err(format!("cannot index `{other}`")),
+                }
+            }
+            HirPlace::Deref(expr) => {
+                let value = self.gen_expr(expr)?;
+                Ok(value.repr)
+            }
+        }
+    }
+
+    fn gen_place_read_value(&mut self, place: &HirPlace) -> Result<Value, String> {
+        let addr = self.gen_place_addr_place(place)?;
+        let ty = self.place_ty(place)?;
+        self.load_value(&ty, &addr)
+    }
+
+    fn place_ty(&self, place: &HirPlace) -> Result<Ty, String> {
+        match place {
+            HirPlace::Local(slot) => self
+                .local_types
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| format!("unknown local {slot}")),
+            HirPlace::Field { base, index } => {
+                let base_ty = self.place_ty(base)?;
+                let Ty::Struct(path) = base_ty.substitute(&self.subst) else {
+                    return Err("field base is not a struct".into());
+                };
+                let structure = self
+                    .backend
+                    .program
+                    .structs
+                    .get(&format!("{}::{}", path.module, path.name))
+                    .ok_or_else(|| "unknown struct".to_string())?;
+                let subst = layout::type_subst(&structure.generics, &path.args);
+                let field = structure
+                    .fields
+                    .get(*index)
+                    .ok_or_else(|| "unknown field".to_string())?;
+                Ok(field.ty.substitute(&subst))
+            }
+            HirPlace::Index { base, .. } => {
+                let base_ty = self.place_ty(base)?;
+                Ok(match base_ty.substitute(&self.subst) {
+                    Ty::Array(element, _) | Ty::Slice(element) => *element,
+                    Ty::String => Ty::U8,
+                    other => return Err(format!("cannot index `{other}`")),
+                })
+            }
+            HirPlace::Deref(expr) => match self.resolve_ty(&expr.ty) {
+                Ty::Ref { inner, .. } | Ty::Ptr(inner) => Ok(*inner),
+                other => Err(format!("cannot dereference `{other}`")),
+            },
+        }
+    }
+
+    fn gen_binary(
+        &mut self,
+        op: saq_ast::BinaryOp,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        if matches!(op, saq_ast::BinaryOp::And | saq_ast::BinaryOp::Or) {
+            let left = self.gen_expr(lhs)?;
+            let left_i1 = self.to_i1(&left)?;
+            let other_label = self.new_label("bool.rhs");
+            let merge = self.new_label("bool.merge");
+            let result_slot = self.alloca("i8");
+            let short_label = self.new_label("bool.short");
+            if matches!(op, saq_ast::BinaryOp::And) {
+                self.cond_br(&left_i1, &other_label, &short_label);
+            } else {
+                self.cond_br(&left_i1, &short_label, &other_label);
+            }
+            self.label(&short_label);
+            let short_value = if matches!(op, saq_ast::BinaryOp::And) {
+                "0"
+            } else {
+                "1"
+            };
+            self.emit(&format!("store i8 {short_value}, ptr {result_slot}"));
+            self.br(&merge);
+            self.label(&other_label);
+            let right = self.gen_expr(rhs)?;
+            self.emit(&format!("store i8 {}, ptr {result_slot}", right.repr));
+            self.br(&merge);
+            self.label(&merge);
+            let value = self.temp();
+            self.emit(&format!("{value} = load i8, ptr {result_slot}"));
+            return Ok(Value {
+                repr: value,
+                ty: Ty::Bool,
+            });
+        }
+        let left = self.gen_expr(lhs)?;
+        let right = self.gen_expr(rhs)?;
+        self.gen_binary_values(op, left, right, result_ty)
+    }
+
+    fn gen_binary_values(
+        &mut self,
+        op: saq_ast::BinaryOp,
+        left: Value,
+        right: Value,
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        use saq_ast::BinaryOp::*;
+        let ty = left.ty.clone();
+        let llvm_ty = layout::llvm_ty(self.backend.program, &ty, &self.subst)?;
+        if matches!(ty, Ty::String) {
+            let left_ptr = self.temp();
+            let left_len = self.temp();
+            self.emit(&format!(
+                "{left_ptr} = extractvalue {{ ptr, i64 }} {}, 0",
+                left.repr
+            ));
+            self.emit(&format!(
+                "{left_len} = extractvalue {{ ptr, i64 }} {}, 1",
+                left.repr
+            ));
+            let right_ptr = self.temp();
+            let right_len = self.temp();
+            self.emit(&format!(
+                "{right_ptr} = extractvalue {{ ptr, i64 }} {}, 0",
+                right.repr
+            ));
+            self.emit(&format!(
+                "{right_len} = extractvalue {{ ptr, i64 }} {}, 1",
+                right.repr
+            ));
+            match op {
+                Eq | Ne => {
+                    let eq = self.temp();
+                    self.emit(&format!(
+                        "{eq} = call i32 @saq_str_eq(ptr {left_ptr}, i64 {left_len}, ptr {right_ptr}, i64 {right_len})"
+                    ));
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = icmp {} i32 {eq}, 0",
+                        if matches!(op, Eq) { "ne" } else { "eq" }
+                    ));
+                    let extended = self.temp();
+                    self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    return Ok(Value {
+                        repr: extended,
+                        ty: Ty::Bool,
+                    });
+                }
+                Lt | Le | Gt | Ge => {
+                    let cmp = self.temp();
+                    self.emit(&format!(
+                        "{cmp} = call i32 @saq_str_cmp(ptr {left_ptr}, i64 {left_len}, ptr {right_ptr}, i64 {right_len})"
+                    ));
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = icmp {} i32 {cmp}, 0",
+                        match op {
+                            Lt => "slt",
+                            Le => "sle",
+                            Gt => "sgt",
+                            Ge => "sge",
+                            _ => unreachable!(),
+                        }
+                    ));
+                    let extended = self.temp();
+                    self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    return Ok(Value {
+                        repr: extended,
+                        ty: Ty::Bool,
+                    });
+                }
+                _ => return Err(format!("operator {op:?} is not defined for strings")),
+            }
+        }
+        if matches!(op, Eq | Ne) && matches!(ty, Ty::Bool) {
+            let result = self.temp();
+            self.emit(&format!(
+                "{result} = icmp {} i8 {}, {}",
+                if matches!(op, Eq) { "eq" } else { "ne" },
+                left.repr,
+                right.repr
+            ));
+            let extended = self.temp();
+            self.emit(&format!("{extended} = zext i1 {result} to i8"));
+            return Ok(Value {
+                repr: extended,
+                ty: Ty::Bool,
+            });
+        }
+        if ty.is_float() {
+            match op {
+                Add | Sub | Mul | Div | Rem => {
+                    let instruction = match op {
+                        Add => "fadd",
+                        Sub => "fsub",
+                        Mul => "fmul",
+                        Div => "fdiv",
+                        Rem => "frem",
+                        _ => unreachable!(),
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: ty.clone(),
+                    })
+                }
+                Eq | Ne | Lt | Le | Gt | Ge => {
+                    let predicate = match op {
+                        Eq => "oeq",
+                        Ne => "une",
+                        Lt => "olt",
+                        Le => "ole",
+                        Gt => "ogt",
+                        Ge => "oge",
+                        _ => unreachable!(),
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = fcmp {predicate} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    let extended = self.temp();
+                    self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    Ok(Value {
+                        repr: extended,
+                        ty: Ty::Bool,
+                    })
+                }
+                _ => Err(format!("operator {op:?} is not defined for floats")),
+            }
+        } else {
+            match op {
+                Add | Sub | Mul => {
+                    let instruction = match op {
+                        Add => "add",
+                        Sub => "sub",
+                        Mul => "mul",
+                        _ => unreachable!(),
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: ty.clone(),
+                    })
+                }
+                Div | Rem => {
+                    // Check for zero explicitly to keep division defined.
+                    let zero = int_constant(0, &ty)?;
+                    let is_zero = self.temp();
+                    self.emit(&format!(
+                        "{is_zero} = icmp eq {llvm_ty} {}, {zero}",
+                        right.repr
+                    ));
+                    let pass = self.new_label("div.ok");
+                    let fail = self.new_label("div.fail");
+                    self.cond_br(&is_zero, &fail, &pass);
+                    self.label(&fail);
+                    self.emit("call void @saq_div_zero()");
+                    self.emit("unreachable");
+                    self.terminated = true;
+                    self.label(&pass);
+                    let instruction = if ty.is_signed() {
+                        if matches!(op, Div) {
+                            "sdiv"
+                        } else {
+                            "srem"
+                        }
+                    } else {
+                        if matches!(op, Div) {
+                            "udiv"
+                        } else {
+                            "urem"
+                        }
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: ty.clone(),
+                    })
+                }
+                Eq | Ne | Lt | Le | Gt | Ge => {
+                    let predicate = match (op, ty.is_signed()) {
+                        (Eq, _) => "eq",
+                        (Ne, _) => "ne",
+                        (Lt, true) => "slt",
+                        (Le, true) => "sle",
+                        (Gt, true) => "sgt",
+                        (Ge, true) => "sge",
+                        (Lt, false) => "ult",
+                        (Le, false) => "ule",
+                        (Gt, false) => "ugt",
+                        (Ge, false) => "uge",
+                        _ => unreachable!(),
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = icmp {predicate} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    let extended = self.temp();
+                    self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    Ok(Value {
+                        repr: extended,
+                        ty: Ty::Bool,
+                    })
+                }
+                BitAnd | BitOr | BitXor => {
+                    let instruction = match op {
+                        BitAnd => "and",
+                        BitOr => "or",
+                        BitXor => "xor",
+                        _ => unreachable!(),
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: ty.clone(),
+                    })
+                }
+                Shl | Shr => {
+                    let rhs = self.coerce_int_to(&right, &ty)?;
+                    let instruction = if matches!(op, Shl) {
+                        "shl"
+                    } else if ty.is_signed() {
+                        "ashr"
+                    } else {
+                        "lshr"
+                    };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {rhs}",
+                        left.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: ty.clone(),
+                    })
+                }
+                And | Or => {
+                    // Non-bool And/Or is rejected by type checking; fall back to
+                    // bitwise semantics for robustness.
+                    let instruction = if matches!(op, And) { "and" } else { "or" };
+                    let result = self.temp();
+                    self.emit(&format!(
+                        "{result} = {instruction} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                    Ok(Value {
+                        repr: result,
+                        ty: Ty::Bool,
+                    })
+                }
+            }
+        }
+        .map(|value| {
+            let _ = result_ty;
+            value
+        })
+    }
+
+    fn coerce_to_i64(&mut self, value: &Value) -> Result<String, String> {
+        if matches!(value.ty, Ty::I64 | Ty::U64 | Ty::Usize) {
+            return Ok(value.repr.clone());
+        }
+        let source = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+        let result = self.temp();
+        if value.ty.is_signed() {
+            self.emit(&format!("{result} = sext {source} {} to i64", value.repr));
+        } else {
+            self.emit(&format!("{result} = zext {source} {} to i64", value.repr));
+        }
+        Ok(result)
+    }
+
+    fn coerce_int_to(&mut self, value: &Value, ty: &Ty) -> Result<String, String> {
+        let target = llvm_int_ty(ty)?;
+        let source = llvm_int_ty(&value.ty)?;
+        if source == target {
+            return Ok(value.repr.clone());
+        }
+        let result = self.temp();
+        let source_bits = int_bits(&value.ty)?;
+        let target_bits = int_bits(ty)?;
+        if source_bits < target_bits {
+            let instruction = if value.ty.is_signed() { "sext" } else { "zext" };
+            self.emit(&format!(
+                "{result} = {instruction} {source} {} to {target}",
+                value.repr
+            ));
+        } else {
+            self.emit(&format!(
+                "{result} = trunc {source} {} to {target}",
+                value.repr
+            ));
+        }
+        Ok(result)
+    }
+
+    fn gen_cast(&mut self, inner: &HirExpr, target: &Ty) -> Result<Value, String> {
+        let source = &inner.ty;
+        let value = self.gen_expr(inner)?;
+        let source = source.substitute(&self.subst);
+        let target = target.substitute(&self.subst);
+        if source == target {
+            return Ok(Value {
+                repr: value.repr,
+                ty: target,
+            });
+        }
+        match (&source, &target) {
+            (
+                Ty::Ref {
+                    inner: source_inner,
+                    ..
+                },
+                Ty::Dyn(traits),
+            ) => {
+                if let Ty::Array(..) = source_inner.as_ref() {
+                    return Err("cannot cast an array reference to a trait object".into());
+                }
+                let vtable = self.backend.ensure_vtable(traits, source_inner)?;
+                let first = self.temp();
+                let second = self.temp();
+                self.emit(&format!(
+                    "{first} = insertvalue {{ ptr, ptr }} undef, ptr {}, 0",
+                    value.repr
+                ));
+                self.emit(&format!(
+                    "{second} = insertvalue {{ ptr, ptr }} {first}, ptr {vtable}, 1"
+                ));
+                Ok(Value {
+                    repr: second,
+                    ty: target.clone(),
+                })
+            }
+            (
+                Ty::Ref {
+                    inner: source_inner,
+                    ..
+                },
+                Ty::Slice(_),
+            ) if matches!(source_inner.as_ref(), Ty::Array(..)) => {
+                let Ty::Array(element, ArraySize::Const(length)) = source_inner.as_ref() else {
+                    return Err("cannot cast a non-constant array to a slice".into());
+                };
+                let _ = element;
+                let first = self.temp();
+                let second = self.temp();
+                self.emit(&format!(
+                    "{first} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0",
+                    value.repr
+                ));
+                self.emit(&format!(
+                    "{second} = insertvalue {{ ptr, i64 }} {first}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: second,
+                    ty: target.clone(),
+                })
+            }
+            (source, target) if source.is_numeric() && target.is_numeric() => {
+                let source_llvm = layout::llvm_ty(self.backend.program, source, &self.subst)?;
+                let target_llvm = layout::llvm_ty(self.backend.program, target, &self.subst)?;
+                let result = self.temp();
+                if source.is_integer() && target.is_integer() {
+                    let source_bits = int_bits(source)?;
+                    let target_bits = int_bits(target)?;
+                    if source_bits < target_bits {
+                        let instruction = if source.is_signed() { "sext" } else { "zext" };
+                        self.emit(&format!(
+                            "{result} = {instruction} {source_llvm} {} to {target_llvm}",
+                            value.repr
+                        ));
+                    } else if source_bits > target_bits {
+                        self.emit(&format!(
+                            "{result} = trunc {source_llvm} {} to {target_llvm}",
+                            value.repr
+                        ));
+                    } else {
+                        self.emit(&format!(
+                            "{result} = bitcast {source_llvm} {} to {target_llvm}",
+                            value.repr
+                        ));
+                    }
+                } else if source.is_integer() && target.is_float() {
+                    let instruction = if source.is_signed() {
+                        "sitofp"
+                    } else {
+                        "uitofp"
+                    };
+                    self.emit(&format!(
+                        "{result} = {instruction} {source_llvm} {} to {target_llvm}",
+                        value.repr
+                    ));
+                } else if source.is_float() && target.is_integer() {
+                    let instruction = if target.is_signed() {
+                        "fptosi"
+                    } else {
+                        "fptoui"
+                    };
+                    self.emit(&format!(
+                        "{result} = {instruction} {source_llvm} {} to {target_llvm}",
+                        value.repr
+                    ));
+                } else if source == &Ty::F32 && target == &Ty::F64 {
+                    self.emit(&format!("{result} = fpext float {} to double", value.repr));
+                } else if source == &Ty::F64 && target == &Ty::F32 {
+                    self.emit(&format!(
+                        "{result} = fptrunc double {} to float",
+                        value.repr
+                    ));
+                } else {
+                    return Err(format!("unsupported numeric cast `{source}` to `{target}`"));
+                }
+                Ok(Value {
+                    repr: result,
+                    ty: target.clone(),
+                })
+            }
+            _ => Ok(Value {
+                repr: value.repr,
+                ty: target,
+            }),
+        }
+    }
+
+    fn gen_closure(
+        &mut self,
+        function: &FunctionId,
+        captures: &[HirCaptureInit],
+        ty: &Ty,
+    ) -> Result<Value, String> {
+        let capture_types = captures
+            .iter()
+            .map(|capture| capture.source.ty.clone())
+            .collect::<Vec<_>>();
+        let env_ty = layout::closure_env_ty(self.backend.program, &capture_types)?;
+        let env_layout = {
+            let mut offset = 0u64;
+            let mut align = 1u64;
+            for ty in &capture_types {
+                let field = layout::layout(self.backend.program, ty, &self.subst, 0)?;
+                align = align.max(field.align);
+                offset = align_up(offset, field.align) + field.size;
+            }
+            align_up(offset, align).max(1)
+        };
+        let env = self.temp();
+        self.emit(&format!("{env} = call ptr @saq_alloc(i64 {env_layout})"));
+        for (index, capture) in captures.iter().enumerate() {
+            let value = self.gen_expr(&capture.source)?;
+            let field_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+            let ptr = self.temp();
+            self.emit(&format!(
+                "{ptr} = getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {index}"
+            ));
+            self.emit(&format!("store {field_ty} {}, ptr {ptr}", value.repr));
+        }
+        let symbol = self.backend.ensure_function(function, &[], &[])?;
+        let first = self.temp();
+        let second = self.temp();
+        self.emit(&format!(
+            "{first} = insertvalue {{ ptr, ptr }} undef, ptr @{symbol}, 0"
+        ));
+        self.emit(&format!(
+            "{second} = insertvalue {{ ptr, ptr }} {first}, ptr {env}, 1"
+        ));
+        Ok(Value {
+            repr: second,
+            ty: ty.clone(),
+        })
+    }
+
+    fn gen_call(
+        &mut self,
+        target: &CallTarget,
+        args: &[HirExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        match target {
+            CallTarget::Intrinsic(intrinsic) => self.gen_intrinsic(*intrinsic, args, result_ty),
+            CallTarget::Function {
+                id,
+                type_args,
+                const_args,
+            } => {
+                let symbol = self.backend.ensure_function(id, type_args, const_args)?;
+                let mut values = Vec::new();
+                for arg in args {
+                    values.push(self.gen_expr(arg)?);
+                }
+                let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+                let params = self
+                    .backend
+                    .program
+                    .functions
+                    .get(id)
+                    .map(|function| {
+                        function
+                            .params
+                            .iter()
+                            .map(|param| {
+                                layout::llvm_ty(
+                                    self.backend.program,
+                                    &param.ty.substitute(&subst_from_args(
+                                        &function.generics,
+                                        type_args,
+                                        const_args,
+                                    )),
+                                    &self.subst,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let call_args = values
+                    .iter()
+                    .zip(params.iter())
+                    .map(|(value, ty)| format!("{ty} {}", value.repr))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if llvm_ret == "void" {
+                    self.emit(&format!("call void @{symbol}({call_args})"));
+                    Ok(Value::void())
+                } else {
+                    let name = self.temp();
+                    self.emit(&format!("{name} = call {llvm_ret} @{symbol}({call_args})"));
+                    Ok(Value {
+                        repr: name,
+                        ty: result_ty.clone(),
+                    })
+                }
+            }
+            CallTarget::TraitMethod {
+                trait_id,
+                method,
+                self_ty,
+            } => {
+                let trait_def = self
+                    .backend
+                    .program
+                    .traits
+                    .get(trait_id)
+                    .ok_or_else(|| format!("unknown trait `{trait_id}`"))?;
+                let method_def = trait_def
+                    .methods
+                    .get(*method)
+                    .ok_or_else(|| "unknown trait method".to_string())?;
+                let (implementation, subst) = self
+                    .backend
+                    .program
+                    .find_impl(trait_id, self_ty)
+                    .ok_or_else(|| format!("no impl of `{trait_id}` for `{self_ty}`"))?;
+                let function_id = implementation
+                    .methods
+                    .get(&method_def.name)
+                    .ok_or_else(|| format!("missing method `{}`", method_def.name))?;
+                let type_args = implementation
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .map(|generic| subst.types.get(&generic.name).cloned().unwrap_or(Ty::Error))
+                    .collect::<Vec<_>>();
+                let symbol = self.backend.ensure_function(function_id, &type_args, &[])?;
+                let mut values = Vec::new();
+                for arg in args {
+                    values.push(self.gen_expr(arg)?);
+                }
+                let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+                let call_args = values
+                    .iter()
+                    .map(|value| {
+                        let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                        Ok(format!("{ty} {}", value.repr))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+                    .join(", ");
+                if llvm_ret == "void" {
+                    self.emit(&format!("call void @{symbol}({call_args})"));
+                    Ok(Value::void())
+                } else {
+                    let name = self.temp();
+                    self.emit(&format!("{name} = call {llvm_ret} @{symbol}({call_args})"));
+                    Ok(Value {
+                        repr: name,
+                        ty: result_ty.clone(),
+                    })
+                }
+            }
+            CallTarget::Dynamic { trait_id, method } => {
+                let receiver = args
+                    .first()
+                    .ok_or_else(|| "dynamic call has no receiver".to_string())?;
+                let receiver_value = self.gen_expr(receiver)?;
+                let receiver_ty = receiver_value.ty.clone();
+                let Ty::Dyn(traits) = receiver_ty else {
+                    return Err("dynamic receiver is not `dyn`".into());
+                };
+                let data = self.temp();
+                let vtable = self.temp();
+                self.emit(&format!(
+                    "{data} = extractvalue {{ ptr, ptr }} {}, 0",
+                    receiver_value.repr
+                ));
+                self.emit(&format!(
+                    "{vtable} = extractvalue {{ ptr, ptr }} {}, 1",
+                    receiver_value.repr
+                ));
+                let offset = vtable_offset(self.backend.program, &traits, trait_id, *method)?;
+                let slot = self.temp();
+                self.emit(&format!(
+                    "{slot} = getelementptr inbounds [{} x ptr], ptr {vtable}, i64 0, i64 {offset}",
+                    vtable_size(self.backend.program, &traits)?
+                ));
+                let function = self.temp();
+                self.emit(&format!("{function} = load ptr, ptr {slot}"));
+                let mut values = Vec::new();
+                for arg in args.iter().skip(1) {
+                    values.push(self.gen_expr(arg)?);
+                }
+                let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+                let mut call_args = vec![format!("ptr {data}")];
+                for value in &values {
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    call_args.push(format!("{ty} {}", value.repr));
+                }
+                if llvm_ret == "void" {
+                    self.emit(&format!("call void {function}({})", call_args.join(", ")));
+                    Ok(Value::void())
+                } else {
+                    let name = self.temp();
+                    self.emit(&format!(
+                        "{name} = call {llvm_ret} {function}({})",
+                        call_args.join(", ")
+                    ));
+                    Ok(Value {
+                        repr: name,
+                        ty: result_ty.clone(),
+                    })
+                }
+            }
+            CallTarget::ClosureValue(callee) => {
+                let callee = self.gen_expr(callee)?;
+                let function = self.temp();
+                let env = self.temp();
+                self.emit(&format!(
+                    "{function} = extractvalue {{ ptr, ptr }} {}, 0",
+                    callee.repr
+                ));
+                self.emit(&format!(
+                    "{env} = extractvalue {{ ptr, ptr }} {}, 1",
+                    callee.repr
+                ));
+                let mut call_args = vec![format!("ptr {env}")];
+                for arg in args {
+                    let value = self.gen_expr(arg)?;
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    call_args.push(format!("{ty} {}", value.repr));
+                }
+                let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+                if llvm_ret == "void" {
+                    self.emit(&format!("call void {function}({})", call_args.join(", ")));
+                    Ok(Value::void())
+                } else {
+                    let name = self.temp();
+                    self.emit(&format!(
+                        "{name} = call {llvm_ret} {function}({})",
+                        call_args.join(", ")
+                    ));
+                    Ok(Value {
+                        repr: name,
+                        ty: result_ty.clone(),
+                    })
+                }
+            }
+            CallTarget::FnValue(callee) => {
+                let callee = self.gen_expr(callee)?;
+                let function = callee.repr;
+                let mut call_args = Vec::new();
+                for arg in args {
+                    let value = self.gen_expr(arg)?;
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    call_args.push(format!("{ty} {}", value.repr));
+                }
+                let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+                if llvm_ret == "void" {
+                    self.emit(&format!("call void {function}({})", call_args.join(", ")));
+                    Ok(Value::void())
+                } else {
+                    let name = self.temp();
+                    self.emit(&format!(
+                        "{name} = call {llvm_ret} {function}({})",
+                        call_args.join(", ")
+                    ));
+                    Ok(Value {
+                        repr: name,
+                        ty: result_ty.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    fn gen_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic,
+        args: &[HirExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        match intrinsic {
+            Intrinsic::Print | Intrinsic::Println => {
+                let value = self.gen_expr(&args[0])?;
+                self.print_value(&value)?;
+                if intrinsic == Intrinsic::Println {
+                    self.emit("call void @saq_print_newline()");
+                }
+                Ok(Value::void())
+            }
+            Intrinsic::Panic => {
+                let value = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&value)?;
+                self.emit(&format!("call void @saq_panic(ptr {ptr}, i64 {len})"));
+                self.emit("unreachable");
+                self.terminated = true;
+                Ok(Value::void())
+            }
+            Intrinsic::Exit => {
+                let value = self.gen_expr(&args[0])?;
+                let code = self.coerce_to_i64(&value)?;
+                let truncated = self.temp();
+                self.emit(&format!("{truncated} = trunc i64 {code} to i32"));
+                self.emit(&format!("call void @exit(i32 {truncated})"));
+                self.emit("unreachable");
+                self.terminated = true;
+                Ok(Value::void())
+            }
+            Intrinsic::Assert => {
+                let value = self.gen_expr(&args[0])?;
+                let cond = self.to_i1(&value)?;
+                let pass = self.new_label("assert.ok");
+                let fail = self.new_label("assert.fail");
+                self.cond_br(&cond, &pass, &fail);
+                self.label(&fail);
+                self.call_panic_runtime("saq_assert_fail", "assertion failed")?;
+                self.label(&pass);
+                Ok(Value::void())
+            }
+            Intrinsic::Alloc => {
+                let element = match result_ty {
+                    Ty::Ptr(inner) => (**inner).clone(),
+                    _ => Ty::U8,
+                };
+                let layout = layout::layout(self.backend.program, &element, &self.subst, 0)?;
+                let name = self.temp();
+                self.emit(&format!(
+                    "{name} = call ptr @saq_alloc(i64 {})",
+                    layout.size.max(1)
+                ));
+                Ok(Value {
+                    repr: name,
+                    ty: result_ty.clone(),
+                })
+            }
+            Intrinsic::Free => {
+                let value = self.gen_expr(&args[0])?;
+                self.emit(&format!("call void @saq_free(ptr {})", value.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::SizeOf => Err("`size_of` is lowered as a HIR node".into()),
+            Intrinsic::Len => {
+                let value = self.gen_expr(&args[0])?;
+                match &value.ty {
+                    Ty::Array(_, ArraySize::Const(len)) => Ok(Value {
+                        repr: format!("{len}"),
+                        ty: Ty::Usize,
+                    }),
+                    Ty::Slice(_) | Ty::String => {
+                        let len = self.temp();
+                        self.emit(&format!(
+                            "{len} = extractvalue {{ ptr, i64 }} {}, 1",
+                            value.repr
+                        ));
+                        Ok(Value {
+                            repr: len,
+                            ty: Ty::Usize,
+                        })
+                    }
+                    _ => Err(format!("`len` is not defined for `{}`", value.ty)),
+                }
+            }
+            Intrinsic::StringEq => {
+                let left = self.gen_expr(&args[0])?;
+                let right = self.gen_expr(&args[1])?;
+                let (left_ptr, left_len) = self.string_parts(&left)?;
+                let (right_ptr, right_len) = self.string_parts(&right)?;
+                let eq = self.temp();
+                self.emit(&format!(
+                    "{eq} = call i32 @saq_str_eq(ptr {left_ptr}, i64 {left_len}, ptr {right_ptr}, i64 {right_len})"
+                ));
+                let result = self.temp();
+                self.emit(&format!("{result} = icmp ne i32 {eq}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                Ok(Value {
+                    repr: extended,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::Sqrt | Intrinsic::Floor | Intrinsic::Ceil | Intrinsic::Abs => {
+                let value = self.gen_expr(&args[0])?;
+                let ty = value.ty.clone();
+                let llvm_ty = layout::llvm_ty(self.backend.program, &ty, &self.subst)?;
+                let name = self.temp();
+                let intrinsic_name = match (intrinsic, ty.is_float()) {
+                    (Intrinsic::Sqrt, true) => "llvm.sqrt",
+                    (Intrinsic::Floor, true) => "llvm.floor",
+                    (Intrinsic::Ceil, true) => "llvm.ceil",
+                    (Intrinsic::Abs, true) => "llvm.fabs",
+                    (Intrinsic::Abs, false) => {
+                        let negative = self.temp();
+                        self.emit(&format!(
+                            "{negative} = icmp slt {llvm_ty} {}, 0",
+                            value.repr
+                        ));
+                        let negated = self.temp();
+                        self.emit(&format!("{negated} = sub {llvm_ty} 0, {}", value.repr));
+                        let result = self.temp();
+                        self.emit(&format!(
+                            "{result} = select i1 {negative}, {llvm_ty} {negated}, {llvm_ty} {}",
+                            value.repr
+                        ));
+                        return Ok(Value { repr: result, ty });
+                    }
+                    _ => return Err(format!("intrinsic {intrinsic:?} is not numeric")),
+                };
+                self.emit(&format!(
+                    "{name} = call {llvm_ty} @{intrinsic_name}.{}({llvm_ty} {})",
+                    if ty == Ty::F32 { "f32" } else { "f64" },
+                    value.repr
+                ));
+                Ok(Value { repr: name, ty })
+            }
+            Intrinsic::TaskCancel => {
+                let value = self.gen_expr(&args[0])?;
+                self.emit(&format!("call void @saq_task_cancel(ptr {})", value.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::Min | Intrinsic::Max => {
+                let left = self.gen_expr(&args[0])?;
+                let right = self.gen_expr(&args[1])?;
+                let ty = left.ty.clone();
+                let llvm_ty = layout::llvm_ty(self.backend.program, &ty, &self.subst)?;
+                let predicate = if ty.is_float() {
+                    if intrinsic == Intrinsic::Min {
+                        "olt"
+                    } else {
+                        "ogt"
+                    }
+                } else if ty.is_signed() {
+                    if intrinsic == Intrinsic::Min {
+                        "slt"
+                    } else {
+                        "sgt"
+                    }
+                } else {
+                    if intrinsic == Intrinsic::Min {
+                        "ult"
+                    } else {
+                        "ugt"
+                    }
+                };
+                let cmp = self.temp();
+                if ty.is_float() {
+                    self.emit(&format!(
+                        "{cmp} = fcmp {predicate} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                } else {
+                    self.emit(&format!(
+                        "{cmp} = icmp {predicate} {llvm_ty} {}, {}",
+                        left.repr, right.repr
+                    ));
+                }
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = select i1 {cmp}, {llvm_ty} {}, {llvm_ty} {}",
+                    left.repr, right.repr
+                ));
+                Ok(Value { repr: result, ty })
+            }
+        }
+    }
+
+    fn string_parts(&mut self, value: &Value) -> Result<(String, String), String> {
+        if !matches!(value.ty, Ty::String) {
+            return Err(format!("expected string, found `{}`", value.ty));
+        }
+        let ptr = self.temp();
+        let len = self.temp();
+        self.emit(&format!(
+            "{ptr} = extractvalue {{ ptr, i64 }} {}, 0",
+            value.repr
+        ));
+        self.emit(&format!(
+            "{len} = extractvalue {{ ptr, i64 }} {}, 1",
+            value.repr
+        ));
+        Ok((ptr, len))
+    }
+
+    fn print_value(&mut self, value: &Value) -> Result<(), String> {
+        match &value.ty {
+            Ty::String => {
+                let (ptr, len) = self.string_parts(value)?;
+                self.emit(&format!("call void @saq_print_str(ptr {ptr}, i64 {len})"));
+            }
+            Ty::Bool => {
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i8 {} to i64", value.repr));
+                self.emit(&format!("call void @saq_print_bool(i64 {extended})"));
+            }
+            Ty::I64 | Ty::U64 | Ty::Usize => {
+                let runtime = if matches!(value.ty, Ty::I64) {
+                    "saq_print_i64"
+                } else {
+                    "saq_print_u64"
+                };
+                self.emit(&format!("call void @{runtime}(i64 {})", value.repr));
+            }
+            Ty::I8 | Ty::I16 | Ty::I32 => {
+                let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                let extended = self.temp();
+                self.emit(&format!(
+                    "{extended} = sext {llvm_ty} {} to i64",
+                    value.repr
+                ));
+                self.emit(&format!("call void @saq_print_i64(i64 {extended})"));
+            }
+            Ty::U8 | Ty::U16 | Ty::U32 => {
+                let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                let extended = self.temp();
+                self.emit(&format!(
+                    "{extended} = zext {llvm_ty} {} to i64",
+                    value.repr
+                ));
+                self.emit(&format!("call void @saq_print_u64(i64 {extended})"));
+            }
+            Ty::F32 => {
+                let extended = self.temp();
+                self.emit(&format!(
+                    "{extended} = fpext float {} to double",
+                    value.repr
+                ));
+                self.emit(&format!("call void @saq_print_f64(double {extended})"));
+            }
+            Ty::F64 => {
+                self.emit(&format!("call void @saq_print_f64(double {})", value.repr));
+            }
+            Ty::Char => {
+                self.emit(&format!("call void @saq_print_char(i32 {})", value.repr));
+            }
+            other => return Err(format!("cannot print `{other}`")),
+        }
+        Ok(())
+    }
+}
+
+fn patterns_bind(pattern: &HirPattern) -> bool {
+    match &pattern.kind {
+        HirPatternKind::Binding { .. } => true,
+        HirPatternKind::Enum { payload, .. } => payload.iter().any(patterns_bind),
+        HirPatternKind::Or(alternatives) => alternatives.iter().any(patterns_bind),
+        _ => false,
+    }
+}
+
+fn vtable_size(program: &HirProgram, traits: &[String]) -> Result<usize, String> {
+    let mut size = 0usize;
+    for trait_id in traits {
+        size += program
+            .traits
+            .get(trait_id)
+            .ok_or_else(|| format!("unknown trait `{trait_id}`"))?
+            .methods
+            .len();
+    }
+    Ok(size.max(1))
+}
+
+fn vtable_offset(
+    program: &HirProgram,
+    traits: &[String],
+    trait_id: &str,
+    method: usize,
+) -> Result<usize, String> {
+    let mut offset = 0usize;
+    for id in traits {
+        let definition = program
+            .traits
+            .get(id)
+            .ok_or_else(|| format!("unknown trait `{id}`"))?;
+        if id == trait_id {
+            return Ok(offset + method);
+        }
+        offset += definition.methods.len();
+    }
+    Err(format!(
+        "trait `{trait_id}` is not part of the trait object"
+    ))
+}
+
+fn assign_binary(op: saq_ast::AssignOp) -> saq_ast::BinaryOp {
+    use saq_ast::AssignOp::*;
+    match op {
+        Add => saq_ast::BinaryOp::Add,
+        Sub => saq_ast::BinaryOp::Sub,
+        Mul => saq_ast::BinaryOp::Mul,
+        Div => saq_ast::BinaryOp::Div,
+        Rem => saq_ast::BinaryOp::Rem,
+        BitAnd => saq_ast::BinaryOp::BitAnd,
+        BitOr => saq_ast::BinaryOp::BitOr,
+        BitXor => saq_ast::BinaryOp::BitXor,
+        Shl => saq_ast::BinaryOp::Shl,
+        Shr => saq_ast::BinaryOp::Shr,
+        Assign => saq_ast::BinaryOp::Add,
+    }
+}
+
+fn subst_from_args(generics: &[GenericInfo], types: &[Ty], consts: &[u64]) -> Subst {
+    let mut subst = Subst::default();
+    let mut type_index = 0;
+    let mut const_index = 0;
+    for generic in generics {
+        match generic.kind {
+            GenericKind::Type => {
+                if let Some(ty) = types.get(type_index) {
+                    subst.types.insert(generic.name.clone(), ty.clone());
+                }
+                type_index += 1;
+            }
+            GenericKind::Const(_) => {
+                if let Some(value) = consts.get(const_index) {
+                    subst.consts.insert(generic.name.clone(), *value);
+                }
+                const_index += 1;
+            }
+            GenericKind::Lifetime => {}
+        }
+    }
+    subst
+}
+
+fn llvm_int_ty(ty: &Ty) -> Result<String, String> {
+    Ok(match ty {
+        Ty::Bool | Ty::I8 | Ty::U8 => "i8".into(),
+        Ty::I16 | Ty::U16 => "i16".into(),
+        Ty::I32 | Ty::U32 | Ty::Char => "i32".into(),
+        Ty::I64 | Ty::U64 | Ty::Usize => "i64".into(),
+        Ty::Error => return Err("type error".into()),
+        other => return Err(format!("`{other}` is not an integer")),
+    })
+}
+
+fn int_bits(ty: &Ty) -> Result<u32, String> {
+    Ok(match ty {
+        Ty::Bool | Ty::I8 | Ty::U8 => 8,
+        Ty::I16 | Ty::U16 => 16,
+        Ty::I32 | Ty::U32 | Ty::Char => 32,
+        Ty::I64 | Ty::U64 | Ty::Usize => 64,
+        other => return Err(format!("`{other}` is not an integer")),
+    })
+}
+
+fn int_constant(value: u128, ty: &Ty) -> Result<String, String> {
+    match ty {
+        Ty::Bool => Ok(if value != 0 { "1".into() } else { "0".into() }),
+        Ty::I8 | Ty::U8 => Ok(format!("{}", value as u8)),
+        Ty::I16 | Ty::U16 => Ok(format!("{}", value as u16)),
+        Ty::I32 | Ty::U32 | Ty::Char => Ok(format!("{}", value as u32)),
+        Ty::I64 | Ty::U64 | Ty::Usize => Ok(format!("{}", value as u64)),
+        Ty::Error => Err("type error".into()),
+        other => Err(format!("`{other}` is not an integer type")),
+    }
+}
+
+fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
+    match ty {
+        Ty::F32 => Ok(format!("{:.9e}", value as f32)),
+        Ty::F64 => Ok(format!("{:.17e}", value)),
+        other => Err(format!("`{other}` is not a float type")),
+    }
+}
