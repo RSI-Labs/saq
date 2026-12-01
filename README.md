@@ -21,7 +21,7 @@ cargo build --workspace
 | 数据结构 | struct、tagged-union enum（unit/tuple/struct payload）、const、type alias、struct invariant |
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
-| 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
+| 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、default methods、associated types、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
 | 安全 | move/borrow 检查（NLL 风格最后使用）、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
@@ -58,7 +58,7 @@ executable
 
 - **LLVM 后端输出 textual LLVM IR，再由 clang 汇编/链接。** 这样不绑定某个 LLVM shared library 版本，同时仍使用 LLVM 的优化、寄存器分配、目标文件和链接器。每个模块生成的 LLVM IR 可以独立编译成 `.o`。
 - **Hybrid 泛型 ABI。** 模块内调用继续按具体类型/const 参数单态化；跨模块且落在安全子集内的泛型函数使用稳定 `saq_erased_<hash>(dict, ret, args...)` 入口，dictionary 携带 `size/align` 和 trait 方法指针，公共 ABI 不暴露实例布局。其他情况回退到 `linkonce_odr` 单态化。
-- **静态 + 动态 trait。** 静态调用直接解析到 impl；`dyn Trait` 使用 `{ data_ptr, vtable_ptr }`，vtable 是稳定顺序的 `[N x ptr]`。
+- **静态 + 动态 trait。** 静态调用直接解析到 impl；`dyn Trait` 使用 `{ data_ptr, vtable_ptr }`，vtable 是稳定顺序的 `[N x ptr]`。trait default methods 会在每个 impl 中物化为具体函数，占用正常 vtable slot；associated types 通过 `Self.Item` + impl 映射在静态调用和 default method 中替换。
 - **Async 使用 Opaque Task Handle + LLVM poll 状态机。** 每个 `async fn` lower 为 heap frame + `poll(task)`：entry 根据 state dispatch 到 resume label，await 在 child pending 时保存状态并返回 `PENDING`，`Task` 运行时以 `block_on` 驱动 waiting 链。公共 ABI 只暴露 `ptr` Task handle，不暴露 frame/state 布局。
 - **Closure 环境。** 闭包值是 `{ fn_ptr, env_ptr }`；显式捕获的变量复制或按引用存入 env，闭包函数通过隐藏 env 参数恢复捕获。
 - **诊断带稳定 code。** `P***` 解析、`S***` 名称/签名、`T***` 类型/effect/contract、`B***` 所有权、`E***` effect 策略。`saq check` 返回文件/行列和源码片段。
@@ -181,8 +181,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 37 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
-- 34 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
+- 39 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 37 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
@@ -229,7 +229,7 @@ draft/                  原始设计稿
 - `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
 - package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、mirror fallback、`saq.lock` 和 `saq vendor`，但还没有公共 hosted registry 服务或 mirror 自动发现。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
-- trait 不支持 inheritance/associated types/default methods/specialization。
+- trait 支持 default methods 和 associated types；generic bound 上的 `T.Item` projection、trait inheritance 与 specialization 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
 - 没有自动 drop glue/GC；ownership 负责值语义，`alloc/free` 是显式 raw 内存 API。

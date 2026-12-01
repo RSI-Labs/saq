@@ -64,7 +64,8 @@ distribution, not the local resolution/download/vendor path.
 - Automatic drop glue, smart pointers and general GC.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Trait inheritance, associated types, default methods, specialization.
+- Trait inheritance, specialization, and generic projections through bound
+  associated types.
 - Full NLL region solver and Polonius-style reborrows.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
@@ -74,8 +75,8 @@ distribution, not the local resolution/download/vendor path.
 ## Roadmap
 
 1. **Language completeness**: tuple-free surfaces are intentional; add
-   associated constants, trait default methods (optional), richer const eval,
-   `match` on references, and `?`-free error combinators.
+   associated constants, richer const eval, `match` on references, and `?`-free
+   error combinators.
 2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
    public hosted registry/mirror discovery, Windows.

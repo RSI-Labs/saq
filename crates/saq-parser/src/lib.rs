@@ -677,12 +677,17 @@ impl Parser {
         let (name, _) = self.parse_ident("trait name")?;
         let generics = self.parse_generic_params()?;
         self.expect(&TokenKind::LBrace, "`{` after trait name")?;
+        let mut associated_types = Vec::new();
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             self.skip_docs();
             let method_attrs = self.parse_attributes()?;
             let _method_vis = self.parse_visibility();
             let method_start = self.pos;
+            if self.eat(&TokenKind::Type) {
+                associated_types.push(self.parse_associated_type(method_start, true)?);
+                continue;
+            }
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             if !self.eat(&TokenKind::Fn) {
@@ -702,6 +707,7 @@ impl Parser {
             name,
             vis,
             generics,
+            associated_types,
             methods,
             attrs,
             span: self.span_since(start),
@@ -725,12 +731,17 @@ impl Parser {
         };
 
         self.expect(&TokenKind::LBrace, "`{` after impl header")?;
+        let mut associated_types = Vec::new();
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
             self.skip_docs();
             let method_attrs = self.parse_attributes()?;
             let method_vis = self.parse_visibility();
             let method_start = self.pos;
+            if self.eat(&TokenKind::Type) {
+                associated_types.push(self.parse_associated_type(method_start, false)?);
+                continue;
+            }
             let is_async = self.eat(&TokenKind::Async);
             let is_unsafe = self.eat(&TokenKind::Unsafe);
             if !self.eat(&TokenKind::Fn) {
@@ -750,8 +761,40 @@ impl Parser {
             trait_path,
             self_ty,
             generics,
+            associated_types,
             methods,
             attrs,
+            span: self.span_since(start),
+        })
+    }
+
+    fn parse_associated_type(
+        &mut self,
+        start: usize,
+        allow_default: bool,
+    ) -> PResult<AssociatedTypeDecl> {
+        let (name, _) = self.parse_ident("associated type name")?;
+        let mut bounds = Vec::new();
+        if self.eat(&TokenKind::Colon) {
+            loop {
+                bounds.push(self.parse_path()?);
+                if !self.eat(&TokenKind::Plus) {
+                    break;
+                }
+            }
+        }
+        let value = if self.eat(&TokenKind::Eq) {
+            Some(self.parse_type()?)
+        } else if allow_default {
+            None
+        } else {
+            return self.error("P020", "impl associated type needs `= Type`");
+        };
+        self.expect(&TokenKind::Semicolon, "`;` after associated type")?;
+        Ok(AssociatedTypeDecl {
+            name,
+            bounds,
+            value,
             span: self.span_since(start),
         })
     }
@@ -1406,9 +1449,16 @@ impl Parser {
         }
         if self.at(&TokenKind::SelfType) {
             self.bump();
+            let mut segments = vec!["Self".to_string()];
+            while matches!(self.peek().kind, TokenKind::Dot | TokenKind::ColonColon)
+                && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            {
+                self.bump();
+                segments.push(self.parse_ident("associated type name")?.0);
+            }
             return Ok(Type::new(
                 TypeKind::Named {
-                    path: Path::single("Self", self.span_since(start)),
+                    path: Path::new(segments, self.span_since(start)),
                     args: Vec::new(),
                 },
                 self.span_since(start),

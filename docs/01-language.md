@@ -118,6 +118,24 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
 - Const generics: `fn first<const N: usize>(values: [i64; N]) -> i64`.
 - Trait method calls can be written `Trait.method(receiver, ...)` or
   `receiver.method(...)`.
+- Trait methods may provide a default body. Missing impl methods are
+  materialized from the trait body for static and `dyn` dispatch.
+- Associated types:
+  ```saq
+  trait Source {
+      type Item;
+      fn get(self: &Self) -> Self.Item;
+      fn twice(self: &Self) -> Self.Item { return self.get(); }
+  }
+  impl Source for Number {
+      type Item = i64;
+      fn get(self: &Number) -> i64 { return self.value; }
+  }
+  ```
+  Associated types are resolved through the concrete impl for static calls and
+  default methods. Methods whose signatures contain unresolved associated
+  types are not available through `dyn Trait` yet; projections through a generic
+  bound (`T.Item`) are also future work.
 - Static generic bounds require a matching `impl`.
 - Dynamic dispatch is explicit:
 

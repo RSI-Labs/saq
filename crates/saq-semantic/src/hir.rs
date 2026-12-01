@@ -384,6 +384,7 @@ pub struct HirTrait {
     pub module: String,
     pub name: String,
     pub generics: Vec<GenericInfo>,
+    pub associated_types: BTreeMap<String, Vec<String>>,
     pub methods: Vec<HirTraitMethod>,
     pub span: Span,
 }
@@ -405,6 +406,7 @@ pub struct HirImpl {
     pub trait_id: Option<TraitId>,
     pub self_ty: Ty,
     pub generics: Vec<GenericInfo>,
+    pub associated_types: BTreeMap<String, Ty>,
     pub methods: BTreeMap<String, FunctionId>,
     pub module: String,
     pub span: Span,

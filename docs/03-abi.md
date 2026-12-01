@@ -99,6 +99,10 @@ attributes are parsed and retained; a future ABI pass can enforce layout policy.
 }
 ```
 
+Trait interface entries include associated type names/bounds. Default methods
+occupy ordinary trait method slots; the vtable points at the impl-specialized
+default body just like an explicit method.
+
 The dictionary field order is exactly `dictionary_layout`:
 
 - `size:T` / `align:T`: the concrete type layout used for copies;

@@ -1,0 +1,45 @@
+// expect: 10
+// expect: 20
+// expect: 30
+// expect: 20
+// expect: 40
+module test.trait_defaults;
+trait Named {
+    fn name(self: &Self) -> i64;
+    fn doubled(self: &Self) -> i64 {
+        return self.name() * 2;
+    }
+    fn quadrupled(self: &Self) -> i64 {
+        return self.doubled() * 2;
+    }
+}
+struct A { value: i64; }
+impl Named for A {
+    fn name(self: &A) -> i64 effect pure { return self.value; }
+}
+struct B { value: i64; }
+impl Named for B {
+    fn name(self: &B) -> i64 effect pure { return self.value; }
+    fn doubled(self: &B) -> i64 effect pure { return self.value * 3; }
+}
+struct Wrapper<T> { value: T; }
+impl<T: Named> Named for Wrapper<T> {
+    fn name(self: &Wrapper<T>) -> i64 effect pure { return self.value.name(); }
+}
+fn main() -> i64 {
+    let a = A { value: 10 };
+    let b = B { value: 10 };
+    let w = Wrapper<A> { value: A { value: 10 } };
+    print(a.name());
+    print("\n");
+    print(a.doubled());
+    print("\n");
+    print(b.doubled());
+    print("\n");
+    let d = cast<dyn Named>(&a);
+    print(d.doubled());
+    print("\n");
+    print(w.quadrupled());
+    print("\n");
+    return 0;
+}

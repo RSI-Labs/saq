@@ -33,8 +33,9 @@ and exit codes are declared in comments:
 ```
 
 Covered cases: arithmetic/control flow, structs/enums/match, enum struct
-variants, generics/trait bounds, generic const params, dynamic dispatch
-(single and multi-trait), contracts/old, async/cancellation, closures (by value
+variants, generics/trait bounds, generic const params, trait default methods,
+trait associated types, dynamic dispatch (single and multi-trait), contracts/old,
+async/cancellation, closures (by value
 and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
 a multi-feature integration program. Async cases include a real yield/resume
@@ -42,9 +43,12 @@ state machine, three sequential awaits, await in a `while` loop/`if`, cancellati
 before and after suspension, await of a cancelled task, nested await in binary/call/
 struct/array/short-circuit expressions, multiple awaits in one expression,
 await in `if`/`match`/`while` conditions, for-loop header/body suspension for
-range/array/slice/string loops, and async contract/`old(...)` awaits. There are
-36 `.saq` cases plus an `@test`-function file; `saq test .` reports 37 passing
-programs.
+range/array/slice/string loops, and async contract/`old(...)` awaits. Trait
+cases cover default methods calling overridden/default methods, default methods
+in generic impls, associated types in static/default calls, and `dyn` dispatch
+of a default method that does not depend on an unresolved associated type. There
+are 38 `.saq` cases plus an `@test`-function file; `saq test .` reports 39
+passing programs.
 
 ### 4. Error diagnostics
 
@@ -55,7 +59,8 @@ programs.
   of immutable value, dangling return;
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
-- generic inference failures, trait-bound failures;
+- generic inference failures, trait-bound failures, missing trait methods
+  (`S016`), missing/unknown associated types (`S043`/`S044`);
 - contract `result` misuse, await outside async, `?`, tuple rejection, missing
   module, break outside loop.
 
@@ -159,7 +164,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (36 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
+| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 39 native conformance programs + 37 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

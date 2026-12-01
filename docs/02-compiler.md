@@ -49,8 +49,15 @@ union-find-style table with occurs check.
 
 ### Bounds and traits
 
-- `HirTrait` stores method signatures with `Self` represented as `Param("Self")`.
-- `HirImpl` stores `trait_id`, self type, generics and method `FunctionId`s.
+- `HirTrait` stores method signatures with `Self` represented as `Param("Self")`
+  and associated-type names in `associated_types`.
+- `HirImpl` stores `trait_id`, self type, generics, associated-type mappings and
+  method `FunctionId`s.
+- Default trait methods are synthesized as concrete impl methods with the
+  concrete self type, so static lookup, vtable slot order, monomorphization and
+  effect checking use one code path.
+- `Self.Item` is represented as `Param("Self.Item")` in trait signatures and
+  substituted from the impl associated-type map before body checking/codegen.
 - Generic calls create fresh variables for type params, unify argument/return
   types, and require `find_impl` for each bound.
 - Dynamic dispatch creates a vtable in the backend; the method slot order is the

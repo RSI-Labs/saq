@@ -495,6 +495,20 @@ impl ProgramContext {
                     span: method.span,
                 });
             }
+            let associated_types = decl
+                .associated_types
+                .iter()
+                .map(|associated| {
+                    (
+                        associated.name.clone(),
+                        associated
+                            .bounds
+                            .iter()
+                            .map(|bound| bound.display())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
             self.hir.traits.insert(
                 id.clone(),
                 HirTrait {
@@ -502,6 +516,7 @@ impl ProgramContext {
                     module,
                     name: decl.name.clone(),
                     generics,
+                    associated_types,
                     methods,
                     span: decl.span,
                 },
@@ -663,6 +678,68 @@ impl ProgramContext {
                 decl.span,
             );
         }
+        let mut associated_types = BTreeMap::new();
+        for associated in &decl.associated_types {
+            let Some(value) = &associated.value else {
+                self.error(
+                    "S043",
+                    format!(
+                        "associated type `{}` in impl needs a concrete value",
+                        associated.name
+                    ),
+                    associated.span,
+                );
+                continue;
+            };
+            let ty = self.resolve_type_checked(module, value, &generic_names, Some(&self_ty));
+            associated_types.insert(associated.name.clone(), ty);
+        }
+        if let Some(trait_id) = &trait_id {
+            if let Some(trait_decl) = self.traits.get(trait_id).cloned() {
+                for associated in &trait_decl.associated_types {
+                    if !associated_types.contains_key(&associated.name) {
+                        if let Some(default) = &associated.value {
+                            let ty = self.resolve_type_checked(
+                                module,
+                                default,
+                                &generic_names,
+                                Some(&self_ty),
+                            );
+                            associated_types.insert(associated.name.clone(), ty);
+                            continue;
+                        }
+                    }
+                    if !associated_types.contains_key(&associated.name)
+                        && associated.value.is_none()
+                    {
+                        self.error(
+                            "S043",
+                            format!(
+                                "missing associated type `{}` for impl of trait `{}`",
+                                associated.name, trait_decl.name
+                            ),
+                            decl.span,
+                        );
+                    }
+                }
+                for name in associated_types.keys() {
+                    if !trait_decl
+                        .associated_types
+                        .iter()
+                        .any(|associated| &associated.name == name)
+                    {
+                        self.error(
+                            "S044",
+                            format!(
+                                "associated type `{name}` is not a member of trait `{}`",
+                                trait_decl.name
+                            ),
+                            decl.span,
+                        );
+                    }
+                }
+            }
+        }
         let mut methods = BTreeMap::new();
         let mut method_ids = Vec::new();
         for method in &decl.methods {
@@ -701,6 +778,36 @@ impl ProgramContext {
             }
             methods.insert(name, id);
         }
+        // Materialize trait default methods as concrete impl methods. This
+        // keeps static lookup, vtable slots and monomorphization identical to
+        // explicitly implemented methods.
+        if let Some(trait_id) = &trait_id {
+            if let Some(trait_decl) = self.traits.get(trait_id).cloned() {
+                for method in &trait_decl.methods {
+                    if method.body.is_none() || methods.contains_key(&method.name) {
+                        continue;
+                    }
+                    let id = format!(
+                        "{module}::impl{index}::{}::{}",
+                        impl_type_key(&self_ty),
+                        method.name
+                    );
+                    self.fn_entries.insert(
+                        id.clone(),
+                        FnEntry {
+                            id: id.clone(),
+                            module: module.to_string(),
+                            decl: method.clone(),
+                            impl_index: Some(index),
+                            self_ty: Some(self_ty.clone()),
+                            generics: generics.clone(),
+                            trait_id: Some(trait_id.clone()),
+                        },
+                    );
+                    methods.insert(method.name.clone(), id);
+                }
+            }
+        }
         let impl_key = format!("{module}::impl{index}");
         if let Some(trait_id) = &trait_id {
             if self.hir.impls.iter().any(|existing| {
@@ -730,6 +837,7 @@ impl ProgramContext {
             trait_id: trait_id.clone(),
             self_ty: self_ty.clone(),
             generics: generics.clone(),
+            associated_types: associated_types.clone(),
             methods: methods.clone(),
             module: module.to_string(),
             span: decl.span,
@@ -776,6 +884,18 @@ impl ProgramContext {
             self.fn_entries.insert(id.clone(), entry.clone());
             let old_id = id.clone();
             self.build_function_with_entry(&old_id, &entry, &impl_key);
+            let mut assoc_subst = Subst::default();
+            for (name, ty) in &associated_types {
+                assoc_subst.types.insert(format!("Self.{name}"), ty.clone());
+            }
+            if !assoc_subst.types.is_empty() {
+                if let Some(function) = self.hir.functions.get_mut(&id) {
+                    for param in &mut function.params {
+                        param.ty = param.ty.substitute(&assoc_subst);
+                    }
+                    function.ret = function.ret.substitute(&assoc_subst);
+                }
+            }
             let _ = name;
         }
     }
@@ -1031,6 +1151,16 @@ impl ProgramContext {
                 Ok(Ty::Dyn(ids))
             }
             TypeKind::Named { path, args } => {
+                if path.segments.len() == 2 && path.segments[0] == "Self" {
+                    if self_ty.is_none() {
+                        return Err(Diagnostic::error(
+                            "S023",
+                            "`Self` is only valid inside a trait impl",
+                        )
+                        .at(path.span));
+                    }
+                    return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
+                }
                 if path.segments.len() == 1 {
                     let name = path.last();
                     if name == "Self" {

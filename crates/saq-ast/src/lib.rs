@@ -197,10 +197,20 @@ pub enum VariantPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssociatedTypeDecl {
+    pub name: String,
+    pub bounds: Vec<Path>,
+    /// Trait-side default or impl-side concrete value.
+    pub value: Option<Type>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraitDecl {
     pub name: String,
     pub vis: Visibility,
     pub generics: Vec<GenericParam>,
+    pub associated_types: Vec<AssociatedTypeDecl>,
     pub methods: Vec<FnDecl>,
     pub attrs: Vec<Attribute>,
     pub span: Span,
@@ -212,6 +222,7 @@ pub struct ImplDecl {
     pub trait_path: Option<Path>,
     pub self_ty: Type,
     pub generics: Vec<GenericParam>,
+    pub associated_types: Vec<AssociatedTypeDecl>,
     pub methods: Vec<FnDecl>,
     pub attrs: Vec<Attribute>,
     pub span: Span,

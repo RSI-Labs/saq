@@ -54,6 +54,8 @@ pub struct InterfaceEnum {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceTrait {
     pub name: String,
+    #[serde(default)]
+    pub associated_types: Vec<(String, Vec<String>)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
 }
 
@@ -194,6 +196,11 @@ impl ModuleInterface {
             }
             traits.push(InterfaceTrait {
                 name: trait_def.name.clone(),
+                associated_types: trait_def
+                    .associated_types
+                    .iter()
+                    .map(|(name, bounds)| (name.clone(), bounds.clone()))
+                    .collect(),
                 methods: trait_def
                     .methods
                     .iter()

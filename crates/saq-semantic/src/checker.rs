@@ -2897,6 +2897,10 @@ impl<'a> FunctionChecker<'a> {
             return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
         }
 
+        if let ExprKind::Field { base, name } = &callee.kind {
+            let receiver = self.check_expr(base, None);
+            return self.check_method_call(receiver, name, args, expected, span);
+        }
         let callee_hir = self.check_expr(callee, None);
         self.check_value_call(callee_hir, args, expected, span)
     }
@@ -3388,10 +3392,10 @@ impl<'a> FunctionChecker<'a> {
             .map(|ty| ty.substitute(subst))
             .collect::<Vec<_>>();
         let ret = method.ret.substitute(subst);
-        if ret.contains_param() {
+        if ret.contains_param() || (is_dyn && params.iter().skip(1).any(Ty::contains_param)) {
             self.error(
                 "T093",
-                "trait methods returning `Self` are not supported by dynamic dispatch",
+                "trait methods using `Self` or associated types in their signature are not supported by dynamic dispatch",
                 span,
             );
         }
@@ -3716,6 +3720,7 @@ impl<'a> FunctionChecker<'a> {
                         trait_id: None,
                         self_ty: type_ty.clone(),
                         generics: Vec::new(),
+                        associated_types: BTreeMap::new(),
                         methods: BTreeMap::new(),
                         module: self.module().to_string(),
                         span,
@@ -4609,6 +4614,11 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
             subst
                 .types
                 .insert("Self".into(), implementation.self_ty.clone());
+            for (name, ty) in &implementation.associated_types {
+                subst
+                    .types
+                    .insert(format!("Self.{name}"), ty.substitute(&subst));
+            }
             for (index, (actual, expected)) in
                 function.params.iter().zip(&method.params).enumerate()
             {
