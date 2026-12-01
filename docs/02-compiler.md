@@ -199,9 +199,12 @@ left-to-right evaluation order and keeps live values out of LLVM SSA across a
 poll. Nested awaits in binary/call/struct/enum/array/index/if/match/while
 conditions and assignment values are supported.
 
-A mutable reference may not live across an await (`T126`). `await` in `for`
-headers/bodies, contract clauses and `old(...)` snapshots is still rejected with
-`T130`.
+`for` loop state (range index/end, array storage/pointer, slice/string pointer
+and length) is allocated in the async frame, so awaits are allowed in loop
+headers and bodies. Async `requires`/`ensures` clauses and `old(...)` snapshots
+are ANF-lowered like the body and may also suspend.
+
+A mutable reference may not live across an await (`T126`).
 
 ### Closures
 

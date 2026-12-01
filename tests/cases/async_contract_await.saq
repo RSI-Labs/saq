@@ -1,0 +1,25 @@
+// expect: 42
+module test.async_contract_await;
+async fn gate(value: bool) -> bool effect pure {
+    await yield_now();
+    return value;
+}
+async fn fetch(value: i64) -> i64 effect pure {
+    await yield_now();
+    return value;
+}
+async fn checked(value: i64) -> i64 effect pure
+    contract {
+        requires await gate(value > 0);
+        ensures await gate(result == value);
+        ensures old(await fetch(value)) == result;
+    }
+{
+    await yield_now();
+    return value;
+}
+async fn main() -> i64 {
+    print(await checked(42));
+    print("\n");
+    return 0;
+}

@@ -418,22 +418,16 @@ impl<'a> FunctionChecker<'a> {
                 path.clone(),
                 &mut self.ctx.diagnostics,
             );
-            for contract_expr in requires.iter().chain(ensures.iter()) {
-                if crate::async_lower::contains_await(contract_expr) {
-                    self.error(
-                        "T130",
-                        "`await` is not supported in an async contract clause yet",
-                        contract_expr.span,
-                    );
-                }
-            }
             let mut next_local = self.next_local;
-            body_hir = crate::async_lower::lower_async_body(
-                body_hir,
-                &mut next_local,
-                path,
-                &mut self.ctx.diagnostics,
-            );
+            body_hir = crate::async_lower::lower_async_body(body_hir, &mut next_local);
+            requires = requires
+                .into_iter()
+                .map(|expr| crate::async_lower::lower_async_contract_expr(expr, &mut next_local))
+                .collect();
+            ensures = ensures
+                .into_iter()
+                .map(|expr| crate::async_lower::lower_async_contract_expr(expr, &mut next_local))
+                .collect();
             self.next_local = next_local;
         }
         if !matches!(self.resolve_ty(&ret), Ty::Void)

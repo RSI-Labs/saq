@@ -174,7 +174,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 35 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 37 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 34 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor、4 线程并发构建、server-backed remote cache、remote worker 执行循环、denied effect policy；
@@ -190,8 +190,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 96 passed, 1 ignored
-./target/debug/saq test .                    # 35 passed
+cargo test --workspace -- --test-threads=1   # 97 passed, 1 ignored
+./target/debug/saq test .                    # 37 passed
 ```
 
 ## 7. 目录
@@ -218,7 +218,8 @@ draft/                  原始设计稿
 
 本 v0.1 明确保留的边界：
 
-- `await` 支持嵌套在二元表达式、函数调用参数、struct/enum/array 字面量、`if`/`match`/循环条件与短路表达式中；codegen 前会做 ANF lowering，把跨 await 的临时值放入 async frame。`for` header/body 和 async contract 子句中的 await 仍报 `T130`。
+- `await` 支持嵌套在二元表达式、函数调用参数、struct/enum/array 字面量、`if`/`match`/循环条件与短路表达式中；codegen 前会做 ANF lowering，把跨 await 的临时值放入 async frame。
+- `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
 - package 依赖支持 path 与 HTTP registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、`saq.lock` 和 `saq vendor`，但还没有公共中心化 registry 服务、TLS/auth 或镜像协议。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
 - trait 不支持 inheritance/associated types/default methods/specialization。

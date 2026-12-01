@@ -59,7 +59,6 @@ publishing policy, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
-- Await in `for` iterables/bodies, contract clauses and `old(...)` snapshots (`T130`).
 - Automatic drop glue, smart pointers and general GC.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
@@ -75,8 +74,7 @@ publishing policy, not the local resolution/download/vendor path.
 1. **Language completeness**: tuple-free surfaces are intentional; add
    associated constants, trait default methods (optional), richer const eval,
    `match` on references, and `?`-free error combinators.
-2. **Backend**: await lowering for `for` loop state, bitcode/LTO, drop glue;
-   improve vtable deduplication.
+2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
 3. **Build**: function-granular object splitting, multi-host scheduler policy,
    TLS/auth, hosted registry/mirrors, Windows.
 4. **Tooling**: LSP diagnostics/completion/definition, formatter, docs,

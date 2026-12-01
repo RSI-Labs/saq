@@ -1,0 +1,50 @@
+// expect: 6
+// expect: 60
+// expect: 15
+// expect: abc
+// expect: 22
+module test.async_for_await;
+async fn value(n: i64) -> i64 effect pure {
+    await yield_now();
+    return n;
+}
+async fn make_array() -> [i64; 3] effect pure {
+    await yield_now();
+    return [10, 20, 30];
+}
+async fn main() -> i64 {
+    let mut range_total: i64 = 0;
+    for i in await value(1)..await value(4) {
+        range_total += await value(i);
+    }
+    print(range_total);
+    print("\n");
+    let mut array_total: i64 = 0;
+    for item in await make_array() {
+        array_total += await value(item);
+    }
+    print(array_total);
+    print("\n");
+    let source: [i64; 3] = [4, 5, 6];
+    let slice = cast<[]i64>(&source);
+    let mut slice_total: i64 = 0;
+    for item in slice {
+        slice_total += await value(item);
+    }
+    print(slice_total);
+    print("\n");
+    for c in "abc" {
+        print(c);
+        await yield_now();
+    }
+    print("\n");
+    let mut nested: i64 = 0;
+    for i in 0i64..2i64 {
+        for j in 0i64..2i64 {
+            nested += await value(i * 10 + j);
+        }
+    }
+    print(nested);
+    print("\n");
+    return 0;
+}

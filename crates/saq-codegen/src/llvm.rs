@@ -900,11 +900,17 @@ struct ErasedInfo {
     return_is_generic: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ForFrameInfo {
+    slots: BTreeMap<String, usize>,
+}
+
 #[derive(Clone, Debug)]
 struct AsyncFrameInfo {
     frame_ty: String,
     local_indices: BTreeMap<LocalId, usize>,
     local_types: BTreeMap<LocalId, Ty>,
+    for_indices: BTreeMap<usize, ForFrameInfo>,
     old_indices: BTreeMap<usize, usize>,
     ret_index: usize,
     result_size: u64,
@@ -922,8 +928,18 @@ fn build_async_frame(
     for capture in &function.captures {
         locals.insert(capture.slot, capture.ty.clone());
     }
+    let mut for_specs = BTreeMap::new();
     if let Some(body) = &function.body {
         collect_async_block_locals(body, &mut locals);
+        collect_for_specs_block(body, &mut for_specs);
+    }
+    for expr in function
+        .contract
+        .requires
+        .iter()
+        .chain(function.contract.ensures.iter())
+    {
+        collect_async_expr_locals(expr, &mut locals);
     }
     let ret_llvm = if matches!(function.ret, Ty::Void) {
         "i8".to_string()
@@ -940,6 +956,38 @@ fn build_async_frame(
         } else {
             layout::llvm_ty(program, ty, subst)?
         });
+    }
+    let mut for_indices = BTreeMap::new();
+    for (key, spec) in for_specs {
+        let mut slots = BTreeMap::new();
+        let mut entries: Vec<(&str, String)> = Vec::new();
+        match spec.kind {
+            ForKind::Range { .. } => {
+                let element_ty = match &spec.iter_ty {
+                    Ty::Range(element) => (**element).clone(),
+                    _ => spec.element_ty.clone(),
+                };
+                let element = layout::llvm_ty(program, &element_ty, subst)?;
+                entries.push(("index", element.clone()));
+                entries.push(("end", element));
+            }
+            ForKind::Array => {
+                entries.push(("value", layout::llvm_ty(program, &spec.iter_ty, subst)?));
+                entries.push(("pointer", "ptr".into()));
+                entries.push(("index", "i64".into()));
+            }
+            ForKind::Slice | ForKind::String => {
+                entries.push(("pointer", "ptr".into()));
+                entries.push(("len", "i64".into()));
+                entries.push(("index", "i64".into()));
+            }
+        }
+        for (name, ty) in entries {
+            let index = fields.len();
+            fields.push(ty);
+            slots.insert(name.to_string(), index);
+        }
+        for_indices.insert(key, ForFrameInfo { slots });
     }
     let mut old_indices = BTreeMap::new();
     let mut old_values = BTreeMap::new();
@@ -964,6 +1012,7 @@ fn build_async_frame(
         frame_ty: format!("{{ {} }}", fields.join(", ")),
         local_indices,
         local_types: locals,
+        for_indices,
         old_indices,
         ret_index,
         result_size,
@@ -1045,6 +1094,146 @@ fn collect_old_types_in_block(block: &HirBlock, out: &mut BTreeMap<usize, Ty>) {
     }
     if let Some(tail) = &block.tail {
         collect_old_types(tail, out);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ForSpec {
+    kind: ForKind,
+    element_ty: Ty,
+    iter_ty: Ty,
+}
+
+fn collect_for_specs_block(block: &HirBlock, out: &mut BTreeMap<usize, ForSpec>) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_for_specs_expr(init, out);
+                }
+            }
+            HirStmtKind::Expr(expr) => collect_for_specs_expr(expr, out),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    collect_for_specs_expr(expr, out);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_for_specs_expr(condition, out);
+                collect_for_specs_block(body, out);
+            }
+            HirStmtKind::For {
+                element_ty,
+                iter,
+                kind,
+                body,
+                ..
+            } => {
+                out.insert(
+                    statement.span.start,
+                    ForSpec {
+                        kind: *kind,
+                        element_ty: element_ty.clone(),
+                        iter_ty: iter.ty.clone(),
+                    },
+                );
+                collect_for_specs_expr(iter, out);
+                collect_for_specs_block(body, out);
+            }
+            HirStmtKind::Loop { body } => collect_for_specs_block(body, out),
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_for_specs_expr(tail, out);
+    }
+}
+
+fn collect_for_specs_expr(expr: &HirExpr, out: &mut BTreeMap<usize, ForSpec>) {
+    match &expr.kind {
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_for_specs_expr(condition, out);
+            collect_for_specs_block(then_block, out);
+            if let Some(branch) = else_branch {
+                collect_for_specs_expr(branch, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_for_specs_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_for_specs_expr(guard, out);
+                }
+                collect_for_specs_expr(&arm.body, out);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_for_specs_block(block, out)
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr)
+        | HirExprKind::Old(expr) => collect_for_specs_expr(expr, out),
+        HirExprKind::Field { base, .. } => collect_for_specs_expr(base, out),
+        HirExprKind::Index { base, index } => {
+            collect_for_specs_expr(base, out);
+            collect_for_specs_expr(index, out);
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_for_specs_expr(lhs, out);
+            collect_for_specs_expr(rhs, out);
+        }
+        HirExprKind::Assign { target, value, .. } => {
+            collect_for_specs_place(target, out);
+            collect_for_specs_expr(value, out);
+        }
+        HirExprKind::Call { target, args } => {
+            if let CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) = target {
+                collect_for_specs_expr(callee, out);
+            }
+            for arg in args {
+                collect_for_specs_expr(arg, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. }
+        | HirExprKind::EnumCtor { fields, .. }
+        | HirExprKind::Array(fields) => {
+            for field in fields {
+                collect_for_specs_expr(field, out);
+            }
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                collect_for_specs_expr(&capture.source, out);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_for_specs_expr(start, out);
+            }
+            if let Some(end) = end {
+                collect_for_specs_expr(end, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_for_specs_place(place: &HirPlace, out: &mut BTreeMap<usize, ForSpec>) {
+    match place {
+        HirPlace::Field { base, .. } => collect_for_specs_place(base, out),
+        HirPlace::Index { base, index } => {
+            collect_for_specs_place(base, out);
+            collect_for_specs_expr(index, out);
+        }
+        HirPlace::Deref(expr) => collect_for_specs_expr(expr, out),
+        HirPlace::Local(_) => {}
     }
 }
 
@@ -2053,12 +2242,31 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 kind,
                 body,
                 ..
-            } => self.gen_for(*slot, element_ty, iter, *kind, body),
+            } => self.gen_for(statement.span.start, *slot, element_ty, iter, *kind, body),
+        }
+    }
+
+    fn for_slot(&mut self, key: usize, field: &str, llvm_ty: &str) -> Result<String, String> {
+        let index = self
+            .async_frame
+            .as_ref()
+            .and_then(|frame| frame.for_indices.get(&key))
+            .and_then(|info| info.slots.get(field))
+            .copied();
+        if let Some(index) = index {
+            Ok(self.frame_field_ptr(index))
+        } else if self.async_frame.is_some() {
+            Err(format!(
+                "async for loop `{key}` has no `{field}` frame slot"
+            ))
+        } else {
+            Ok(self.alloca(llvm_ty))
         }
     }
 
     fn gen_for(
         &mut self,
+        key: usize,
         slot: LocalId,
         element_ty: &Ty,
         iter: &HirExpr,
@@ -2076,6 +2284,13 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     _ => element_ty.clone(),
                 };
                 let llvm_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let index_slot = self.for_slot(key, "index", &llvm_ty)?;
+                let end_slot = self.for_slot(key, "end", &llvm_ty)?;
+                let var_slot = self.local_ptr(slot, &element)?;
+                self.locals.insert(slot, var_slot.clone());
+                self.local_types.insert(slot, element.clone());
+                // Evaluate and store start before evaluating end: either side
+                // may suspend, and the start value must live in the frame.
                 let start_val = match start {
                     Some(start) => self.gen_expr(start)?,
                     None => Value {
@@ -2083,6 +2298,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                         ty: element.clone(),
                     },
                 };
+                self.emit(&format!(
+                    "store {llvm_ty} {}, ptr {index_slot}",
+                    start_val.repr
+                ));
                 let end_val = match end {
                     Some(end) => self.gen_expr(end)?,
                     None => Value {
@@ -2090,15 +2309,6 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                         ty: element.clone(),
                     },
                 };
-                let index_slot = self.alloca(&llvm_ty);
-                let end_slot = self.alloca(&llvm_ty);
-                let var_slot = self.local_ptr(slot, &element)?;
-                self.locals.insert(slot, var_slot.clone());
-                self.local_types.insert(slot, element.clone());
-                self.emit(&format!(
-                    "store {llvm_ty} {}, ptr {index_slot}",
-                    start_val.repr
-                ));
                 self.emit(&format!("store {llvm_ty} {}, ptr {end_slot}", end_val.repr));
                 let head = self.new_label("for.head");
                 let body_label = self.new_label("for.body");
@@ -2156,35 +2366,37 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let body_label = self.new_label("for.body");
                 let step = self.new_label("for.step");
                 let exit = self.new_label("for.exit");
-                let (pointer_slot, len_slot, bounds) = match kind {
+                let pointer_slot = self.for_slot(key, "pointer", "ptr")?;
+                let index_slot = self.for_slot(key, "index", "i64")?;
+                let len_slot = match kind {
+                    ForKind::Array => None,
+                    _ => Some(self.for_slot(key, "len", "i64")?),
+                };
+                let bounds = match kind {
+                    ForKind::Array => match &value.ty {
+                        Ty::Array(_, ArraySize::Const(n)) => Some(*n),
+                        _ => Some(0),
+                    },
+                    _ => None,
+                };
+                match kind {
                     ForKind::Array => {
                         let array_llvm =
                             layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
-                        let array_slot = self.alloca(&array_llvm);
+                        let array_slot = self.for_slot(key, "value", &array_llvm)?;
                         self.emit(&format!(
                             "store {array_llvm} {}, ptr {array_slot}",
                             value.repr
                         ));
-                        let len = match &value.ty {
-                            Ty::Array(_, ArraySize::Const(n)) => *n,
-                            _ => 0,
-                        };
                         let ptr = self.temp();
                         self.emit(&format!(
                             "{ptr} = getelementptr inbounds {array_llvm}, ptr {array_slot}, i64 0, i64 0"
                         ));
-                        let ptr_slot = self.alloca("ptr");
-                        self.emit(&format!("store ptr {ptr}, ptr {ptr_slot}"));
-                        (ptr_slot, None, Some(len))
+                        self.emit(&format!("store ptr {ptr}, ptr {pointer_slot}"));
                     }
                     ForKind::Slice | ForKind::String => {
                         let slice_ty =
                             layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
-                        let slice_slot = self.alloca(&slice_ty);
-                        self.emit(&format!(
-                            "store {slice_ty} {}, ptr {slice_slot}",
-                            value.repr
-                        ));
                         let ptr = self.temp();
                         let len = self.temp();
                         self.emit(&format!(
@@ -2195,15 +2407,13 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                             "{len} = extractvalue {slice_ty} {}, 1",
                             value.repr
                         ));
-                        let ptr_slot = self.alloca("ptr");
-                        let len_slot = self.alloca("i64");
-                        self.emit(&format!("store ptr {ptr}, ptr {ptr_slot}"));
-                        self.emit(&format!("store i64 {len}, ptr {len_slot}"));
-                        (ptr_slot, Some(len_slot), None)
+                        self.emit(&format!("store ptr {ptr}, ptr {pointer_slot}"));
+                        if let Some(len_slot) = &len_slot {
+                            self.emit(&format!("store i64 {len}, ptr {len_slot}"));
+                        }
                     }
                     _ => unreachable!(),
-                };
-                let index_slot = self.alloca("i64");
+                }
                 let var_slot = self.local_ptr(slot, &element)?;
                 self.locals.insert(slot, var_slot.clone());
                 self.local_types.insert(slot, element.clone());

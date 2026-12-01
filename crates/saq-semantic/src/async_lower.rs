@@ -7,27 +7,21 @@
 
 use crate::hir::*;
 use crate::ty::Ty;
-use saq_common::{Diagnostic, Span};
-use std::path::PathBuf;
 
-pub fn lower_async_body(
-    body: HirBlock,
-    next_local: &mut LocalId,
-    path: Option<PathBuf>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> HirBlock {
-    let mut lowerer = AwaitLowerer {
-        next_local,
-        path,
-        diagnostics,
-    };
+pub fn lower_async_body(body: HirBlock, next_local: &mut LocalId) -> HirBlock {
+    let mut lowerer = AwaitLowerer { next_local };
     lowerer.lower_block(body)
+}
+
+/// Lower one async contract expression without moving it out of the contract.
+/// A block expression is returned when suspension/hoisting needs statements.
+pub fn lower_async_contract_expr(expr: HirExpr, next_local: &mut LocalId) -> HirExpr {
+    let mut lowerer = AwaitLowerer { next_local };
+    lowerer.lower_branch_expr(expr)
 }
 
 struct AwaitLowerer<'a> {
     next_local: &'a mut LocalId,
-    path: Option<PathBuf>,
-    diagnostics: &'a mut Vec<Diagnostic>,
 }
 
 impl AwaitLowerer<'_> {
@@ -35,19 +29,6 @@ impl AwaitLowerer<'_> {
         let local = *self.next_local;
         *self.next_local += 1;
         local
-    }
-
-    fn unsupported(&mut self, span: Span, position: &str) {
-        let mut diagnostic = Diagnostic::error(
-            "T130",
-            format!("`await` is not supported in {position} yet"),
-        )
-        .at(span)
-        .note_line("move the await into a local, or restructure the expression");
-        if let Some(path) = &self.path {
-            diagnostic = diagnostic.in_file(path.clone());
-        }
-        self.diagnostics.push(diagnostic);
     }
 
     fn bind(&mut self, expr: HirExpr, out: &mut Vec<HirStmt>) -> HirExpr {
@@ -175,12 +156,33 @@ impl AwaitLowerer<'_> {
                 kind,
                 body,
             } => {
-                if contains_await(&iter) {
-                    self.unsupported(iter.span, "a `for` iterable");
-                }
-                if block_contains_await(&body) {
-                    self.unsupported(body.span, "a `for` body");
-                }
+                let iter = match (&iter.kind, kind) {
+                    (
+                        HirExprKind::Range {
+                            start,
+                            end,
+                            inclusive,
+                        },
+                        ForKind::Range { .. },
+                    ) => {
+                        let start = start
+                            .as_deref()
+                            .map(|start| Box::new(self.lower_branch_expr(start.clone())));
+                        let end = end
+                            .as_deref()
+                            .map(|end| Box::new(self.lower_branch_expr(end.clone())));
+                        HirExpr::new(
+                            HirExprKind::Range {
+                                start,
+                                end,
+                                inclusive: *inclusive,
+                            },
+                            iter.ty.clone(),
+                            iter.span,
+                        )
+                    }
+                    _ => self.lower_branch_expr(iter),
+                };
                 let body = self.lower_block(body);
                 out.push(HirStmt {
                     kind: HirStmtKind::For {
@@ -569,10 +571,8 @@ impl AwaitLowerer<'_> {
                 HirExpr::new(HirExprKind::Deref(Box::new(expr)), ty, span)
             }
             HirExprKind::Old(inner) => {
-                if contains_await(&inner) {
-                    self.unsupported(span, "an `old(...)` snapshot");
-                }
-                HirExpr::new(HirExprKind::Old(inner), ty, span)
+                let inner = self.lower_branch_expr(*inner);
+                HirExpr::new(HirExprKind::Old(Box::new(inner)), ty, span)
             }
             HirExprKind::Unsafe(block) => {
                 let block = self.lower_block(block);

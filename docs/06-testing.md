@@ -40,9 +40,11 @@ strings, stdlib, recursion, invariants, contract failure, bounds failure, and
 a multi-feature integration program. Async cases include a real yield/resume
 state machine, three sequential awaits, await in a `while` loop/`if`, cancellation
 before and after suspension, await of a cancelled task, nested await in binary/call/
-struct/array/short-circuit expressions, multiple awaits in one expression, and
-await in `if`/`match`/`while` conditions. There are 34 `.saq` cases plus an
-`@test`-function file; `saq test .` reports 35 passing programs.
+struct/array/short-circuit expressions, multiple awaits in one expression,
+await in `if`/`match`/`while` conditions, for-loop header/body suspension for
+range/array/slice/string loops, and async contract/`old(...)` awaits. There are
+36 `.saq` cases plus an `@test`-function file; `saq test .` reports 37 passing
+programs.
 
 ### 4. Error diagnostics
 
@@ -54,8 +56,8 @@ await in `if`/`match`/`while` conditions. There are 34 `.saq` cases plus an
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures;
-- contract `result` misuse, await outside async, await in a for-loop body
-  (`T130`), `?`, tuple rejection, missing module, break outside loop.
+- contract `result` misuse, await outside async, `?`, tuple rejection, missing
+  module, break outside loop.
 
 ### 5. Stress and scalability
 
@@ -117,7 +119,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 96 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 97 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -145,10 +147,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (34 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
+| driver | native conformance (36 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 97 Rust test functions (96 passed, 1 native-conformance runner ignored) + 35 native conformance programs + 34 diagnostic cases + fuzz |
+| **Total test functions** | 98 Rust test functions (97 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.
