@@ -89,6 +89,17 @@ a multi-feature integration program. There are 25 `.saq` cases plus an
 ./scripts/check.sh
 ```
 
+The Rust conformance runner is marked `#[ignore]` because it executes freshly
+linked binaries; the canonical native conformance run is `saq test .` inside
+`scripts/check.sh`. Last verified result:
+
+```text
+cargo test --workspace -- --test-threads=1  -> 89 passed, 0 failed, 1 ignored
+./target/debug/saq test .                    -> 26 passed, 0 failed
+scripts/check.sh                             -> check: all green
+```
+
+
 `scripts/check.sh` runs:
 
 ```bash

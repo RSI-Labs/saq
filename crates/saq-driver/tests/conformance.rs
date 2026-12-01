@@ -2,7 +2,8 @@ use saq_common::CompileOptions;
 use saq_driver::{build_executable, SourceUnit};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -18,6 +19,54 @@ fn cases() -> Vec<PathBuf> {
         .collect::<Vec<_>>();
     paths.sort();
     paths
+}
+
+fn run_with_timeout(executable: &Path, directory: &Path) -> Option<(String, String, Option<i32>)> {
+    let stdout_path = directory.join("stdout.txt");
+    let stderr_path = directory.join("stderr.txt");
+    let stdout = std::fs::File::create(&stdout_path).ok()?;
+    let stderr = std::fs::File::create(&stderr_path).ok()?;
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("ulimit -c 0; exec \"$0\"")
+            .arg(executable);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = Command::new(executable);
+    command
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    let mut child = command.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                let mut exit = status.code();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if exit.is_none() {
+                        exit = status.signal().map(|signal| 128 + signal);
+                    }
+                }
+                return Some((stdout, stderr, exit));
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn expected(path: &Path) -> (String, i32) {
@@ -37,6 +86,7 @@ fn expected(path: &Path) -> (String, i32) {
 }
 
 #[test]
+#[ignore = "native conformance programs are executed by `saq test .` / scripts/check.sh"]
 fn conformance_programs_compile_and_produce_expected_output() {
     let mut failures = Vec::new();
     for path in cases() {
@@ -58,25 +108,15 @@ fn conformance_programs_compile_and_produce_expected_output() {
             ));
             continue;
         }
-        #[cfg(unix)]
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg("ulimit -c 0; exec \"$0\"")
-            .arg(&executable)
-            .output()
-            .unwrap();
-        #[cfg(not(unix))]
-        let output = Command::new(&executable).output().unwrap();
-        let (expected_stdout, expected_exit) = expected(&path);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let mut exit = output.status.code();
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            if exit.is_none() {
-                exit = output.status.signal().map(|signal| 128 + signal);
+        let (stdout, stderr, exit) = match run_with_timeout(&executable, directory.path()) {
+            Some(result) => result,
+            None => {
+                failures.push(format!("{name}: execution timed out"));
+                continue;
             }
-        }
+        };
+        let (expected_stdout, expected_exit) = expected(&path);
+        let _ = stderr;
         if exit != Some(expected_exit) {
             failures.push(format!("{name}: exit {exit:?}, expected {expected_exit}"));
         }

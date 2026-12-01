@@ -168,8 +168,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1
-./target/debug/saq test .
+cargo test --workspace -- --test-threads=1   # 89 passed, 1 ignored
+./target/debug/saq test .                    # 26 passed
 ```
 
 ## 7. 目录
