@@ -55,6 +55,13 @@ enum Command {
         #[arg(long, default_value = "O2")]
         opt: String,
     },
+    /// Resolve registry dependencies and copy them into a vendor tree.
+    Vendor {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Run the global build manager (cache server).
     Server {
         #[arg(long)]
@@ -217,6 +224,32 @@ fn main() {
                     std::process::exit(1);
                 });
             std::process::exit(status.code().unwrap_or(1));
+        }
+        Command::Vendor { path, output } => {
+            let project = match saq_build::Project::load(&path) {
+                Ok(project) => project,
+                Err(diagnostics) => fail(&diagnostics, &[]),
+            };
+            let destination = output.map(|output| {
+                if output.is_absolute() {
+                    output
+                } else {
+                    project.root.join(output)
+                }
+            });
+            match project.vendor(destination) {
+                Ok(directory) => {
+                    println!(
+                        "{} ({} package(s))",
+                        directory.display(),
+                        project.resolved_packages.len()
+                    );
+                }
+                Err(error) => {
+                    eprintln!("vendor failed: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::Test { path, filter, opt } => {
             let options = options(&opt, "runtime");

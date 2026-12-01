@@ -111,6 +111,16 @@ pub struct ClientDependency {
     pub kind: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageVersion {
+    pub version: String,
+    pub checksum: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub yanked: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Client {
     pub id: String,
@@ -298,6 +308,96 @@ impl Manager {
 
     fn trash_file(&self, key: &str) -> PathBuf {
         self.root.join("trash").join(safe_key(key))
+    }
+
+    fn packages_root(&self) -> PathBuf {
+        self.root.join("packages")
+    }
+
+    pub fn publish_package(
+        &mut self,
+        name: &str,
+        version: &str,
+        bundle: &[u8],
+        signature: &str,
+    ) -> Result<PackageVersion, String> {
+        let name =
+            safe_package_component(name).ok_or_else(|| "invalid package name".to_string())?;
+        let version =
+            safe_package_component(version).ok_or_else(|| "invalid package version".to_string())?;
+        let value: serde_json::Value = serde_json::from_slice(bundle)
+            .map_err(|error| format!("invalid package bundle: {error}"))?;
+        if value.get("name").and_then(|value| value.as_str()) != Some(name) {
+            return Err("bundle name does not match publish request".into());
+        }
+        if value.get("version").and_then(|value| value.as_str()) != Some(version) {
+            return Err("bundle version does not match publish request".into());
+        }
+        if !value
+            .get("files")
+            .map(serde_json::Value::is_object)
+            .unwrap_or(false)
+        {
+            return Err("bundle files must be an object".into());
+        }
+        let directory = self.packages_root().join(name);
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let bundle_path = directory.join(format!("{version}.saqpkg"));
+        let metadata_path = directory.join(format!("{version}.json"));
+        let temporary = directory.join(format!(".{version}.{}.tmp", std::process::id()));
+        fs::write(&temporary, bundle).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, &bundle_path).map_err(|error| error.to_string())?;
+        let package = PackageVersion {
+            version: version.to_string(),
+            checksum: hash_bytes(bundle),
+            signature: signature.to_string(),
+            yanked: false,
+        };
+        let metadata = serde_json::to_vec_pretty(&package).map_err(|error| error.to_string())?;
+        fs::write(&metadata_path, metadata).map_err(|error| error.to_string())?;
+        self.state.log(
+            "info",
+            format!(
+                "published package `{name}` {version} ({})",
+                &package.checksum[..package.checksum.len().min(12)]
+            ),
+        );
+        self.save();
+        Ok(package)
+    }
+
+    pub fn package_index(&self, name: &str) -> Vec<PackageVersion> {
+        let Some(name) = safe_package_component(name) else {
+            return Vec::new();
+        };
+        let directory = self.packages_root().join(name);
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Vec::new();
+        };
+        let mut versions = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(package) = serde_json::from_str::<PackageVersion>(&text) {
+                    versions.push(package);
+                }
+            }
+        }
+        versions.sort_by(|a, b| a.version.cmp(&b.version));
+        versions
+    }
+
+    pub fn package_bundle(&self, name: &str, version: &str) -> Option<Vec<u8>> {
+        let name = safe_package_component(name)?;
+        let version = safe_package_component(version)?;
+        let path = self
+            .packages_root()
+            .join(name)
+            .join(format!("{version}.saqpkg"));
+        fs::read(path).ok()
     }
 
     pub fn register_client(&mut self, body: RegisterClient) -> Client {
@@ -783,6 +883,20 @@ fn artifact_path(root: &Path, key: &str) -> PathBuf {
     }
 }
 
+fn safe_package_component(value: &str) -> Option<&str> {
+    if value.is_empty() || value == "." || value == ".." {
+        return None;
+    }
+    if value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' || ch == '+')
+    {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 fn safe_key(key: &str) -> String {
     key.chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-' || *ch == '.')
@@ -900,6 +1014,63 @@ fn route(
     state.state.metrics.requests += 1;
     if method == "GET" && path == "/v1/status" {
         return Response::Json(200, state.status_json());
+    }
+    if method == "POST" && path == "/v1/packages" {
+        let value = serde_json::from_slice::<serde_json::Value>(body)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let name = value
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let version = value
+            .get("version")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let bundle = value
+            .get("bundle")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let signature = value
+            .get("signature")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        return match state.publish_package(name, version, bundle.as_bytes(), signature) {
+            Ok(package) => Response::Json(200, serde_json::json!({"package": package})),
+            Err(error) => Response::Json(400, serde_json::json!({"error": error})),
+        };
+    }
+    if method == "GET" && path == "/v1/packages" {
+        let mut packages = Vec::new();
+        if let Ok(entries) = fs::read_dir(state.packages_root()) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        packages.push(name.to_string());
+                    }
+                }
+            }
+        }
+        packages.sort();
+        return Response::Json(200, serde_json::json!({ "packages": packages }));
+    }
+    if let Some(rest) = path.strip_prefix("/v1/packages/") {
+        let mut parts = rest.split('/');
+        let name = percent_decode(parts.next().unwrap_or(""));
+        let version = parts.next().map(percent_decode);
+        return match (method, version) {
+            ("GET", None) => Response::Json(
+                200,
+                serde_json::json!({
+                    "name": name,
+                    "versions": state.package_index(&name),
+                }),
+            ),
+            ("GET", Some(version)) => match state.package_bundle(&name, &version) {
+                Some(bytes) => Response::Bytes(200, bytes),
+                None => Response::Json(404, serde_json::json!({"error":"package not found"})),
+            },
+            _ => Response::Json(405, serde_json::json!({"error":"method not allowed"})),
+        };
     }
     if method == "GET" && path == "/v1/clients" {
         return Response::Json(200, serde_json::json!({ "clients": state.state.clients }));

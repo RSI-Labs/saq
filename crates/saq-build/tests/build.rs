@@ -1,5 +1,10 @@
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use saq_build::registry::{hex_encode, PackageBundle};
 use saq_build::{BuildOptions, Project};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 
@@ -479,4 +484,323 @@ export fn main() -> i64 {
             && interface.contains("\"erased_compatible\": false"),
         "contract generic should fall back to monomorphization:\n{interface}"
     );
+}
+
+fn registry_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Vec<u8> {
+    let body = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut last = String::new();
+    for attempt in 0..5 {
+        match registry_request_once(addr, &request) {
+            Ok(response) => return response,
+            Err(error) => {
+                last = error;
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+            }
+        }
+    }
+    panic!("registry request failed: {last}");
+}
+
+fn registry_request_once(addr: &str, request: &str) -> Result<Vec<u8>, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| error.to_string())?;
+    let Some(split) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("empty or malformed registry response".into());
+    };
+    let header = String::from_utf8_lossy(&response[..split]).to_string();
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("registry response: {header}"));
+    }
+    Ok(response[split + 4..].to_vec())
+}
+
+fn publish_package(
+    addr: &str,
+    key: Option<&Ed25519KeyPair>,
+    name: &str,
+    version: &str,
+    files: &[(&str, &str)],
+) {
+    let bundle = PackageBundle {
+        name: name.into(),
+        version: version.into(),
+        files: files
+            .iter()
+            .map(|(path, content)| (path.to_string(), content.to_string()))
+            .collect(),
+    };
+    let bytes = bundle.encode().unwrap();
+    let signature = match key {
+        Some(key) => hex_encode(key.sign(&bytes).as_ref()),
+        None => hex_encode(&[0u8; 64]),
+    };
+    let body = serde_json::json!({
+        "name": name,
+        "version": version,
+        "bundle": String::from_utf8(bytes).unwrap(),
+        "signature": signature,
+    })
+    .to_string();
+    let response = registry_request(addr, "POST", "/v1/packages", Some(&body));
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.contains("\"package\""), "{response}");
+}
+
+fn registry_project(
+    root: &Path,
+    registry_url: &str,
+    public_key: &str,
+    requirement: &str,
+) -> std::path::PathBuf {
+    write(
+        &root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[registry]
+url = "{registry_url}"
+public_key = "{public_key}"
+
+[dependencies]
+mathlib = {{ version = "{requirement}" }}
+"#
+        ),
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.math;
+export fn main() -> i64 {
+    print(lib.math.answer());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    root.to_path_buf()
+}
+
+#[test]
+fn semver_registry_resolution_lockfile_and_vendor_are_reproducible() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = server_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr.to_string();
+    let handle = server.serve().unwrap();
+    let registry_url = format!("http://{addr}");
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = hex_encode(key.public_key().as_ref());
+
+    let stringlib_manifest =
+        |version: &str| format!("[package]\nname = \"stringlib\"\nversion = \"{version}\"\n");
+    publish_package(
+        &addr,
+        Some(&key),
+        "stringlib",
+        "0.2.0",
+        &[
+            ("saq.toml", &stringlib_manifest("0.2.0")),
+            (
+                "src/strings.saq",
+                "module lib.strings;\nexport fn twice(value: i64) -> i64 effect pure { return value + value; }\n",
+            ),
+        ],
+    );
+    publish_package(
+        &addr,
+        Some(&key),
+        "stringlib",
+        "0.2.1",
+        &[
+            ("saq.toml", &stringlib_manifest("0.2.1")),
+            (
+                "src/strings.saq",
+                "module lib.strings;\nexport fn twice(value: i64) -> i64 effect pure { return value * 2; }\n",
+            ),
+        ],
+    );
+
+    for (version, source) in [
+        (
+            "1.0.0",
+            "module lib.math;\nexport fn answer() -> i64 effect pure { return 1; }\n",
+        ),
+        (
+            "1.1.0",
+            "module lib.math;\nimport lib.strings;\nexport fn answer() -> i64 effect pure { return lib.strings.twice(21); }\n",
+        ),
+        (
+            "2.0.0",
+            "module lib.math;\nexport fn answer() -> i64 effect pure { return 2; }\n",
+        ),
+    ] {
+        let manifest = if version == "1.1.0" {
+            format!(
+                "[package]\nname = \"mathlib\"\nversion = \"{version}\"\n\n[dependencies]\nstringlib = {{ version = \"^0.2\" }}\n"
+            )
+        } else {
+            format!("[package]\nname = \"mathlib\"\nversion = \"{version}\"\n")
+        };
+        publish_package(
+            &addr,
+            Some(&key),
+            "mathlib",
+            version,
+            &[("saq.toml", &manifest), ("src/math.saq", source)],
+        );
+    }
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = registry_project(project_dir.path(), &registry_url, &public_key, "^1.0");
+    let mut project = Project::load(&root).unwrap();
+    let versions = project
+        .resolved_packages
+        .iter()
+        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(versions.get("mathlib"), Some(&"1.1.0"));
+    assert_eq!(versions.get("stringlib"), Some(&"0.2.1"));
+    assert_eq!(project.registry_downloads, 2);
+    let lock = fs::read_to_string(root.join("saq.lock")).unwrap();
+    let parsed: saq_build::registry::Lockfile = toml::from_str(&lock).unwrap();
+    assert_eq!(parsed.packages.len(), 2);
+    assert!(parsed
+        .packages
+        .iter()
+        .all(|package| !package.checksum.is_empty() && !package.signature.is_empty()));
+    assert!(lock.contains("name = \"mathlib\""), "{lock}");
+    assert!(lock.contains("version = \"1.1.0\""), "{lock}");
+    assert!(lock.contains("name = \"stringlib\""), "{lock}");
+    assert!(lock.contains("version = \"0.2.1\""), "{lock}");
+    assert!(lock.contains("name = \"mathlib\""), "{lock}");
+
+    let executable = root.join("app");
+    let result = project.build(Some(executable.clone()), &local_options(&root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    let mut cached = Project::load(&root).unwrap();
+    assert!(cached.lock_reused, "lockfile was not reused");
+    assert_eq!(cached.registry_downloads, 0);
+    assert_eq!(cached.registry_cache_hits, 2);
+    let executable = root.join("app-cached");
+    let result = cached.build(Some(executable.clone()), &local_options(&root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    fs::remove_dir_all(root.join(".saq/packages")).unwrap();
+    let restored = Project::load(&root).unwrap();
+    assert!(
+        restored.lock_reused,
+        "bundle-cache load did not reuse lockfile"
+    );
+    assert_eq!(restored.registry_downloads, 0);
+    let vendor = restored.vendor(None).unwrap();
+    assert!(vendor.join("mathlib-1.1.0/src/math.saq").is_file());
+    assert!(vendor.join("stringlib-0.2.1/src/strings.saq").is_file());
+    fs::remove_dir_all(root.join(".saq/packages")).unwrap();
+    fs::remove_dir_all(root.join(".saq/registry")).unwrap();
+    handle.stop();
+
+    let mut vendored = Project::load(&root).unwrap();
+    assert!(vendored.lock_reused, "vendor load did not reuse lockfile");
+    assert_eq!(vendored.registry_downloads, 0);
+    assert!(vendored.registry_cache_hits >= 2);
+    let executable = root.join("app-vendored");
+    let result = vendored.build(Some(executable.clone()), &local_options(&root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+}
+
+#[test]
+fn registry_reports_missing_versions_and_bad_signatures() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = server_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr.to_string();
+    let handle = server.serve().unwrap();
+    let registry_url = format!("http://{addr}");
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = hex_encode(key.public_key().as_ref());
+    let manifest = "[package]\nname = \"mathlib\"\nversion = \"1.0.0\"\n";
+    publish_package(
+        &addr,
+        Some(&key),
+        "mathlib",
+        "1.0.0",
+        &[("saq.toml", manifest)],
+    );
+    publish_package(
+        &addr,
+        None,
+        "mathlib",
+        "1.0.1",
+        &[(
+            "saq.toml",
+            "[package]\nname = \"mathlib\"\nversion = \"1.0.1\"\n",
+        )],
+    );
+
+    let missing = tempfile::tempdir().unwrap();
+    let root = registry_project(missing.path(), &registry_url, &public_key, "^9.0");
+    let error = match Project::load(&root) {
+        Ok(_) => panic!("expected missing version error"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B115"),
+        "{error:?}"
+    );
+
+    let bad = tempfile::tempdir().unwrap();
+    let root = registry_project(bad.path(), &registry_url, &public_key, "=1.0.1");
+    let error = match Project::load(&root) {
+        Ok(_) => panic!("expected signature error"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B116"
+                && diagnostic.message.contains("signature")),
+        "{error:?}"
+    );
+    handle.stop();
 }

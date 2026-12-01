@@ -52,6 +52,22 @@ capabilities. Expired leases release references and pins owned by that client.
 - `GET /v1/artifacts`, `GET /v1/references`
 - `GET /v1/trash`, `POST /v1/trash/restore/<key>`
 
+### Package registry
+
+The same HTTP server can host source packages for the build system's registry
+protocol:
+
+- `POST /v1/packages` → publish `{name, version, bundle, signature}`;
+- `GET /v1/packages` → list package names;
+- `GET /v1/packages/<name>` → version index with checksum/signature;
+- `GET /v1/packages/<name>/<version>` → deterministic JSON bundle bytes.
+
+Bundles are stored under `<server-root>/packages/<name>/<version>.saqpkg`;
+metadata is stored next to them as `<version>.json`. The server validates that
+the bundle header matches the publish request and computes the BLAKE3 checksum.
+Signature verification is a client policy (`[registry].public_key`); the server
+stores the detached Ed25519 signature without needing the private key.
+
 ### Actions / workers
 
 - `POST /v1/actions/claim` `{key, client}` → `{acquired}`

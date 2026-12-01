@@ -50,6 +50,8 @@ input/output boundary and can be cached independently.
 | Stable module checksum | source hash + interface hash |
 | Global cache folder | default `~/.saq/cache` (`SAQ_CACHE_DIR` override) |
 | Build once/share everywhere | server artifact Put/Lookup/Get + local cache |
+| Registry + semver + lockfile | HTTP package index/bundles, highest compatible selection, `saq.lock` |
+| Vendor/offline package reuse | `saq vendor`, lockfile + vendor tree priority |
 | Dependency reference graph | clients → dependencies → artifacts → transitive deps |
 | Trash/pin/restore | server state + endpoints + tests |
 | Cost-aware GC | reachability + cache limit + score (hits/fetch cost/age) |
@@ -70,7 +72,9 @@ input/output boundary and can be cached independently.
 3. **Conservative borrow checker.** Last-use based loan expiry catches common
    NLL cases without a full region solver. It rejects some complex escaping
    patterns rather than accepting unsound ones.
-4. **Path dependencies for v0.1.** Package versions are recorded in manifests
-   and interfaces; a semver registry/downloader is roadmap work.
+4. **Registry dependencies with a local trust policy.** Semver resolution,
+   lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
+   trees are implemented over a small HTTP protocol. A public hosted registry,
+   TLS/auth and mirroring remain future work.
 5. **Explicit raw memory.** `alloc<T>()/free(ptr)` and `*T` are unsafe; no
    hidden GC or destructor glue yet.

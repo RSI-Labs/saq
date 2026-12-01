@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 pub mod cas;
 pub mod manifest;
+pub mod registry;
 pub mod server_client;
 pub mod tests;
 
@@ -97,6 +98,12 @@ pub struct Project {
     pub entry_module: String,
     pub order: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
+    pub lockfile_path: PathBuf,
+    pub resolved_packages: Vec<registry::ResolvedPackage>,
+    pub lock_reused: bool,
+    pub registry_downloads: usize,
+    pub registry_cache_hits: usize,
+    pub registry_roots: BTreeMap<String, PathBuf>,
 }
 
 impl Project {
@@ -116,6 +123,28 @@ impl Project {
             )]
         })?;
         let build = manifest.build.clone();
+        let lockfile_path = root.join(registry::LOCKFILE_NAME);
+        let packages_dir = root.join(".saq").join("packages");
+        let vendor_dir = manifest
+            .registry
+            .vendor
+            .as_deref()
+            .map(|path| root.join(path))
+            .unwrap_or_else(|| root.join("vendor"));
+        let resolution = registry::resolve_project(
+            registry::ResolvePaths {
+                root: &root,
+                packages_dir: &packages_dir,
+                lockfile_path: &lockfile_path,
+                vendor_dir: &vendor_dir,
+            },
+            &manifest,
+        )?;
+        let registry_roots = resolution
+            .packages
+            .iter()
+            .map(|package| (package.name.clone(), package.root.clone()))
+            .collect::<BTreeMap<_, _>>();
         let mut project = Self {
             root: root.clone(),
             manifest,
@@ -126,6 +155,12 @@ impl Project {
             entry_module: String::new(),
             order: Vec::new(),
             diagnostics: Vec::new(),
+            lockfile_path,
+            resolved_packages: resolution.packages.clone(),
+            lock_reused: resolution.lock_reused,
+            registry_downloads: resolution.downloads,
+            registry_cache_hits: resolution.cache_hits,
+            registry_roots,
         };
         project.scan_package(&root, true, &mut BTreeSet::new());
         for (module, unit) in saq_driver::std_sources() {
@@ -203,16 +238,31 @@ impl Project {
         let source_root = self.package_root(&canonical, &manifest);
         self.scan_sources(&source_root);
         for (name, spec) in &manifest.dependencies {
-            let path = spec.path();
-            if path.is_empty() {
+            if let Some(path) = spec.path() {
+                if path.is_empty() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "B103",
+                        format!("dependency `{name}` needs a path or version"),
+                    ));
+                    continue;
+                }
+                let dependency_root = canonical.join(path);
+                self.scan_package(&dependency_root, false, visited);
+            } else if spec.is_registry() {
+                if let Some(root) = self.registry_roots.get(name).cloned() {
+                    self.scan_package(&root, false, visited);
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "B114",
+                        format!("registry dependency `{name}` was not resolved"),
+                    ));
+                }
+            } else {
                 self.diagnostics.push(Diagnostic::error(
                     "B103",
-                    format!("dependency `{name}` needs a path in v0.1"),
+                    format!("dependency `{name}` needs a path or version"),
                 ));
-                continue;
             }
-            let dependency_root = canonical.join(path);
-            self.scan_package(&dependency_root, false, visited);
         }
     }
 
@@ -380,6 +430,26 @@ impl Project {
         options.allowed_effects = self.build.allowed_effects.clone();
         options.denied_effects = self.build.denied_effects.clone();
         options
+    }
+
+    pub fn vendor(&self, destination: Option<PathBuf>) -> Result<PathBuf, String> {
+        let destination = destination.unwrap_or_else(|| {
+            self.manifest
+                .registry
+                .vendor
+                .as_deref()
+                .map(|path| self.root.join(path))
+                .unwrap_or_else(|| self.root.join("vendor"))
+        });
+        fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+        for package in &self.resolved_packages {
+            let target = destination.join(format!("{}-{}", package.name, package.version));
+            if target.exists() {
+                fs::remove_dir_all(&target).map_err(|error| error.to_string())?;
+            }
+            copy_tree(&package.root, &target)?;
+        }
+        Ok(destination)
     }
 
     pub fn check(&self) -> BuildResult {
@@ -701,6 +771,27 @@ impl Project {
         }
         result
     }
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|error| error.to_string())?;
+    let entries = fs::read_dir(source).map_err(|error| error.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &destination)?;
+        } else {
+            fs::copy(&path, &destination).map_err(|error| {
+                format!(
+                    "cannot vendor {} -> {}: {error}",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn module_action_key(

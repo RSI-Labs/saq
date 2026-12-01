@@ -73,6 +73,12 @@ cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
 - path dependency package links and runs;
 - effect policy denial is reported;
 - server-backed build after local cache deletion: `compiled=0`, `remote_hits=2`;
+- registry semver: publishes mathlib 1.0.0/1.1.0/2.0.0 and stringlib
+  0.2.0/0.2.1, selects `^1.0` + transitive `^0.2`, writes a lockfile with
+  checksums/signatures, reuses lock/cache, materializes from bundle cache, and
+  vendors for offline builds after stopping the server;
+- registry failure modes: no matching version (`B115`) and bad Ed25519
+  signature (`B116`);
 - cross-module generic dictionary ABI: opaque `identity<T>` and
   `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
   private dictionary and no erased definition, interface JSON exposes
@@ -101,7 +107,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 91 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 93 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -132,7 +138,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (32 programs + @test file, via `saq test`) + errors (33 cases) + 3 stress |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 92 Rust test functions (91 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
+| **Total test functions** | 94 Rust test functions (93 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

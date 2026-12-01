@@ -45,11 +45,17 @@ layouts. Unsupported bodies keep the previous `linkonce_odr` monomorphization
 fallback with deterministic symbols. This preserves language coverage while
 providing a stable cross-module generic ABI.
 
-### Path dependencies first
+### Registry, lockfile, signatures and vendor
 
-The manifest/lockfile/interface machinery is in place; the downloader and
-registry protocol are not. This keeps the v0.1 build path deterministic and
-offline-friendly.
+Registry dependencies use semver resolution, a deterministic JSON bundle
+protocol, BLAKE3 checksums, optional Ed25519 signatures, `saq.lock` pinning and
+`saq vendor` trees. A registry bundle contains its own `saq.toml` plus sources;
+the resolver recursively resolves transitive registry dependencies and picks one
+version per package name. Vendored/package/bundle caches are checked before the
+index, so lockfile reuse and offline builds avoid network access.
+
+The remaining distribution work is a hosted registry, TLS/auth, mirror and
+publishing policy, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
@@ -59,7 +65,6 @@ offline-friendly.
   implicit imports (excluded by the draft).
 - Trait inheritance, associated types, default methods, specialization.
 - Full NLL region solver and Polonius-style reborrows.
-- Complete semver registry, signing, vendor bundle protocol.
 - Remote worker execution loop, distributed scheduler, TLS/auth.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
@@ -74,8 +79,8 @@ offline-friendly.
 2. **Backend**: extend await lowering to nested expressions and multiple awaits;
    add bitcode/LTO;
    add drop glue; improve vtable deduplication.
-3. **Build**: function-granular object splitting, remote worker loop, semver
-   registry, lockfiles, signed artifacts, Windows.
+3. **Build**: function-granular object splitting, remote worker loop, hosted
+   registry/TLS/mirrors, Windows.
 4. **Tooling**: LSP diagnostics/completion/definition, formatter, docs,
    coverage of @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface

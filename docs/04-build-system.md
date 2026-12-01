@@ -15,13 +15,87 @@ target = "arm64-apple-darwin" # optional; default host
 allowed_effects = []         # empty => all allowed
 denied_effects = []
 
+[registry]
+url = "http://127.0.0.1:7878"   # or SAQ_REGISTRY_URL
+public_key = "..."               # optional Ed25519 public key (hex)
+vendor = "vendor"                # optional, default vendor/
+
 [dependencies]
-mathlib = { path = "../mathlib", version = "0.1.0" }
+mathlib = { version = "^1.2" }                  # registry dependency
+stringlib = { version = "=0.3.1", checksum = "..." } # pinned checksum
+local = { path = "../local", version = "0.1.0" }    # path dependency
 ```
 
 Dependency packages are loaded recursively from their own `saq.toml`; their
 `src` roots participate in module lookup. Duplicate module names are rejected.
 Cycles in the import graph are rejected.
+
+## Registry dependencies, semver and lockfiles
+
+Registry bundles are deterministic JSON:
+
+```json
+{ "name": "mathlib", "version": "1.2.0", "files": {
+    "saq.toml": "...", "src/lib.saq": "..."
+} }
+```
+
+The registry protocol is HTTP-only:
+
+- `GET /v1/packages/<name>` → `{name, versions:[{version, checksum, signature, yanked}]}`
+- `GET /v1/packages/<name>/<version>` → bundle bytes
+- `POST /v1/packages` → publish `{name, version, bundle, signature}`
+
+Resolution:
+
+1. Start from root and path-package requirements.
+2. Parse each `version` as a semver requirement.
+3. Fetch the index for each package name, filter yanked versions, and choose
+   the highest version satisfying **all** constraints for that package.
+4. Download, checksum, verify the optional Ed25519 signature, extract the
+   bundle, and add its registry dependencies to the requirement set.
+5. Repeat until the closure is stable (bounded iterations catch conflicts).
+
+Saq intentionally resolves one version per package name; two incompatible
+constraints fail with `B115` instead of creating duplicate module names.
+
+The run writes `saq.lock`:
+
+```toml
+version = 1
+
+[[package]]
+name = "mathlib"
+version = "1.2.0"
+source = "http://127.0.0.1:7878"
+checksum = "..."
+signature = "..."
+requirements = ["^1.0"]
+dependencies = ["stringlib@0.3.1"]
+```
+
+The lockfile pins exact versions/checksums/signatures and the dependency
+closure. On the next build, Saq first tries the lockfile: if every requirement
+still matches and the package is available in the vendor tree, package cache or
+bundle cache, it avoids the index entirely. Missing/mismatched locks trigger a
+fresh semver resolution.
+
+`saq vendor` copies every resolved package to `vendor/<name>-<version>`.
+Vendor trees are trusted local inputs; a marker checksum is still checked when
+present. This supports offline builds after vendoring.
+
+Signature verification uses Ed25519 over the exact bundle bytes. The public key
+comes from `[registry].public_key`; without a key, checksum integrity is still
+enforced. Test-only publishing generates a keypair with `ring`.
+
+Project-local package state:
+
+```text
+<project>/.saq/packages/<name>-<version>/   extracted sources + marker
+<project>/.saq/registry/<name>-<version>.saqpkg
+<project>/vendor/<name>-<version>/          optional vendored copy
+<project>/saq.lock
+```
 
 ## Module graph
 
@@ -123,6 +197,7 @@ saq build examples/project            # uses global cache
 saq build examples/project --server http://127.0.0.1:7878
 saq run examples/project
 saq test .                            # runs tests/cases/**
+saq vendor examples/project           # copy registry deps to vendor/
 saq abi examples/project
 ```
 
@@ -133,5 +208,8 @@ saq abi examples/project
 - Duplicate modules → `B104`.
 - Import cycles → `B107`.
 - Compiler/link failures → `B111`/`B112` with raw clang stderr.
+- Registry no matching version → `B115`; fetch/index/download failures →
+  `B114`; invalid checksum/signature/bundle → `B116`; conflicting registry
+  sources → `B118`; path dependencies inside registry packages → `B119`.
 - Cache locks have a 120s wait before proceeding without the lock (avoids
   permanent deadlock after a crashed process).

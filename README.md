@@ -79,8 +79,13 @@ contracts = "runtime"
 # allowed_effects = ["io", "alloc"]
 # denied_effects = ["process"]
 
+[registry]
+url = "http://127.0.0.1:7878"
+public_key = "..."          # 可选；配置后强制校验 Ed25519 bundle 签名
+
 [dependencies]
-mathlib = { path = "../mathlib", version = "0.1.0" }
+mathlib = { version = "^1.2" }                 # registry + semver
+local = { path = "../local", version = "0.1.0" }
 ```
 
 构建特性：
@@ -93,7 +98,11 @@ mathlib = { path = "../mathlib", version = "0.1.0" }
 - 只改动 main 时，未变模块 object 直接复用；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、ABI version；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
-- 默认 cache 路径是全局的，多个仓库共享同一个 action namespace。
+- 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
+- registry 依赖按 semver 选择最高兼容版本，解析结果写入 `saq.lock`，包含版本、BLAKE3 checksum、签名和依赖闭包；后续构建优先复用 lockfile 与 bundle cache；
+- registry bundle 是确定性 JSON `{name, version, files}`，可选 Ed25519 detached signature；
+- `saq vendor` 将解析后的 registry package 复制到 `vendor/<name>-<version>`；离线构建优先使用 vendor，并继续复用 lockfile；
+- 传递依赖、cache 复用、版本无解、错误签名和离线 vendor 都有集成测试。
 
 详见 [`docs/04-build-system.md`](docs/04-build-system.md)。
 
@@ -104,6 +113,7 @@ mathlib = { path = "../mathlib", version = "0.1.0" }
 - 客户端注册、心跳、租约过期、三种 mode（native/local_docker/remote）；
 - dependency/checksum 引用图；
 - artifact Put/Lookup/Get、依赖声明、Pin/Unpin；
+- source package registry：publish、semver version index、bundle download；
 - Trash、restore、禁用 trash 时直接删除；
 - 成本感知 GC：引用/可达性、Pin、cache limit、reuse hits、fetch cost、rarity/age 评分；
 - per-key compile action claim/complete，保证多个 Agent 只编译一次；
@@ -133,6 +143,7 @@ saq check <file|project>        类型/effect/ownership 检查
 saq build <file|project>        编译为原生可执行文件
 saq run <file|project>          编译并运行
 saq test [path]                 运行 tests/ 下的端到端程序
+saq vendor <project>            复制 registry 依赖到 vendor/
 saq abi <file|project>          输出稳定 module interface JSON
 saq hir <file>                  输出 checked HIR（调试）
 saq server                      启动全局构建服务器
@@ -156,7 +167,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 - 33 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 33 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
-- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、4 线程并发构建、server-backed remote cache、denied effect policy；
+- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor、4 线程并发构建、server-backed remote cache、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
 
@@ -169,7 +180,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 91 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 93 passed, 1 ignored
 ./target/debug/saq test .                    # 33 passed
 ```
 
@@ -198,7 +209,7 @@ draft/                  原始设计稿
 本 v0.1 明确保留的边界：
 
 - `await` 目前支持 standalone statement、`let` initializer 和 `return` value；更复杂表达式嵌套 await 会报 `T129`。
-- package 依赖当前支持 path + version 元数据，未实现完整 semver registry 下载/签名。
+- package 依赖支持 path 与 HTTP registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、`saq.lock` 和 `saq vendor`，但还没有公共中心化 registry 服务、TLS/auth 或镜像协议。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
 - trait 不支持 inheritance/associated types/default methods/specialization。
 - worker 注册/action claim 已实现，远程 worker 执行循环是后续工作。

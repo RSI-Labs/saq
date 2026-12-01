@@ -10,6 +10,8 @@ pub struct Manifest {
     pub build: BuildSettings,
     #[serde(default)]
     pub dependencies: BTreeMap<String, DependencySpec>,
+    #[serde(default)]
+    pub registry: RegistrySettings,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +27,21 @@ pub struct Package {
 
 fn default_version() -> String {
     "0.1.0".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RegistrySettings {
+    /// Registry base URL, e.g. `http://127.0.0.1:7878`. `SAQ_REGISTRY_URL`
+    /// overrides it for local/CI testing.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional Ed25519 public key (hex). When present, downloaded bundles must
+    /// carry a valid detached signature.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// Optional vendor directory, relative to the project root.
+    #[serde(default)]
+    pub vendor: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -50,18 +67,27 @@ pub enum DependencySpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DependencyDetail {
-    pub path: String,
+    /// Path dependencies keep the existing relative-path behavior.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Semver requirement for registry dependencies.
     #[serde(default)]
     pub version: Option<String>,
+    /// Optional per-dependency registry override.
+    #[serde(default)]
+    pub registry: Option<String>,
+    /// Optional expected bundle checksum (BLAKE3 hex).
+    #[serde(default)]
+    pub checksum: Option<String>,
     #[serde(default)]
     pub features: Vec<String>,
 }
 
 impl DependencySpec {
-    pub fn path(&self) -> &str {
+    pub fn path(&self) -> Option<&str> {
         match self {
-            DependencySpec::Path(path) => path,
-            DependencySpec::Detailed(detail) => &detail.path,
+            DependencySpec::Path(path) => Some(path),
+            DependencySpec::Detailed(detail) => detail.path.as_deref(),
         }
     }
 
@@ -70,5 +96,23 @@ impl DependencySpec {
             DependencySpec::Path(_) => None,
             DependencySpec::Detailed(detail) => detail.version.as_deref(),
         }
+    }
+
+    pub fn registry(&self) -> Option<&str> {
+        match self {
+            DependencySpec::Path(_) => None,
+            DependencySpec::Detailed(detail) => detail.registry.as_deref(),
+        }
+    }
+
+    pub fn checksum(&self) -> Option<&str> {
+        match self {
+            DependencySpec::Path(_) => None,
+            DependencySpec::Detailed(detail) => detail.checksum.as_deref(),
+        }
+    }
+
+    pub fn is_registry(&self) -> bool {
+        self.path().is_none() && self.version().is_some()
     }
 }

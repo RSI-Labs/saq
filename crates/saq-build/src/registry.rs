@@ -1,0 +1,1117 @@
+//! Semver registry resolution, package download, lockfiles and vendor trees.
+//!
+//! Registry packages are deterministic JSON bundles:
+//!
+//! ```json
+//! { "name": "mathlib", "version": "1.2.0", "files": { "saq.toml": "...", "src/lib.saq": "..." } }
+//! ```
+//!
+//! The registry protocol is intentionally tiny and HTTP-only:
+//!
+//! - `GET  /v1/packages/<name>`            -> `{ name, versions: [...] }`
+//! - `GET  /v1/packages/<name>/<version>`  -> bundle bytes
+//! - `POST /v1/packages`                   -> publish `{name, version, bundle, signature}`
+//!
+//! Checksums are BLAKE3 hex strings. If `registry.public_key` is configured,
+//! bundles must also carry a detached Ed25519 signature over the bundle bytes.
+
+use crate::manifest::{DependencySpec, Manifest};
+use ring::signature::{UnparsedPublicKey, ED25519};
+use saq_common::{hash_bytes, Diagnostic};
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const LOCKFILE_NAME: &str = "saq.lock";
+pub const LOCKFILE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageBundle {
+    pub name: String,
+    pub version: String,
+    pub files: BTreeMap<String, String>,
+}
+
+impl PackageBundle {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|error| error.to_string())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid package bundle: {error}"))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolveOutput {
+    pub packages: Vec<ResolvedPackage>,
+    pub lock_reused: bool,
+    pub downloads: usize,
+    pub cache_hits: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedPackage {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub checksum: String,
+    pub signature: String,
+    pub root: PathBuf,
+    pub manifest: Manifest,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Lockfile {
+    #[serde(default = "lock_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub packages: Vec<LockPackage>,
+}
+
+fn lock_version() -> u32 {
+    LOCKFILE_VERSION
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockPackage {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub checksum: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub requirements: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct IndexResponse {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    versions: Vec<IndexVersion>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct IndexVersion {
+    version: String,
+    checksum: String,
+    #[serde(default)]
+    signature: String,
+    #[serde(default)]
+    yanked: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Requirement {
+    name: String,
+    text: String,
+    req: VersionReq,
+    source: String,
+    checksum: Option<String>,
+    from: String,
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    version: Version,
+    checksum: String,
+    signature: String,
+}
+
+#[derive(Clone, Debug)]
+struct ResolveError {
+    code: &'static str,
+    message: String,
+}
+
+impl ResolveError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PackageMarker {
+    name: String,
+    version: String,
+    checksum: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct ResolvePaths<'a> {
+    pub root: &'a Path,
+    pub packages_dir: &'a Path,
+    pub lockfile_path: &'a Path,
+    pub vendor_dir: &'a Path,
+}
+
+/// Resolve all registry requirements for a project and materialize their source
+/// roots. Path-only projects return an empty output and do not create a lockfile.
+pub fn resolve_project(
+    paths: ResolvePaths<'_>,
+    manifest: &Manifest,
+) -> Result<ResolveOutput, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut base = Vec::new();
+    let mut seen = BTreeSet::new();
+    collect_manifest_requirements(
+        manifest,
+        paths.root,
+        None,
+        &mut seen,
+        &mut base,
+        &mut diagnostics,
+    );
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Err(diagnostics);
+    }
+    if base.is_empty() {
+        return Ok(ResolveOutput::default());
+    }
+    let env_url = std::env::var("SAQ_REGISTRY_URL").ok();
+    let public_key = manifest.registry.public_key.clone();
+    let lockfile = read_lockfile(paths.lockfile_path);
+
+    if let Some(lockfile) = lockfile.as_ref() {
+        if let Some(mut output) = try_lock_reuse(
+            paths,
+            &base,
+            lockfile,
+            public_key.as_deref(),
+            env_url.as_deref(),
+        ) {
+            output.lock_reused = true;
+            return Ok(output);
+        }
+    }
+
+    let mut output = full_resolve(
+        paths,
+        &base,
+        public_key.as_deref(),
+        env_url.as_deref(),
+        &mut diagnostics,
+    )?;
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Err(diagnostics);
+    }
+    output.lock_reused = false;
+    let lock = build_lockfile(&output.packages);
+    write_lockfile(paths.lockfile_path, &lock, &mut diagnostics)?;
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Err(diagnostics);
+    }
+    Ok(output)
+}
+
+fn read_lockfile(path: &Path) -> Option<Lockfile> {
+    let text = fs::read_to_string(path).ok()?;
+    toml::from_str::<Lockfile>(&text).ok()
+}
+
+fn write_lockfile(
+    path: &Path,
+    lock: &Lockfile,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), Vec<Diagnostic>> {
+    let text = match toml::to_string_pretty(lock) {
+        Ok(text) => text,
+        Err(error) => {
+            diagnostics.push(Diagnostic::error(
+                "B121",
+                format!("cannot serialize lockfile: {error}"),
+            ));
+            return Err(diagnostics.clone());
+        }
+    };
+    let temporary = path.with_extension(format!("lock.tmp.{}", std::process::id()));
+    if let Err(error) = fs::write(&temporary, text) {
+        diagnostics.push(Diagnostic::error(
+            "B121",
+            format!("cannot write {}: {error}", temporary.display()),
+        ));
+        return Err(diagnostics.clone());
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        diagnostics.push(Diagnostic::error(
+            "B121",
+            format!("cannot replace {}: {error}", path.display()),
+        ));
+        return Err(diagnostics.clone());
+    }
+    Ok(())
+}
+
+fn build_lockfile(packages: &[ResolvedPackage]) -> Lockfile {
+    let versions = packages
+        .iter()
+        .map(|package| (package.name.clone(), package.version.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut entries = packages
+        .iter()
+        .map(|package| {
+            let mut requirements = package
+                .manifest
+                .dependencies
+                .iter()
+                .filter_map(|(_, spec)| spec.version().map(ToString::to_string))
+                .collect::<Vec<_>>();
+            requirements.sort();
+            requirements.dedup();
+            let mut dependencies = package
+                .manifest
+                .dependencies
+                .iter()
+                .filter_map(|(name, _)| {
+                    versions
+                        .get(name)
+                        .map(|version| format!("{name}@{version}"))
+                })
+                .collect::<Vec<_>>();
+            dependencies.sort();
+            LockPackage {
+                name: package.name.clone(),
+                version: package.version.clone(),
+                source: package.source.clone(),
+                checksum: package.checksum.clone(),
+                signature: package.signature.clone(),
+                requirements,
+                dependencies,
+            }
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+    Lockfile {
+        version: LOCKFILE_VERSION,
+        packages: entries,
+    }
+}
+
+fn collect_manifest_requirements(
+    manifest: &Manifest,
+    base: &Path,
+    inherited_url: Option<&str>,
+    seen: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<Requirement>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let env_url = std::env::var("SAQ_REGISTRY_URL").ok();
+    let default_url = manifest.registry.url.as_deref().or(inherited_url);
+    for (name, spec) in &manifest.dependencies {
+        if spec.is_registry() {
+            let source = env_url
+                .clone()
+                .or_else(|| spec.registry().map(ToString::to_string))
+                .or_else(|| default_url.map(ToString::to_string))
+                .map(|url| url.trim_end_matches('/').to_string())
+                .filter(|url| !url.is_empty());
+            let Some(source) = source else {
+                diagnostics.push(Diagnostic::error(
+                    "B113",
+                    format!(
+                        "dependency `{name}` is a registry dependency but no `[registry].url` is configured"
+                    ),
+                ));
+                continue;
+            };
+            let text = spec.version().unwrap_or_default().to_string();
+            let req = match VersionReq::parse(&text) {
+                Ok(req) => req,
+                Err(error) => {
+                    diagnostics.push(Diagnostic::error(
+                        "B120",
+                        format!("invalid semver requirement `{text}` for `{name}`: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            out.push(Requirement {
+                name: name.clone(),
+                text,
+                req,
+                source,
+                checksum: spec.checksum().map(ToString::to_string),
+                from: "root".into(),
+            });
+        } else if let Some(path) = spec.path() {
+            if path.is_empty() {
+                diagnostics.push(Diagnostic::error(
+                    "B103",
+                    format!("dependency `{name}` needs a path or version"),
+                ));
+                continue;
+            }
+            let dependency_root = base.join(path);
+            let canonical = dependency_root
+                .canonicalize()
+                .unwrap_or_else(|_| dependency_root.clone());
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(canonical.join("saq.toml")) else {
+                // Project scanning reports the missing manifest with B102.
+                continue;
+            };
+            let Ok(dependency_manifest) = toml::from_str::<Manifest>(&text) else {
+                continue;
+            };
+            collect_manifest_requirements(
+                &dependency_manifest,
+                &canonical,
+                default_url,
+                seen,
+                out,
+                diagnostics,
+            );
+        } else {
+            diagnostics.push(Diagnostic::error(
+                "B103",
+                format!("dependency `{name}` needs a path or version"),
+            ));
+        }
+    }
+}
+
+fn registry_source(
+    manifest: &Manifest,
+    spec: &DependencySpec,
+    env_url: Option<&str>,
+) -> Option<String> {
+    env_url
+        .map(ToString::to_string)
+        .or_else(|| spec.registry().map(ToString::to_string))
+        .or_else(|| manifest.registry.url.clone())
+        .map(|url| url.trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+}
+
+fn full_resolve(
+    paths: ResolvePaths<'_>,
+    base: &[Requirement],
+    public_key: Option<&str>,
+    env_url: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<ResolveOutput, Vec<Diagnostic>> {
+    let mut chosen: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+    let mut downloads = 0;
+    let mut cache_hits = 0;
+    let mut index_cache: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
+    let mut final_requirements: BTreeMap<String, Vec<Requirement>> = BTreeMap::new();
+    let mut converged = false;
+
+    for _ in 0..64 {
+        let requirements = match expand_requirements(base, &chosen, env_url, diagnostics) {
+            Ok(requirements) => requirements,
+            Err(()) => return Err(diagnostics.clone()),
+        };
+        final_requirements = requirements.clone();
+        let mut next = BTreeMap::new();
+        let mut changed = false;
+        for (name, requirements) in &requirements {
+            let sources = requirements
+                .iter()
+                .map(|requirement| requirement.source.clone())
+                .collect::<BTreeSet<_>>();
+            if sources.len() > 1 {
+                diagnostics.push(Diagnostic::error(
+                    "B118",
+                    format!(
+                        "dependency `{name}` is requested from multiple registries: {}",
+                        sources.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+                return Err(diagnostics.clone());
+            }
+            let source = sources.into_iter().next().unwrap_or_default();
+            let reusable = chosen.get(name).and_then(|package| {
+                let version = Version::parse(&package.version).ok()?;
+                Some(package.clone()).filter(|_| {
+                    requirements
+                        .iter()
+                        .all(|requirement| requirement.req.matches(&version))
+                })
+            });
+            let package = if let Some(package) = reusable {
+                package
+            } else {
+                let (package, downloaded, hit) = match choose_package(
+                    &paths,
+                    name,
+                    &source,
+                    requirements,
+                    public_key,
+                    &mut index_cache,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        diagnostics.push(Diagnostic::error(
+                            error.code,
+                            format!("cannot resolve dependency `{name}`: {}", error.message),
+                        ));
+                        return Err(diagnostics.clone());
+                    }
+                };
+                if downloaded {
+                    downloads += 1;
+                }
+                if hit {
+                    cache_hits += 1;
+                }
+                package
+            };
+            if chosen
+                .get(name)
+                .map(|previous| previous.version != package.version)
+                .unwrap_or(true)
+            {
+                changed = true;
+            }
+            next.insert(name.clone(), package);
+        }
+        if next.len() != chosen.len() {
+            changed = true;
+        }
+        chosen = next;
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        diagnostics.push(Diagnostic::error(
+            "B122",
+            "semver resolution did not converge after 64 iterations",
+        ));
+        return Err(diagnostics.clone());
+    }
+
+    let mut packages = chosen.into_values().collect::<Vec<_>>();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    for package in &packages {
+        if let Some(requirements) = final_requirements.get(&package.name) {
+            package_requirements_sane(package, requirements, diagnostics);
+        }
+    }
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Err(diagnostics.clone());
+    }
+    Ok(ResolveOutput {
+        packages,
+        lock_reused: false,
+        downloads,
+        cache_hits,
+    })
+}
+
+fn package_requirements_sane(
+    package: &ResolvedPackage,
+    requirements: &[Requirement],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Ok(version) = Version::parse(&package.version) else {
+        return;
+    };
+    for requirement in requirements {
+        if !requirement.req.matches(&version) {
+            diagnostics.push(Diagnostic::error(
+                "B115",
+                format!(
+                    "resolved `{}` {} does not satisfy `{}` (from {})",
+                    package.name, package.version, requirement.text, requirement.from
+                ),
+            ));
+        }
+    }
+}
+
+fn expand_requirements(
+    base: &[Requirement],
+    chosen: &BTreeMap<String, ResolvedPackage>,
+    env_url: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<BTreeMap<String, Vec<Requirement>>, ()> {
+    let mut requirements: BTreeMap<String, Vec<Requirement>> = BTreeMap::new();
+    for requirement in base {
+        push_requirement(&mut requirements, requirement.clone());
+    }
+    let mut queue = requirements.keys().cloned().collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(package) = chosen.get(&name) else {
+            continue;
+        };
+        for (dependency, spec) in &package.manifest.dependencies {
+            if spec.path().is_some() {
+                diagnostics.push(Diagnostic::error(
+                    "B119",
+                    format!(
+                        "registry package `{}` {} uses unsupported path dependency `{dependency}`",
+                        package.name, package.version
+                    ),
+                ));
+                return Err(());
+            }
+            let source = registry_source(&package.manifest, spec, env_url)
+                .unwrap_or_else(|| package.source.clone());
+            let Some(text) = spec.version().map(ToString::to_string) else {
+                diagnostics.push(Diagnostic::error(
+                    "B103",
+                    format!("registry dependency `{dependency}` needs a version"),
+                ));
+                return Err(());
+            };
+            let req = match VersionReq::parse(&text) {
+                Ok(req) => req,
+                Err(error) => {
+                    diagnostics.push(Diagnostic::error(
+                        "B120",
+                        format!("invalid semver requirement `{text}` for `{dependency}`: {error}"),
+                    ));
+                    return Err(());
+                }
+            };
+            let requirement = Requirement {
+                name: dependency.clone(),
+                text,
+                req,
+                source,
+                checksum: spec.checksum().map(ToString::to_string),
+                from: format!("{} {}", package.name, package.version),
+            };
+            if push_requirement(&mut requirements, requirement) {
+                queue.push(dependency.clone());
+            }
+        }
+    }
+    Ok(requirements)
+}
+
+fn push_requirement(
+    requirements: &mut BTreeMap<String, Vec<Requirement>>,
+    requirement: Requirement,
+) -> bool {
+    let entries = requirements.entry(requirement.name.clone()).or_default();
+    if entries.iter().any(|existing| {
+        existing.text == requirement.text
+            && existing.source == requirement.source
+            && existing.checksum == requirement.checksum
+    }) {
+        return false;
+    }
+    entries.push(requirement);
+    true
+}
+
+fn choose_package(
+    paths: &ResolvePaths<'_>,
+    name: &str,
+    source: &str,
+    requirements: &[Requirement],
+    public_key: Option<&str>,
+    index_cache: &mut BTreeMap<(String, String), Vec<Candidate>>,
+) -> Result<(ResolvedPackage, bool, bool), ResolveError> {
+    let key = (source.to_string(), name.to_string());
+    if !index_cache.contains_key(&key) {
+        let index = fetch_index(source, name).map_err(|error| {
+            ResolveError::new("B114", format!("registry fetch failed: {error}"))
+        })?;
+        let mut candidates = Vec::new();
+        for entry in index.versions {
+            if entry.yanked {
+                continue;
+            }
+            let Ok(version) = Version::parse(&entry.version) else {
+                continue;
+            };
+            candidates.push(Candidate {
+                version,
+                checksum: entry.checksum,
+                signature: entry.signature,
+            });
+        }
+        candidates.sort_by(|a, b| a.version.cmp(&b.version));
+        index_cache.insert(key.clone(), candidates);
+    }
+    let candidates = index_cache.get(&key).cloned().unwrap_or_default();
+    let selected = candidates
+        .into_iter()
+        .filter(|candidate| {
+            requirements
+                .iter()
+                .all(|requirement| requirement.req.matches(&candidate.version))
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+        .ok_or_else(|| {
+            ResolveError::new(
+                "B115",
+                format!(
+                    "no published version satisfies {}",
+                    requirements
+                        .iter()
+                        .map(|requirement| requirement.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+        })?;
+    for requirement in requirements {
+        if let Some(expected) = &requirement.checksum {
+            if expected != &selected.checksum {
+                return Err(ResolveError::new(
+                    "B116",
+                    format!(
+                        "checksum for `{name}` {} is `{}`, manifest requires `{expected}`",
+                        selected.version, selected.checksum
+                    ),
+                ));
+            }
+        }
+    }
+    let (package, downloaded, hit) = materialize_package(
+        paths,
+        name,
+        &selected.version.to_string(),
+        source,
+        &selected.checksum,
+        &selected.signature,
+        public_key,
+    )
+    .map_err(|error| ResolveError::new("B116", error))?;
+    Ok((package, downloaded, hit))
+}
+
+fn materialize_package(
+    paths: &ResolvePaths<'_>,
+    name: &str,
+    version: &str,
+    source: &str,
+    checksum: &str,
+    signature: &str,
+    public_key: Option<&str>,
+) -> Result<(ResolvedPackage, bool, bool), String> {
+    let directory_name = format!("{name}-{version}");
+    let vendor = paths.vendor_dir.join(&directory_name);
+    if let Some(package) =
+        materialized_package(&vendor, name, version, checksum, signature, source, false)?
+    {
+        return Ok((package, false, true));
+    }
+    let cached = paths.packages_dir.join(&directory_name);
+    if let Some(package) =
+        materialized_package(&cached, name, version, checksum, signature, source, true)?
+    {
+        return Ok((package, false, true));
+    }
+
+    let registry_cache = paths
+        .packages_dir
+        .parent()
+        .unwrap_or(paths.packages_dir)
+        .join("registry")
+        .join(format!("{name}-{version}.saqpkg"));
+    let mut downloaded = false;
+    let bytes = if registry_cache.is_file() {
+        fs::read(&registry_cache).map_err(|error| error.to_string())?
+    } else {
+        let bytes = download_bundle(source, name, version)?;
+        downloaded = true;
+        if let Some(parent) = registry_cache.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&registry_cache, &bytes).map_err(|error| error.to_string())?;
+        bytes
+    };
+    let actual = hash_bytes(&bytes);
+    if actual != checksum {
+        return Err(format!(
+            "bundle checksum mismatch for `{name}` {version}: expected {checksum}, got {actual}"
+        ));
+    }
+    verify_signature(&bytes, signature, public_key)?;
+    let bundle = PackageBundle::decode(&bytes)?;
+    if bundle.name != name || bundle.version != version {
+        return Err(format!(
+            "bundle identity mismatch: expected `{name}` {version}, got `{}` {}",
+            bundle.name, bundle.version
+        ));
+    }
+    let package = write_bundle(&paths.packages_dir, &bundle, checksum, signature, source)?;
+    Ok((package, downloaded, false))
+}
+
+fn materialized_package(
+    directory: &Path,
+    name: &str,
+    version: &str,
+    checksum: &str,
+    signature: &str,
+    source: &str,
+    require_marker: bool,
+) -> Result<Option<ResolvedPackage>, String> {
+    if !directory.join("saq.toml").is_file() {
+        return Ok(None);
+    }
+    let marker_path = directory.join(".saq-package.json");
+    if marker_path.is_file() {
+        let marker: PackageMarker = fs::read_to_string(&marker_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .ok_or_else(|| format!("invalid package marker {}", marker_path.display()))?;
+        if marker.name != name || marker.version != version || marker.checksum != checksum {
+            return Ok(None);
+        }
+    } else if require_marker {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(directory.join("saq.toml")).map_err(|error| error.to_string())?;
+    let manifest: Manifest = toml::from_str(&text).map_err(|error| error.to_string())?;
+    if manifest.package.name != name || manifest.package.version != version {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        source: source.to_string(),
+        checksum: checksum.to_string(),
+        signature: signature.to_string(),
+        root: directory.to_path_buf(),
+        manifest,
+    }))
+}
+
+fn write_bundle(
+    packages_dir: &Path,
+    bundle: &PackageBundle,
+    checksum: &str,
+    signature: &str,
+    source: &str,
+) -> Result<ResolvedPackage, String> {
+    let manifest_text = bundle
+        .files
+        .get("saq.toml")
+        .ok_or_else(|| "package bundle has no saq.toml".to_string())?;
+    let manifest: Manifest = toml::from_str(manifest_text).map_err(|error| error.to_string())?;
+    if manifest.package.name != bundle.name || manifest.package.version != bundle.version {
+        return Err("bundle manifest identity does not match bundle header".into());
+    }
+    let directory = packages_dir.join(format!("{}-{}", bundle.name, bundle.version));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+    }
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    for (path, content) in &bundle.files {
+        let relative = safe_relative_path(path)?;
+        let target = directory.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&target, content).map_err(|error| error.to_string())?;
+    }
+    let marker = PackageMarker {
+        name: bundle.name.clone(),
+        version: bundle.version.clone(),
+        checksum: checksum.to_string(),
+    };
+    let marker_text = serde_json::to_vec_pretty(&marker).map_err(|error| error.to_string())?;
+    fs::write(directory.join(".saq-package.json"), marker_text)
+        .map_err(|error| error.to_string())?;
+    Ok(ResolvedPackage {
+        name: bundle.name.clone(),
+        version: bundle.version.clone(),
+        source: source.to_string(),
+        checksum: checksum.to_string(),
+        signature: signature.to_string(),
+        root: directory,
+        manifest,
+    })
+}
+
+fn safe_relative_path(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("empty package file path".into());
+    }
+    let candidate = Path::new(path);
+    if candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!("unsafe package path `{path}`"));
+    }
+    Ok(candidate.to_path_buf())
+}
+
+fn verify_signature(bytes: &[u8], signature: &str, public_key: Option<&str>) -> Result<(), String> {
+    let Some(public_key) = public_key.filter(|key| !key.is_empty()) else {
+        return Ok(());
+    };
+    if signature.is_empty() {
+        return Err("registry bundle has no signature but a public key is configured".into());
+    }
+    let key =
+        hex_decode(public_key).map_err(|error| format!("invalid registry public key: {error}"))?;
+    let signature = hex_decode(signature).map_err(|error| format!("invalid signature: {error}"))?;
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(bytes, &signature)
+        .map_err(|_| "registry bundle signature verification failed".to_string())
+}
+
+fn try_lock_reuse(
+    paths: ResolvePaths<'_>,
+    base: &[Requirement],
+    lockfile: &Lockfile,
+    public_key: Option<&str>,
+    env_url: Option<&str>,
+) -> Option<ResolveOutput> {
+    if lockfile.version != LOCKFILE_VERSION {
+        return None;
+    }
+    let by_name = lockfile
+        .packages
+        .iter()
+        .map(|package| (package.name.clone(), package.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut selected: BTreeMap<String, LockPackage> = BTreeMap::new();
+    let mut queue = base.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(requirement) = queue.pop() {
+        let Some(package) = by_name.get(&requirement.name).cloned() else {
+            return None;
+        };
+        let version = Version::parse(&package.version).ok()?;
+        if !requirement.req.matches(&version) || package.source != requirement.source {
+            return None;
+        }
+        if let Some(expected) = &requirement.checksum {
+            if expected != &package.checksum {
+                return None;
+            }
+        }
+        if !seen.insert(package.name.clone()) {
+            continue;
+        }
+        for dependency in &package.dependencies {
+            let (name, version) = dependency.split_once('@')?;
+            if let Some(package) = lockfile
+                .packages
+                .iter()
+                .find(|candidate| candidate.name == name && candidate.version == version)
+            {
+                queue.push(Requirement {
+                    name: name.to_string(),
+                    text: format!("={version}"),
+                    req: VersionReq::parse(&format!("={version}")).ok()?,
+                    source: package.source.clone(),
+                    checksum: Some(package.checksum.clone()),
+                    from: "lockfile".into(),
+                });
+            } else {
+                return None;
+            }
+        }
+        selected.insert(package.name.clone(), package);
+    }
+    if selected.len() != seen.len() {
+        return None;
+    }
+
+    let mut packages = Vec::new();
+    let mut downloads = 0;
+    let mut cache_hits = 0;
+    for package in selected.values() {
+        let (resolved, downloaded, hit) = match materialize_package(
+            &paths,
+            &package.name,
+            &package.version,
+            &package.source,
+            &package.checksum,
+            &package.signature,
+            public_key,
+        ) {
+            Ok(result) => result,
+            Err(_) => return None,
+        };
+        if downloaded {
+            downloads += 1;
+        }
+        if hit {
+            cache_hits += 1;
+        }
+        packages.push(resolved);
+    }
+    // Ensure the locked manifest closure still matches the lockfile.
+    for package in &packages {
+        for (name, spec) in &package.manifest.dependencies {
+            if spec.path().is_some() {
+                return None;
+            }
+            let source = registry_source(&package.manifest, spec, env_url)
+                .unwrap_or_else(|| package.source.clone());
+            let Some(requirement) = spec.version().and_then(|text| VersionReq::parse(text).ok())
+            else {
+                return None;
+            };
+            let Some(locked) = selected.get(name) else {
+                return None;
+            };
+            let Some(version) = Version::parse(&locked.version).ok() else {
+                return None;
+            };
+            if !requirement.matches(&version) || locked.source != source {
+                return None;
+            }
+        }
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(ResolveOutput {
+        packages,
+        lock_reused: true,
+        downloads,
+        cache_hits,
+    })
+}
+
+fn fetch_index(source: &str, name: &str) -> Result<IndexResponse, String> {
+    let bytes = http_get(source, &format!("/v1/packages/{name}"))?;
+    let index: IndexResponse = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid registry index for `{name}`: {error}"))?;
+    if !index.name.is_empty() && index.name != name {
+        return Err(format!(
+            "registry returned index for `{}` when `{name}` was requested",
+            index.name
+        ));
+    }
+    Ok(index)
+}
+
+fn download_bundle(source: &str, name: &str, version: &str) -> Result<Vec<u8>, String> {
+    http_get(source, &format!("/v1/packages/{name}/{version}"))
+}
+
+fn http_get(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match http_get_once(source, endpoint) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                last = error;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn http_get_once(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
+    let (host, port, prefix) = parse_http_url(source)?;
+    let path = format!("{prefix}{endpoint}");
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|error| format!("cannot connect to {host}:{port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| error.to_string())?;
+    let Some(header_end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("malformed registry response".into());
+    };
+    let header = String::from_utf8_lossy(&response[..header_end]).to_string();
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        let body = String::from_utf8_lossy(&response[header_end + 4..]).to_string();
+        return Err(format!(
+            "registry request {path} failed with HTTP {status}: {}",
+            body.trim()
+        ));
+    }
+    Ok(response[header_end + 4..].to_vec())
+}
+
+fn parse_http_url(source: &str) -> Result<(String, u16, String), String> {
+    let Some(rest) = source.strip_prefix("http://") else {
+        return Err(format!(
+            "unsupported registry URL `{source}`: only http:// is supported"
+        ));
+    };
+    let rest = rest.trim_end_matches('/');
+    let (authority, prefix) = match rest.split_once('/') {
+        Some((authority, prefix)) => (authority, format!("/{}", prefix.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|error| format!("invalid registry port: {error}"))?,
+        ),
+        None => (authority.to_string(), 80),
+    };
+    if host.is_empty() {
+        return Err("registry URL has an empty host".into());
+    }
+    Ok((host, port, prefix))
+}
+
+fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
+    if value.len() % 2 != 0 {
+        return Err("odd-length hex string".into());
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    let chars = value.as_bytes();
+    let mut index = 0;
+    while index < chars.len() {
+        let high = hex_digit(chars[index])?;
+        let low = hex_digit(chars[index + 1])?;
+        bytes.push((high << 4) | low);
+        index += 2;
+    }
+    Ok(bytes)
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_digit(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(format!("invalid hex digit `{}`", byte as char)),
+    }
+}
