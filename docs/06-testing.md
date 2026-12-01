@@ -72,7 +72,12 @@ cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
 - `force` recompiles everything;
 - path dependency package links and runs;
 - effect policy denial is reported;
-- server-backed build after local cache deletion: `compiled=0`, `remote_hits=2`.
+- server-backed build after local cache deletion: `compiled=0`, `remote_hits=2`;
+- cross-module generic dictionary ABI: opaque `identity<T>` and
+  `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
+  private dictionary and no erased definition, interface JSON exposes
+  `erased_symbol`/`dictionary_layout`, and a contract generic falls back to
+  monomorphization.
 
 ### 7. Global manager
 
@@ -96,7 +101,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 90 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 91 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -127,7 +132,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (32 programs + @test file, via `saq test`) + errors (33 cases) + 3 stress |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 91 Rust test functions (90 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
+| **Total test functions** | 92 Rust test functions (91 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -55,8 +55,9 @@ action_key = BLAKE3(
 ```
 
 The transitive source hash is conservative: changing any implementation in a
-dependency invalidates dependents, which is necessary while generic bodies are
-instantiated in caller objects. Independent modules remain cached.
+dependency invalidates dependents, which is necessary for fallback generic
+instances and dictionary method pointers. Independent modules remain cached;
+erased generic definitions themselves are cached with their defining module.
 
 ## Cache layout
 
@@ -83,8 +84,10 @@ optimization, target, contract mode and compiler version.
   for correctness? The build still analyzes the source graph to compute
   interfaces, then reuses objects.
 - On miss, the module's LLVM IR is generated with `generate_module(program,
-  options, Some(module))`. Cross-module symbols are declared; generics are
-  instantiated with `linkonce_odr`.
+  options, Some(module))`. Cross-module symbols are declared. Dictionary-safe
+  generic functions are emitted once as stable `saq_erased_*` entries and called
+  through a caller-private dictionary; other generics are instantiated with
+  `linkonce_odr`.
 - Objects are compiled with clang and written to the action directory; then CAS
   stores the content-addressed copy.
 - `force` bypasses reuse and recompiles.

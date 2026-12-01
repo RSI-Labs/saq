@@ -353,3 +353,130 @@ export async fn main() -> i64 {
         "stackful spawn leaked into IR"
     );
 }
+
+#[test]
+fn cross_module_generic_dictionary_abi_links_and_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "genericproj"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/generic.saq"),
+        r#"module lib.generic;
+export trait Scale {
+    fn scale(self: &Self, factor: i64) -> i64;
+}
+export struct Point { x: i64; }
+impl Scale for Point {
+    fn scale(self: &Point, factor: i64) -> i64 effect pure {
+        return self.x * factor;
+    }
+}
+export fn identity<T>(value: T) -> T effect pure {
+    return value;
+}
+export fn apply<T: Scale>(value: T, factor: i64) -> i64 effect pure {
+    return value.scale(factor);
+}
+export fn identity_contract<T>(value: T) -> T effect pure
+    contract {
+        ensures true;
+    }
+{
+    return value;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module main;
+import lib.generic;
+export fn main() -> i64 {
+    let point = lib.generic.Point { x: 6 };
+    print(lib.generic.apply(point, 7));
+    print("\n");
+    print(lib.generic.identity<string>("opaque"));
+    print("\n");
+    let other = lib.generic.Point { x: 9 };
+    let copy = lib.generic.identity<lib.generic.Point>(other);
+    print(copy.x);
+    print("\n");
+    print(lib.generic.identity_contract<string>("fallback"));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("genericproj");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n");
+
+    let lib_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "lib.generic")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        lib_ir.contains("define void @saq_erased_"),
+        "missing erased generic definition:\n{lib_ir}"
+    );
+    assert!(
+        lib_ir.contains("call i64 (ptr, i64)"),
+        "dictionary method call was not indirect:\n{lib_ir}"
+    );
+
+    let main_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "main")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        main_ir.contains("@.saq_dict_") && main_ir.contains("call void @saq_erased_"),
+        "cross-module call did not use the dictionary ABI:\n{main_ir}"
+    );
+    assert!(
+        !main_ir.contains("define void @saq_erased_"),
+        "caller duplicated the erased definition:\n{main_ir}"
+    );
+    assert!(
+        !main_ir.contains("define i64 @saq_f_c38d51fe3d8fb8ee"),
+        "identity was monomorphized instead of using the dictionary ABI:\n{main_ir}"
+    );
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_generic.json")).unwrap();
+    assert!(interface.contains("\"erased_compatible\": true"));
+    assert!(interface.contains("\"erased_symbol\": \"saq_erased_"));
+    assert!(interface.contains("\"method:T:Scale::scale\""));
+    assert!(
+        interface.contains("\"name\": \"identity_contract\"")
+            && interface.contains("\"erased_compatible\": false"),
+        "contract generic should fall back to monomorphization:\n{interface}"
+    );
+}

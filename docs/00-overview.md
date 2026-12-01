@@ -33,7 +33,7 @@ input/output boundary and can be cached independently.
 | Structs, tagged-union enums, fixed arrays, slices | AST/HIR/codegen/layout |
 | Functions, async, unsafe, effects | parser + checker + runtime |
 | Static trait dispatch, `dyn Trait` vtable | `HirImpl` lookup, vtable generation |
-| Generic monomorphization + const generics | HIR templates, call-site substitution |
+| Hybrid generics + const generics | in-module monomorphization; cross-module type-erased dictionary ABI |
 | Effect set propagation and policy | `effects.rs` fixed point |
 | Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |
 | Contracts (`requires`, `ensures`, `old`, `result`, invariant) | checker + LLVM runtime checks |

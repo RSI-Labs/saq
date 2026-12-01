@@ -48,6 +48,10 @@ every dependent module.
 - Extern/`extern "C"` functions: the raw C symbol (`labs`, `puts`, ...).
 - Async: the callable symbol is the wrapper returning an opaque `ptr` Task;
   `.poll` and the heap frame remain module-private.
+- Type-erased generic entry points: `saq_erased_<hash of function id>`. The
+  entry has the stable C signature `void(ptr dictionary, ptr return_slot,
+  ptr arg...)`; concrete generic layouts stay in the private dictionary and do
+  not enter the public ABI.
 - Private functions are still globally unique symbols because whole-program
   linking does not rely on source-level visibility.
 
@@ -77,6 +81,34 @@ The stable boundary records types by structural spelling. Current native layout:
 
 Public structs currently use fixed field order. `@abi(frozen)`/`@abi(resilient)`
 attributes are parsed and retained; a future ABI pass can enforce layout policy.
+
+## Erased generic dictionary ABI
+
+`InterfaceFunction` exposes the optional cross-module generic path:
+
+```json
+{
+  "name": "apply",
+  "symbol": "saq_f_...",
+  "erased_symbol": "saq_erased_...",
+  "erased_compatible": true,
+  "dictionary_layout": ["size:T", "align:T", "method:T:Scale::scale"],
+  "params": ["T", "i64"],
+  "ret": "i64",
+  "generics": ["T"]
+}
+```
+
+The dictionary field order is exactly `dictionary_layout`:
+
+- `size:T` / `align:T`: the concrete type layout used for copies;
+- `method:T:Trait::name`: one function pointer per declared trait method.
+
+The callee is `void @erased(ptr dict, ptr ret, ptr arg...)`; every argument is a
+pointer to its ABI value. The dictionary constant is private to the caller. If a
+generic function is not in the safe subset, `erased_compatible` is false and the
+caller uses `linkonce_odr` monomorphization instead. This keeps the public ABI
+stable without exposing compiler-private instantiation layouts.
 
 ## Effects in the ABI
 

@@ -123,9 +123,36 @@ The backend emits a textual LLVM module:
 Functions are generated from HIR with LLVM SSA temporaries and allocas hoisted
 into the entry block. Locals are allocas; aggregates are loaded/stored by value.
 
-Generic instantiations are keyed by `(function id, type args, const args)`;
-cross-module instantiation uses `linkonce_odr` so duplicate copies link safely.
-Cross-module calls use deterministic symbols `saq_f_<hash(id)>`.
+### Hybrid generic ABI
+
+Module-local generic calls are still monomorphized. Instantiations are keyed by
+`(function id, type args, const args)` and cross-module fallback instances use
+`linkonce_odr` so duplicate copies link safely. Non-generic cross-module calls
+use deterministic symbols `saq_f_<hash(id)>`.
+
+Generic functions that satisfy the conservative dictionary subset also get a
+stable erased entry point in their defining module:
+
+```text
+@saq_erased_<hash>(ptr dictionary, ptr return_slot, ptr arg0, ptr arg1, ...) -> void
+dictionary = { i64 size, i64 align, ptr method0, ... }
+```
+
+- Every argument and the return slot is passed by pointer; generic values are
+  copied with the dictionary's runtime `size`/`align`.
+- A trait method on `T` is loaded from the dictionary and called indirectly, so
+  the erased body has no concrete `T` layout or monomorphized callee.
+- The dictionary is a private, deterministic constant in the caller. Its field
+  order is shared with `dictionary_layout` in the module interface.
+- The compatible subset currently allows opaque `T`/`&T`/`*T` parameters,
+  unchanged generic returns, concrete locals/control flow/operators, and trait
+  methods with a `T` receiver and concrete remaining arguments/results.
+- Everything else (contracts, async, const generics, generic containers, generic
+  calls inside the body) falls back to monomorphization, so the feature is a
+  hybrid rather than a restriction on the language.
+- The stable interface records `erased_symbol`, `erased_compatible` and
+  `dictionary_layout`, allowing callers to select the erased path without
+  reading the callee body.
 
 ### Async lowering
 

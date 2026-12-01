@@ -36,12 +36,14 @@ merge moves and loans; closures by reference tie loans to the closure variable.
 This is conservative and predictable, and avoids unsound acceptance of obvious
 aliasing cases.
 
-### Monomorphization + linkonce_odr
+### Hybrid generics
 
-Generic instances are emitted in the module that uses them. Deterministic
-symbols plus `linkonce_odr` allow duplicate instances across module objects.
-This avoids a whole-program pre-instantiation pass, at the cost of some duplicate
-code in separate objects (linker folds it).
+Module-local generic calls are monomorphized. Cross-module calls to the safe
+dictionary subset use a stable erased entry (`void(ptr dict, ptr ret, ptr args...)`)
+with size/align/trait-method entries, so callers do not depend on instantiation
+layouts. Unsupported bodies keep the previous `linkonce_odr` monomorphization
+fallback with deterministic symbols. This preserves language coverage while
+providing a stable cross-module generic ABI.
 
 ### Path dependencies first
 

@@ -20,6 +20,12 @@ pub struct ModuleInterface {
 pub struct InterfaceFunction {
     pub name: String,
     pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased_symbol: Option<String>,
+    #[serde(default)]
+    pub erased_compatible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dictionary_layout: Vec<String>,
     pub params: Vec<String>,
     pub ret: String,
     pub effects: Vec<String>,
@@ -67,6 +73,36 @@ impl ModuleInterface {
             if !function.is_public {
                 continue;
             }
+            let erased = erased_compatible(program, function);
+            let dictionary_layout = if erased {
+                erased_dictionary_fields(program, function)
+                    .into_iter()
+                    .map(|field| match field {
+                        ErasedDictionaryField::Size(name) => format!("size:{name}"),
+                        ErasedDictionaryField::Align(name) => format!("align:{name}"),
+                        ErasedDictionaryField::Method {
+                            type_param,
+                            trait_id,
+                            method,
+                        } => {
+                            let trait_name = program
+                                .traits
+                                .get(&trait_id)
+                                .map(|trait_def| trait_def.name.clone())
+                                .unwrap_or_else(|| trait_id.clone());
+                            let method_name = program
+                                .traits
+                                .get(&trait_id)
+                                .and_then(|trait_def| trait_def.methods.get(method))
+                                .map(|method| method.name.clone())
+                                .unwrap_or_else(|| format!("method{method}"));
+                            format!("method:{type_param}:{trait_name}::{method_name}")
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             functions.push(InterfaceFunction {
                 name: function.name.clone(),
                 symbol: function.abi.clone().unwrap_or_else(|| {
@@ -75,6 +111,10 @@ impl ModuleInterface {
                         &saq_common::hash_bytes(function.id.as_bytes())[..16]
                     )
                 }),
+                erased_symbol: (erased && !function.generics.is_empty())
+                    .then(|| erased_symbol(&function.id)),
+                erased_compatible: erased,
+                dictionary_layout,
                 params: function
                     .params
                     .iter()

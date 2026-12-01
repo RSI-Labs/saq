@@ -21,7 +21,7 @@ cargo build --workspace
 | 数据结构 | struct、tagged-union enum（unit/tuple/struct payload）、const、type alias、struct invariant |
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
-| 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、泛型单态化、const generics |
+| 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
 | 安全 | move/borrow 检查（NLL 风格最后使用）、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
@@ -57,7 +57,7 @@ executable
 关键实现选择：
 
 - **LLVM 后端输出 textual LLVM IR，再由 clang 汇编/链接。** 这样不绑定某个 LLVM shared library 版本，同时仍使用 LLVM 的优化、寄存器分配、目标文件和链接器。每个模块生成的 LLVM IR 可以独立编译成 `.o`。
-- **泛型单态化。** HIR 保留模板；调用点按具体类型/const 参数实例化，`linkonce_odr` 保证跨模块重复实例化可以安全链接。
+- **Hybrid 泛型 ABI。** 模块内调用继续按具体类型/const 参数单态化；跨模块且落在安全子集内的泛型函数使用稳定 `saq_erased_<hash>(dict, ret, args...)` 入口，dictionary 携带 `size/align` 和 trait 方法指针，公共 ABI 不暴露实例布局。其他情况回退到 `linkonce_odr` 单态化。
 - **静态 + 动态 trait。** 静态调用直接解析到 impl；`dyn Trait` 使用 `{ data_ptr, vtable_ptr }`，vtable 是稳定顺序的 `[N x ptr]`。
 - **Async 使用 Opaque Task Handle + LLVM poll 状态机。** 每个 `async fn` lower 为 heap frame + `poll(task)`：entry 根据 state dispatch 到 resume label，await 在 child pending 时保存状态并返回 `PENDING`，`Task` 运行时以 `block_on` 驱动 waiting 链。公共 ABI 只暴露 `ptr` Task handle，不暴露 frame/state 布局。
 - **Closure 环境。** 闭包值是 `{ fn_ptr, env_ptr }`；显式捕获的变量复制或按引用存入 env，闭包函数通过隐藏 env 参数恢复捕获。
@@ -157,6 +157,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 - 33 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、4 线程并发构建、server-backed remote cache、denied effect policy；
+- 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
 
 运行：
@@ -168,8 +169,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 89 passed, 1 ignored
-./target/debug/saq test .                    # 26 passed
+cargo test --workspace -- --test-threads=1   # 91 passed, 1 ignored
+./target/debug/saq test .                    # 33 passed
 ```
 
 ## 7. 目录

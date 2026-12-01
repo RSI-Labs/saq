@@ -789,3 +789,369 @@ pub fn type_path(module: &str, name: &str, args: Vec<Ty>) -> TypePath {
         args,
     }
 }
+
+/// Stable symbol for the type-erased generic entry point of a function.
+pub fn erased_symbol(id: &str) -> String {
+    format!(
+        "saq_erased_{}",
+        &saq_common::hash_bytes(id.as_bytes())[..16]
+    )
+}
+
+/// One field of the runtime dictionary passed to an erased generic function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErasedDictionaryField {
+    Size(String),
+    Align(String),
+    Method {
+        type_param: String,
+        trait_id: TraitId,
+        method: usize,
+    },
+}
+
+/// Ordered dictionary layout shared by the interface metadata, the erased
+/// callee and every call site.
+pub fn erased_dictionary_fields(
+    program: &HirProgram,
+    function: &HirFunction,
+) -> Vec<ErasedDictionaryField> {
+    let mut fields = Vec::new();
+    for generic in function
+        .generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+    {
+        fields.push(ErasedDictionaryField::Size(generic.name.clone()));
+        fields.push(ErasedDictionaryField::Align(generic.name.clone()));
+        for bound in &generic.bounds {
+            let Some(trait_def) = program.traits.get(bound) else {
+                continue;
+            };
+            for (method, _) in trait_def.methods.iter().enumerate() {
+                fields.push(ErasedDictionaryField::Method {
+                    type_param: generic.name.clone(),
+                    trait_id: bound.clone(),
+                    method,
+                });
+            }
+        }
+    }
+    fields
+}
+
+pub fn erased_dictionary_index(
+    program: &HirProgram,
+    function: &HirFunction,
+    type_param: &str,
+    trait_id: &str,
+    method: usize,
+) -> Option<usize> {
+    erased_dictionary_fields(program, function)
+        .iter()
+        .position(|field| {
+            matches!(
+                field,
+                ErasedDictionaryField::Method {
+                    type_param: name,
+                    trait_id: id,
+                    method: index,
+                } if name == type_param && id == trait_id && *index == method
+            )
+        })
+}
+
+pub fn erased_type_param_index(function: &HirFunction, name: &str) -> Option<usize> {
+    function
+        .generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+        .position(|generic| generic.name == name)
+}
+
+/// Whether this generic function can be compiled through the opaque
+/// dictionary ABI without exposing a concrete generic layout.
+///
+/// The supported subset is intentionally conservative: generic parameters
+/// must be passed opaquely, generic values may only be borrowed for a trait
+/// method or returned unchanged, and every other value is concrete. This is
+/// enough for the hybrid ABI while monomorphization remains the fallback.
+pub fn erased_compatible(program: &HirProgram, function: &HirFunction) -> bool {
+    if function.is_async
+        || function.is_closure
+        || function.is_extern()
+        || !function.contract.is_empty()
+    {
+        return false;
+    }
+    if function
+        .generics
+        .iter()
+        .any(|generic| matches!(generic.kind, GenericKind::Const(_)))
+    {
+        return false;
+    }
+    let type_params = function
+        .generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+        .map(|generic| generic.name.clone())
+        .collect::<BTreeSet<_>>();
+    if type_params.is_empty() {
+        return false;
+    }
+    for param in &function.params {
+        if !erased_abi_type_ok(&param.ty, &type_params) {
+            return false;
+        }
+    }
+    if !erased_abi_type_ok(&function.ret, &type_params) {
+        return false;
+    }
+    let Some(body) = &function.body else {
+        return false;
+    };
+    erased_block_ok(program, body, function, &type_params)
+}
+
+fn bare_type_param(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Param(name) => Some(name),
+        _ => None,
+    }
+}
+
+fn erased_abi_type_ok(ty: &Ty, type_params: &BTreeSet<String>) -> bool {
+    match ty {
+        Ty::Param(name) => type_params.contains(name),
+        Ty::Ref { inner, .. } | Ty::Ptr(inner) => match bare_type_param(inner) {
+            Some(name) => type_params.contains(name),
+            None => !inner.contains_param(),
+        },
+        Ty::Void => true,
+        other => !other.contains_param(),
+    }
+}
+
+fn erased_block_ok(
+    program: &HirProgram,
+    block: &HirBlock,
+    function: &HirFunction,
+    type_params: &BTreeSet<String>,
+) -> bool {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { ty, init, .. } => {
+                if ty.contains_param() {
+                    return false;
+                }
+                if let Some(init) = init {
+                    if !erased_expr_ok(program, init, function, type_params) {
+                        return false;
+                    }
+                }
+            }
+            HirStmtKind::Expr(expr) => {
+                if expr.ty.contains_param() || !erased_expr_ok(program, expr, function, type_params)
+                {
+                    return false;
+                }
+            }
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    if !erased_return_ok(program, expr, function, type_params) {
+                        return false;
+                    }
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                if condition.ty.contains_param()
+                    || !erased_expr_ok(program, condition, function, type_params)
+                    || !erased_block_ok(program, body, function, type_params)
+                {
+                    return false;
+                }
+            }
+            HirStmtKind::For {
+                element_ty,
+                iter,
+                body,
+                ..
+            } => {
+                if element_ty.contains_param()
+                    || iter.ty.contains_param()
+                    || !erased_expr_ok(program, iter, function, type_params)
+                    || !erased_block_ok(program, body, function, type_params)
+                {
+                    return false;
+                }
+            }
+            HirStmtKind::Loop { body } => {
+                if !erased_block_ok(program, body, function, type_params) {
+                    return false;
+                }
+            }
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    block
+        .tail
+        .as_ref()
+        .map(|tail| erased_return_ok(program, tail, function, type_params))
+        .unwrap_or(true)
+}
+
+fn erased_return_ok(
+    program: &HirProgram,
+    expr: &HirExpr,
+    function: &HirFunction,
+    type_params: &BTreeSet<String>,
+) -> bool {
+    if let Some(name) = bare_type_param(&expr.ty) {
+        // Returning a generic value unchanged is a pure memory copy.
+        return type_params.contains(name) && matches!(expr.kind, HirExprKind::Local(_));
+    }
+    if !erased_abi_type_ok(&expr.ty, type_params) {
+        return false;
+    }
+    erased_expr_ok(program, expr, function, type_params)
+}
+
+fn erased_receiver_ok(expr: &HirExpr) -> bool {
+    match &expr.ty {
+        Ty::Ref { inner, .. } => matches!(bare_type_param(inner), Some(_)),
+        Ty::Param(_) => matches!(expr.kind, HirExprKind::Borrow { .. }),
+        _ => false,
+    }
+}
+
+fn erased_expr_ok(
+    program: &HirProgram,
+    expr: &HirExpr,
+    function: &HirFunction,
+    type_params: &BTreeSet<String>,
+) -> bool {
+    match &expr.kind {
+        HirExprKind::Local(_)
+        | HirExprKind::Int { .. }
+        | HirExprKind::Float { .. }
+        | HirExprKind::Bool(_)
+        | HirExprKind::Char(_)
+        | HirExprKind::Str(_)
+        | HirExprKind::Unit
+        | HirExprKind::Const(_) => !expr.ty.contains_param() || bare_type_param(&expr.ty).is_some(),
+        HirExprKind::SizeOf(ty) => !ty.contains_param(),
+        HirExprKind::Borrow { expr, .. } => match bare_type_param(&expr.ty) {
+            Some(name) => type_params.contains(name) && matches!(expr.kind, HirExprKind::Local(_)),
+            None => {
+                !expr.ty.contains_param() && erased_expr_ok(program, expr, function, type_params)
+            }
+        },
+        HirExprKind::Unary { op, expr: inner } => match op {
+            UnaryOp::Ref | UnaryOp::RefMut => erased_receiver_ok(expr),
+            _ => {
+                !inner.ty.contains_param()
+                    && !expr.ty.contains_param()
+                    && erased_expr_ok(program, inner, function, type_params)
+            }
+        },
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            !lhs.ty.contains_param()
+                && !rhs.ty.contains_param()
+                && !expr.ty.contains_param()
+                && erased_expr_ok(program, lhs, function, type_params)
+                && erased_expr_ok(program, rhs, function, type_params)
+        }
+        HirExprKind::Cast { expr: inner } => {
+            !inner.ty.contains_param()
+                && !expr.ty.contains_param()
+                && erased_expr_ok(program, inner, function, type_params)
+        }
+        HirExprKind::Call { target, args } => match target {
+            CallTarget::TraitMethod {
+                self_ty,
+                trait_id,
+                method,
+            } => {
+                let Some(type_param) = bare_type_param(self_ty) else {
+                    return false;
+                };
+                if !type_params.contains(type_param) || expr.ty.contains_param() {
+                    return false;
+                }
+                let Some(receiver) = args.first() else {
+                    return false;
+                };
+                if !erased_receiver_ok(receiver) {
+                    return false;
+                }
+                if erased_dictionary_index(program, function, type_param, trait_id, *method)
+                    .is_none()
+                {
+                    return false;
+                }
+                args.iter().skip(1).all(|arg| {
+                    !arg.ty.contains_param() && erased_expr_ok(program, arg, function, type_params)
+                })
+            }
+            CallTarget::Function {
+                id,
+                type_args,
+                const_args,
+            } => {
+                if !type_args.is_empty() || !const_args.is_empty() || expr.ty.contains_param() {
+                    return false;
+                }
+                let Some(callee) = program.functions.get(id) else {
+                    return false;
+                };
+                if !callee.generics.is_empty() {
+                    return false;
+                }
+                args.iter().all(|arg| {
+                    !arg.ty.contains_param() && erased_expr_ok(program, arg, function, type_params)
+                })
+            }
+            CallTarget::Intrinsic(_) => {
+                !expr.ty.contains_param()
+                    && args.iter().all(|arg| {
+                        !arg.ty.contains_param()
+                            && erased_expr_ok(program, arg, function, type_params)
+                    })
+            }
+            CallTarget::Dynamic { .. } | CallTarget::ClosureValue(_) | CallTarget::FnValue(_) => {
+                false
+            }
+        },
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            !condition.ty.contains_param()
+                && !expr.ty.contains_param()
+                && erased_expr_ok(program, condition, function, type_params)
+                && erased_block_ok(program, then_block, function, type_params)
+                && else_branch
+                    .as_ref()
+                    .map(|branch| erased_return_ok(program, branch, function, type_params))
+                    .unwrap_or(true)
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            !expr.ty.contains_param() && erased_block_ok(program, block, function, type_params)
+        }
+        HirExprKind::Assign { .. }
+        | HirExprKind::StructLit { .. }
+        | HirExprKind::EnumCtor { .. }
+        | HirExprKind::Array(_)
+        | HirExprKind::Field { .. }
+        | HirExprKind::Index { .. }
+        | HirExprKind::Deref(_)
+        | HirExprKind::Match { .. }
+        | HirExprKind::Closure { .. }
+        | HirExprKind::FnRef { .. }
+        | HirExprKind::Range { .. }
+        | HirExprKind::Await(_)
+        | HirExprKind::Old(_) => false,
+    }
+}

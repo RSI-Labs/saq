@@ -111,7 +111,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
 }
 ```
 
-- Generic functions/structs/enums are monomorphized at concrete call sites.
+- Generic functions/structs/enums are monomorphized inside their defining module.
+- Cross-module calls to dictionary-safe generic functions use a stable
+  type-erased entry point with a runtime size/align/trait-method dictionary;
+  other generic bodies fall back to cross-module monomorphization.
 - Const generics: `fn first<const N: usize>(values: [i64; N]) -> i64`.
 - Trait method calls can be written `Trait.method(receiver, ...)` or
   `receiver.method(...)`.

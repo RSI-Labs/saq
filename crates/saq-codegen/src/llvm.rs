@@ -57,7 +57,10 @@ struct Backend<'a> {
     symbols: HashMap<String, String>,
     base_symbols: HashMap<FunctionId, String>,
     scheduled: BTreeSet<String>,
+    scheduled_erased: BTreeSet<String>,
     pending: Vec<(HirFunction, String, bool)>,
+    pending_erased: Vec<(HirFunction, String)>,
+    dictionary_map: HashMap<String, String>,
     errors: Vec<Diagnostic>,
     entry_symbol: Option<String>,
     invariant_map: HashMap<String, String>,
@@ -83,7 +86,10 @@ impl<'a> Backend<'a> {
             symbols: HashMap::new(),
             base_symbols: HashMap::new(),
             scheduled: BTreeSet::new(),
+            scheduled_erased: BTreeSet::new(),
             pending: Vec::new(),
+            pending_erased: Vec::new(),
+            dictionary_map: HashMap::new(),
             errors: Vec::new(),
             entry_symbol: None,
             invariant_map: HashMap::new(),
@@ -120,6 +126,20 @@ impl<'a> Backend<'a> {
                 .as_deref()
                 .map(|module| module == function.module)
                 .unwrap_or(true);
+            if function.is_public
+                && function.body.is_some()
+                && !function.generics.is_empty()
+                && erased_compatible(self.program, &function)
+            {
+                let erased = erased_symbol(&function.id);
+                if is_local {
+                    if self.scheduled_erased.insert(function.id.clone()) {
+                        self.pending_erased.push((function.clone(), erased));
+                    }
+                } else {
+                    self.emit_erased_declaration(&function, &erased);
+                }
+            }
             if !is_local && function.generics.is_empty() && function.name != "__invariant" {
                 self.emit_symbol_declaration(&function, &symbol);
                 continue;
@@ -177,6 +197,10 @@ impl<'a> Backend<'a> {
             ("saq_task_block_on", "declare ptr @saq_task_block_on(ptr)"),
             ("saq_task_cancel", "declare void @saq_task_cancel(ptr)"),
             ("saq_task_yield", "declare ptr @saq_task_yield()"),
+            (
+                "llvm.memcpy",
+                "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
+            ),
             ("exit", "declare void @exit(i32)"),
         ] {
             self.declarations.insert(signature.to_string());
@@ -240,6 +264,26 @@ impl<'a> Backend<'a> {
         self.declarations.insert(declaration);
     }
 
+    fn emit_erased_declaration(&mut self, function: &HirFunction, symbol: &str) {
+        let mut params = vec!["ptr".to_string(), "ptr".to_string()];
+        for _ in &function.params {
+            params.push("ptr".to_string());
+        }
+        self.declarations
+            .insert(format!("declare void @{symbol}({})", params.join(", ")));
+    }
+
+    fn generate_erased_function(
+        &mut self,
+        function: &HirFunction,
+        symbol: &str,
+    ) -> Result<(), String> {
+        let mut generator = FunctionGen::new_erased(self, function, symbol.to_string(), false);
+        let body = generator.generate()?;
+        self.definitions.push_str(&body);
+        Ok(())
+    }
+
     fn run(&mut self) {
         // Entry point symbol must exist even before wrappers are generated.
         if let Some(entry) = self.program.entry.clone() {
@@ -263,6 +307,16 @@ impl<'a> Backend<'a> {
                 self.error(
                     "G004",
                     format!("function `{}`: {message}", function.id),
+                    function.span,
+                );
+            }
+        }
+        let erased = std::mem::take(&mut self.pending_erased);
+        for (function, symbol) in erased {
+            if let Err(message) = self.generate_erased_function(&function, &symbol) {
+                self.error(
+                    "G010",
+                    format!("erased function `{}`: {message}", function.id),
                     function.span,
                 );
             }
@@ -628,6 +682,117 @@ impl<'a> Backend<'a> {
         Ok(symbol)
     }
 
+    fn ensure_erased_dictionary(
+        &mut self,
+        function: &HirFunction,
+        type_args: &[Ty],
+    ) -> Result<String, String> {
+        let key = format!(
+            "{}|{}",
+            function.id,
+            type_args
+                .iter()
+                .map(|ty| ty.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if let Some(symbol) = self.dictionary_map.get(&key) {
+            return Ok(symbol.clone());
+        }
+        let type_params = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .map(|generic| generic.name.clone())
+            .collect::<Vec<_>>();
+        if type_args.len() != type_params.len() {
+            return Err(format!(
+                "erased dictionary for `{}` expects {} type argument(s), found {}",
+                function.name,
+                type_params.len(),
+                type_args.len()
+            ));
+        }
+        let mut field_tys = Vec::new();
+        let mut values = Vec::new();
+        for field in erased_dictionary_fields(self.program, function) {
+            match field {
+                ErasedDictionaryField::Size(name) => {
+                    let index = type_params
+                        .iter()
+                        .position(|param| param == &name)
+                        .ok_or_else(|| format!("unknown type parameter `{name}`"))?;
+                    let ty = type_args
+                        .get(index)
+                        .ok_or_else(|| format!("missing type argument for `{name}`"))?;
+                    let layout = layout::layout(self.program, ty, &Subst::default(), 0)?;
+                    field_tys.push("i64");
+                    values.push(format!("i64 {}", layout.size));
+                }
+                ErasedDictionaryField::Align(name) => {
+                    let index = type_params
+                        .iter()
+                        .position(|param| param == &name)
+                        .ok_or_else(|| format!("unknown type parameter `{name}`"))?;
+                    let ty = type_args
+                        .get(index)
+                        .ok_or_else(|| format!("missing type argument for `{name}`"))?;
+                    let layout = layout::layout(self.program, ty, &Subst::default(), 0)?;
+                    field_tys.push("i64");
+                    values.push(format!("i64 {}", layout.align));
+                }
+                ErasedDictionaryField::Method {
+                    type_param,
+                    trait_id,
+                    method,
+                } => {
+                    let index = type_params
+                        .iter()
+                        .position(|param| param == &type_param)
+                        .ok_or_else(|| format!("unknown type parameter `{type_param}`"))?;
+                    let ty = type_args
+                        .get(index)
+                        .ok_or_else(|| format!("missing type argument for `{type_param}`"))?;
+                    let (implementation, subst) = self
+                        .program
+                        .find_impl(&trait_id, ty)
+                        .ok_or_else(|| format!("no implementation of `{trait_id}` for `{ty}`"))?;
+                    let method_def = self
+                        .program
+                        .traits
+                        .get(&trait_id)
+                        .and_then(|trait_def| trait_def.methods.get(method))
+                        .ok_or_else(|| format!("unknown dictionary method {method}"))?;
+                    let method_id = implementation
+                        .methods
+                        .get(&method_def.name)
+                        .ok_or_else(|| format!("missing method `{}`", method_def.name))?;
+                    let impl_type_args = implementation
+                        .generics
+                        .iter()
+                        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                        .map(|generic| subst.types.get(&generic.name).cloned().unwrap_or(Ty::Error))
+                        .collect::<Vec<_>>();
+                    let symbol = self.ensure_function(method_id, &impl_type_args, &[])?;
+                    field_tys.push("ptr");
+                    values.push(format!("ptr @{symbol}"));
+                }
+            }
+        }
+        let symbol = format!(
+            "@.saq_dict_{}",
+            &saq_common::hash_bytes(key.as_bytes())[..16]
+        );
+        let ty = format!("{{ {} }}", field_tys.join(", "));
+        let _ = writeln!(
+            self.globals,
+            "{symbol} = private unnamed_addr constant {ty} {{ {} }}",
+            values.join(", ")
+        );
+        self.dictionary_map.insert(key, symbol.clone());
+        Ok(symbol)
+    }
+
     fn ensure_invariant(
         &mut self,
         struct_id: &str,
@@ -726,6 +891,13 @@ impl Value {
             ty: Ty::Void,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ErasedInfo {
+    dict_ty: String,
+    ret_ptr: String,
+    return_is_generic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1034,6 +1206,7 @@ struct FunctionGen<'a, 'b> {
     current_span: Span,
     linkonce: bool,
     async_frame: Option<AsyncFrameInfo>,
+    erased: Option<ErasedInfo>,
     async_frame_ptr: String,
     await_labels: BTreeMap<usize, String>,
     await_counter: usize,
@@ -1046,6 +1219,17 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         symbol: String,
         linkonce: bool,
         async_frame: Option<AsyncFrameInfo>,
+    ) -> Self {
+        Self::new_with_erased(backend, function, symbol, linkonce, async_frame, None)
+    }
+
+    fn new_with_erased(
+        backend: &'a mut Backend<'b>,
+        function: &HirFunction,
+        symbol: String,
+        linkonce: bool,
+        async_frame: Option<AsyncFrameInfo>,
+        erased: Option<ErasedInfo>,
     ) -> Self {
         let exit_label = "exit".to_string();
         let mut local_types = HashMap::new();
@@ -1074,13 +1258,44 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             current_span: function.span,
             linkonce,
             async_frame,
+            erased,
             async_frame_ptr: "%frame".into(),
             await_labels: BTreeMap::new(),
             await_counter: 0,
         }
     }
 
+    fn new_erased(
+        backend: &'a mut Backend<'b>,
+        function: &HirFunction,
+        symbol: String,
+        linkonce: bool,
+    ) -> Self {
+        let fields = erased_dictionary_fields(backend.program, function);
+        let mut field_tys = Vec::new();
+        for field in &fields {
+            field_tys.push(match field {
+                ErasedDictionaryField::Size(_) | ErasedDictionaryField::Align(_) => "i64",
+                ErasedDictionaryField::Method { .. } => "ptr",
+            });
+        }
+        let dict_ty = format!("{{ {} }}", field_tys.join(", "));
+        let erased = ErasedInfo {
+            dict_ty,
+            ret_ptr: "%ret".into(),
+            return_is_generic: matches!(function.ret, Ty::Param(_)),
+        };
+        Self::new_with_erased(backend, function, symbol, linkonce, None, Some(erased))
+    }
+
     fn generate(&mut self) -> Result<String, String> {
+        if self.erased.is_some() {
+            return self.generate_erased();
+        }
+        self.generate_regular()
+    }
+
+    fn generate_regular(&mut self) -> Result<String, String> {
         let subst = self.subst.clone();
         let ret_ty = layout::llvm_ty(self.backend.program, &self.function.ret, &subst)?;
         let mut params = Vec::new();
@@ -1231,6 +1446,131 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         out.push_str(&self.body);
         let _ = writeln!(out, "}}");
         Ok(out)
+    }
+
+    fn generate_erased(&mut self) -> Result<String, String> {
+        let info = self
+            .erased
+            .clone()
+            .ok_or_else(|| "missing erased context".to_string())?;
+        let linkage = if self.linkonce { "linkonce_odr " } else { "" };
+        let mut params = vec!["ptr %dict".to_string(), "ptr %ret".to_string()];
+        for param in &self.function.params {
+            params.push(format!("ptr %a{}", param.slot));
+        }
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "define {}void @{}({}) {{",
+            linkage,
+            self.symbol,
+            params.join(", ")
+        );
+        let _ = writeln!(out, "entry:");
+        for param in self.function.params.clone() {
+            self.local_types.insert(param.slot, param.ty.clone());
+            if matches!(param.ty, Ty::Param(_)) {
+                self.locals.insert(param.slot, format!("%a{}", param.slot));
+            } else {
+                let abi_ty = layout::llvm_ty(self.backend.program, &param.ty, &self.subst)?;
+                let loaded = self.temp();
+                self.emit(&format!("{loaded} = load {abi_ty}, ptr %a{}", param.slot));
+                let slot = self.alloca(&abi_ty);
+                self.emit(&format!("store {abi_ty} {loaded}, ptr {slot}"));
+                self.locals.insert(param.slot, slot);
+            }
+        }
+        if !matches!(self.function.ret, Ty::Void) && !info.return_is_generic {
+            self.ret_slot = Some(info.ret_ptr.clone());
+        }
+        let body = self.function.body.clone();
+        if let Some(body) = &body {
+            for statement in &body.statements {
+                self.gen_stmt(statement)?;
+                if self.terminated {
+                    break;
+                }
+            }
+            if !self.terminated {
+                if let Some(tail) = &body.tail {
+                    self.gen_return_expr(Some(tail))?;
+                }
+            }
+        }
+        if !self.terminated {
+            self.br(&self.exit_label.clone());
+        }
+        let _ = writeln!(self.body, "{}:", self.exit_label);
+        let _ = writeln!(self.body, "  ret void");
+        out.push_str(&self.entry_allocas);
+        out.push_str(&self.body);
+        let _ = writeln!(out, "}}");
+        Ok(out)
+    }
+
+    fn gen_return_expr(&mut self, expr: Option<&HirExpr>) -> Result<(), String> {
+        if let Some(info) = self.erased.clone() {
+            if let Some(expr) = expr {
+                if info.return_is_generic {
+                    let addr = self.gen_erased_value_addr(expr)?;
+                    let size = self.erased_size_for_ty(&expr.ty)?;
+                    self.emit(&format!(
+                        "call void @llvm.memcpy.p0.p0.i64(ptr align 1 {}, ptr align 1 {addr}, i64 {size}, i1 false)",
+                        info.ret_ptr
+                    ));
+                } else {
+                    let value = self.gen_expr(expr)?;
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    self.emit(&format!("store {ty} {}, ptr {}", value.repr, info.ret_ptr));
+                }
+            }
+            self.br(&self.exit_label.clone());
+            return Ok(());
+        }
+        if let Some(expr) = expr {
+            let value = self.gen_expr(expr)?;
+            if let Some(ret_slot) = self.ret_slot.clone() {
+                let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                self.emit(&format!("store {ty} {}, ptr {ret_slot}", value.repr));
+            }
+        }
+        self.br(&self.exit_label.clone());
+        Ok(())
+    }
+
+    fn gen_erased_value_addr(&mut self, expr: &HirExpr) -> Result<String, String> {
+        match &expr.kind {
+            HirExprKind::Local(slot) => self
+                .locals
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| format!("unknown generic local {slot}")),
+            _ => Err("a generic return value must be a local parameter".into()),
+        }
+    }
+
+    fn erased_size_for_ty(&mut self, ty: &Ty) -> Result<String, String> {
+        if let Ty::Param(name) = ty {
+            let index = erased_type_param_index(&self.function, name)
+                .ok_or_else(|| format!("unknown erased type parameter `{name}`"))?;
+            let info = self
+                .erased
+                .clone()
+                .ok_or_else(|| "missing erased context".to_string())?;
+            let field = self.temp();
+            self.emit(&format!(
+                "{field} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {}",
+                info.dict_ty,
+                index * 2
+            ));
+            let size = self.temp();
+            self.emit(&format!("{size} = load i64, ptr {field}"));
+            Ok(size)
+        } else {
+            Ok(layout::layout(self.backend.program, ty, &self.subst, 0)?
+                .size
+                .to_string())
+        }
     }
 
     fn generate_async(&mut self) -> Result<String, String> {
@@ -1646,17 +1986,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let _ = self.gen_expr(expr)?;
                 Ok(())
             }
-            HirStmtKind::Return(expr) => {
-                if let Some(expr) = expr {
-                    let value = self.gen_expr(expr)?;
-                    if let Some(ret_slot) = self.ret_slot.clone() {
-                        let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
-                        self.emit(&format!("store {ty} {}, ptr {ret_slot}", value.repr));
-                    }
-                }
-                self.br(&self.exit_label.clone());
-                Ok(())
-            }
+            HirStmtKind::Return(expr) => self.gen_return_expr(expr.as_ref()),
             HirStmtKind::Break => {
                 let Some((break_label, _)) = self.loop_stack.last().cloned() else {
                     return Err("`break` outside loop".into());
@@ -1960,6 +2290,12 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             }
             HirExprKind::Array(values) => self.gen_array(values, &expr.ty),
             HirExprKind::Local(slot) => {
+                if self.erased.is_some() && matches!(expr.ty, Ty::Param(_)) {
+                    return Err(
+                        "a type-erased value must be borrowed, returned unchanged, or passed to a trait method"
+                            .into(),
+                    );
+                }
                 let addr = self
                     .locals
                     .get(slot)
@@ -3518,6 +3854,129 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         })
     }
 
+    fn gen_erased_trait_call(
+        &mut self,
+        trait_id: &str,
+        method: usize,
+        self_ty: &Ty,
+        args: &[HirExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        let Ty::Param(type_param) = self_ty else {
+            return Err("erased trait call has a non-parameter self type".into());
+        };
+        let index = erased_dictionary_index(
+            self.backend.program,
+            &self.function,
+            type_param,
+            trait_id,
+            method,
+        )
+        .ok_or_else(|| {
+            format!("dictionary has no entry for `{type_param}:{trait_id}::{method}`")
+        })?;
+        let info = self
+            .erased
+            .clone()
+            .ok_or_else(|| "missing erased context".to_string())?;
+        let slot = self.temp();
+        self.emit(&format!(
+            "{slot} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {index}",
+            info.dict_ty
+        ));
+        let function = self.temp();
+        self.emit(&format!("{function} = load ptr, ptr {slot}"));
+        let receiver = args
+            .first()
+            .ok_or_else(|| "trait method call has no receiver".to_string())?;
+        let mut values = Vec::new();
+        if matches!(receiver.ty, Ty::Param(_)) {
+            let addr = self.gen_place_addr(receiver)?;
+            values.push(("ptr".to_string(), addr));
+        } else {
+            let value = self.gen_expr(receiver)?;
+            values.push(("ptr".to_string(), value.repr));
+        }
+        for arg in args.iter().skip(1) {
+            let value = self.gen_expr(arg)?;
+            let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+            values.push((ty, value.repr));
+        }
+        let llvm_ret = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+        let signature = format!(
+            "{llvm_ret} ({})",
+            values
+                .iter()
+                .map(|(ty, _)| ty.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let call_args = values
+            .iter()
+            .map(|(ty, repr)| format!("{ty} {repr}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if llvm_ret == "void" {
+            self.emit(&format!("call {signature} {function}({call_args})"));
+            Ok(Value::void())
+        } else {
+            let result = self.temp();
+            self.emit(&format!(
+                "{result} = call {signature} {function}({call_args})"
+            ));
+            Ok(Value {
+                repr: result,
+                ty: result_ty.clone(),
+            })
+        }
+    }
+
+    fn gen_erased_function_call(
+        &mut self,
+        function: &HirFunction,
+        id: &str,
+        type_args: &[Ty],
+        args: &[HirExpr],
+        result_ty: &Ty,
+    ) -> Result<Value, String> {
+        let symbol = erased_symbol(id);
+        let dictionary = self.backend.ensure_erased_dictionary(function, type_args)?;
+        let mut call_args = vec![format!("ptr {dictionary}")];
+        let result_llvm = if matches!(result_ty, Ty::Void) {
+            "void".to_string()
+        } else {
+            layout::llvm_ty(self.backend.program, result_ty, &self.subst)?
+        };
+        let result_slot = if result_llvm == "void" {
+            "null".to_string()
+        } else {
+            let slot = self.alloca(&result_llvm);
+            call_args.push(format!("ptr {slot}"));
+            slot
+        };
+        if result_llvm == "void" {
+            call_args.push("ptr null".to_string());
+        }
+        for arg in args {
+            let value = self.gen_expr(arg)?;
+            let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+            let slot = self.alloca(&ty);
+            self.emit(&format!("store {ty} {}, ptr {slot}", value.repr));
+            call_args.push(format!("ptr {slot}"));
+        }
+        self.emit(&format!("call void @{symbol}({})", call_args.join(", ")));
+        if result_llvm == "void" {
+            Ok(Value::void())
+        } else {
+            let value = self.temp();
+            self.emit(&format!("{value} = load {result_llvm}, ptr {result_slot}"));
+            Ok(Value {
+                repr: value,
+                ty: result_ty.clone(),
+            })
+        }
+    }
+
     fn gen_call(
         &mut self,
         target: &CallTarget,
@@ -3531,6 +3990,25 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 type_args,
                 const_args,
             } => {
+                let function = self.backend.program.functions.get(id).cloned();
+                let cross_module = match (&self.backend.local_module, &function) {
+                    (Some(local), Some(function)) => local != &function.module,
+                    _ => false,
+                };
+                if let Some(function) = function {
+                    if cross_module
+                        && const_args.is_empty()
+                        && function.is_public
+                        && !function.generics.is_empty()
+                        && type_args
+                            .iter()
+                            .all(|ty| !ty.contains_param() && !ty.contains_infer())
+                        && erased_compatible(self.backend.program, &function)
+                    {
+                        return self
+                            .gen_erased_function_call(&function, id, type_args, args, result_ty);
+                    }
+                }
                 let symbol = self.backend.ensure_function(id, type_args, const_args)?;
                 let mut values = Vec::new();
                 for arg in args {
@@ -3584,6 +4062,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 method,
                 self_ty,
             } => {
+                if self.erased.is_some() && matches!(self_ty, Ty::Param(_)) {
+                    return self.gen_erased_trait_call(trait_id, *method, self_ty, args, result_ty);
+                }
                 let trait_def = self
                     .backend
                     .program
