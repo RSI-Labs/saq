@@ -37,12 +37,14 @@ variants, generics/trait bounds, generic const params, dynamic dispatch
 (single and multi-trait), contracts/old, async/cancellation, closures (by value
 and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
-a multi-feature integration program. There are 25 `.saq` cases plus an
-`@test`-function file; `saq test .` reports 26 passing programs.
+a multi-feature integration program. Async cases include a real yield/resume
+state machine, three sequential awaits, await in a `while` loop/`if`, cancellation
+before and after suspension, and await of a cancelled task. There are 32 `.saq`
+cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 31 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 33 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -94,8 +96,8 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 89 passed, 0 failed, 1 ignored
-./target/debug/saq test .                    -> 26 passed, 0 failed
+cargo test --workspace -- --test-threads=1  -> 90 passed, 0 failed, 1 ignored
+./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
 
@@ -122,10 +124,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | conformance (25 programs + @test file) + errors (31 cases) + 3 stress |
+| driver | native conformance (32 programs + @test file, via `saq test`) + errors (33 cases) + 3 stress |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 90 Rust test functions + 26 conformance programs + 31 diagnostic cases + fuzz |
+| **Total test functions** | 91 Rust test functions (90 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

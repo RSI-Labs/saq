@@ -652,6 +652,7 @@ pub enum Intrinsic {
     Min,
     Max,
     TaskCancel,
+    YieldNow,
 }
 
 impl Intrinsic {
@@ -667,6 +668,7 @@ impl Intrinsic {
             Intrinsic::Sqrt | Intrinsic::Floor | Intrinsic::Ceil | Intrinsic::Abs => &[],
             Intrinsic::Min | Intrinsic::Max => &[],
             Intrinsic::TaskCancel => &["process"],
+            Intrinsic::YieldNow => &[],
         }
     }
 }

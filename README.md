@@ -26,7 +26,7 @@ cargo build --workspace
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
-| Async | `async fn` + `await`、Opaque Task handle、pthread 运行时、跨模块 async、async main、Task 取消运行时 |
+| Async | `async fn` + `await`、heap-frame poll 状态机 lowering、Opaque Task handle、跨模块 async、async main、Task 取消 |
 | 标准库 | `std.io`、`std.math`、`std.option`、`std.result`、`std.string` |
 
 语言参考见 [`docs/01-language.md`](docs/01-language.md)。与 draft 的逐条映射见 [`docs/00-overview.md`](docs/00-overview.md)。
@@ -59,7 +59,7 @@ executable
 - **LLVM 后端输出 textual LLVM IR，再由 clang 汇编/链接。** 这样不绑定某个 LLVM shared library 版本，同时仍使用 LLVM 的优化、寄存器分配、目标文件和链接器。每个模块生成的 LLVM IR 可以独立编译成 `.o`。
 - **泛型单态化。** HIR 保留模板；调用点按具体类型/const 参数实例化，`linkonce_odr` 保证跨模块重复实例化可以安全链接。
 - **静态 + 动态 trait。** 静态调用直接解析到 impl；`dyn Trait` 使用 `{ data_ptr, vtable_ptr }`，vtable 是稳定顺序的 `[N x ptr]`。
-- **Async 使用 Opaque Task Handle + stackful runtime。** 公共 ABI 只暴露 `ptr` Task handle，不暴露状态机布局；body/runner/wrapper 三个 LLVM 函数实现 spawn/await。这样 async 语义与跨模块 ABI 稳定，同时保留后续替换为状态机 lowering 的空间。
+- **Async 使用 Opaque Task Handle + LLVM poll 状态机。** 每个 `async fn` lower 为 heap frame + `poll(task)`：entry 根据 state dispatch 到 resume label，await 在 child pending 时保存状态并返回 `PENDING`，`Task` 运行时以 `block_on` 驱动 waiting 链。公共 ABI 只暴露 `ptr` Task handle，不暴露 frame/state 布局。
 - **Closure 环境。** 闭包值是 `{ fn_ptr, env_ptr }`；显式捕获的变量复制或按引用存入 env，闭包函数通过隐藏 env 参数恢复捕获。
 - **诊断带稳定 code。** `P***` 解析、`S***` 名称/签名、`T***` 类型/effect/contract、`B***` 所有权、`E***` effect 策略。`saq check` 返回文件/行列和源码片段。
 
@@ -153,8 +153,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 26 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async、cancellation、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
-- 31 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
+- 33 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 33 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、4 线程并发构建、server-backed remote cache、denied effect policy；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
@@ -196,7 +196,7 @@ draft/                  原始设计稿
 
 本 v0.1 明确保留的边界：
 
-- async 采用 stackful opaque handle，尚未 lower 成 LLVM 状态机；公共 ABI 已经是稳定的 opaque handle。
+- `await` 目前支持 standalone statement、`let` initializer 和 `return` value；更复杂表达式嵌套 await 会报 `T129`。
 - package 依赖当前支持 path + version 元数据，未实现完整 semver registry 下载/签名。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
 - trait 不支持 inheritance/associated types/default methods/specialization。

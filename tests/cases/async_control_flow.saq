@@ -1,0 +1,24 @@
+// expect: 3
+// expect: 7
+module test.async_control;
+async fn step(value: i64) -> i64 effect pure {
+    await yield_now();
+    return value + 1;
+}
+async fn main() -> i64 {
+    let mut index: i64 = 0;
+    let mut total: i64 = 0;
+    while index < 3 {
+        let value = await step(index);
+        total += value;
+        index += 1;
+    }
+    print(index);
+    print("\n");
+    if total > 0 {
+        let extra = await step(total);
+        print(extra);
+        print("\n");
+    }
+    return 0;
+}

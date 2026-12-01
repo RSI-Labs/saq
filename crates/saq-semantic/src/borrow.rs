@@ -560,9 +560,7 @@ impl<'a> BorrowChecker<'a> {
                     }
                     _ => {}
                 }
-                let arg_mode = if let CallTarget::Intrinsic(Intrinsic::TaskCancel) = target {
-                    Mode::Move
-                } else if matches!(target, CallTarget::Intrinsic(_)) {
+                let arg_mode = if matches!(target, CallTarget::Intrinsic(_)) {
                     Mode::Read
                 } else {
                     Mode::Move

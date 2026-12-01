@@ -37,7 +37,7 @@ input/output boundary and can be cached independently.
 | Effect set propagation and policy | `effects.rs` fixed point |
 | Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |
 | Contracts (`requires`, `ensures`, `old`, `result`, invariant) | checker + LLVM runtime checks |
-| Async/await as opaque handle | LLVM wrapper + pthread task runtime |
+| Async/await as opaque handle | heap-frame poll state machine + cooperative Task runtime |
 | Exhaustive matching with bindings/guards | checker coverage + codegen |
 | Explicit unsafe and FFI | unsafe depth, ABI declarations |
 | Stable module ABI metadata | interface JSON with symbols/effects/layout strings |
@@ -63,9 +63,10 @@ input/output boundary and can be cached independently.
 
 1. **Textual LLVM IR instead of linking libLLVM.** Reproducible across LLVM
    versions and easy to inspect. `clang` applies optimization and target codegen.
-2. **Stackful async behind an opaque handle.** Keeps the public ABI stable and
-   avoids exposing state-machine layout. Replacing it with lowering is a
-   backend-only change.
+2. **Explicit poll state machine behind an opaque handle.** Each async body is
+   lowered to a heap frame and a `poll(task) -> i32` CFG. `await` saves the
+   resume state and returns pending when the child is not ready; `block_on`
+   drives the waiting chain. The public ABI still exposes only `ptr`.
 3. **Conservative borrow checker.** Last-use based loan expiry catches common
    NLL cases without a full region solver. It rejects some complex escaping
    patterns rather than accepting unsound ones.

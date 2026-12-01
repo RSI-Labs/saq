@@ -406,6 +406,20 @@ impl<'a> FunctionChecker<'a> {
         self.contract_phase = ContractPhase::Body;
 
         let body_hir = self.check_block(body, Some(&ret));
+        if self.info.is_async {
+            let path = self
+                .ctx
+                .modules
+                .get(self.module())
+                .and_then(|module| module.path.clone());
+            check_async_refs_across_await(
+                &body_hir,
+                body.span,
+                path.clone(),
+                &mut self.ctx.diagnostics,
+            );
+            check_async_await_positions(&body_hir, path, &mut self.ctx.diagnostics);
+        }
         if !matches!(self.resolve_ty(&ret), Ty::Void)
             && body_hir.tail.is_none()
             && !block_always_returns(&body_hir)
@@ -2978,6 +2992,7 @@ impl<'a> FunctionChecker<'a> {
             "free" => Intrinsic::Free,
             "len" => Intrinsic::Len,
             "size_of" => Intrinsic::SizeOf,
+            "yield_now" => Intrinsic::YieldNow,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -2987,6 +3002,19 @@ impl<'a> FunctionChecker<'a> {
             _ => return None,
         };
         let result = match intrinsic {
+            Intrinsic::YieldNow => {
+                if !args.is_empty() {
+                    self.error("T127", "`yield_now()` takes no arguments", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::YieldNow),
+                        args: Vec::new(),
+                    },
+                    Ty::Task(Box::new(Ty::Void)),
+                    span,
+                ));
+            }
             Intrinsic::TaskCancel => {
                 let value = args
                     .first()
@@ -3429,15 +3457,26 @@ impl<'a> FunctionChecker<'a> {
             }
         }
 
-        if let Ty::Task(_) = &receiver_ty {
+        if let Ty::Task(inner) = &receiver_ty {
             if method_name == "cancel" {
                 if !args.is_empty() {
                     self.error("T123", "`Task.cancel()` takes no arguments", span);
                 }
+                let reference = HirExpr::new(
+                    HirExprKind::Borrow {
+                        mutable: false,
+                        expr: Box::new(receiver),
+                    },
+                    Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Task(inner.clone())),
+                    },
+                    span,
+                );
                 return HirExpr::new(
                     HirExprKind::Call {
                         target: CallTarget::Intrinsic(Intrinsic::TaskCancel),
-                        args: vec![receiver],
+                        args: vec![reference],
                     },
                     Ty::Void,
                     span,
@@ -4602,6 +4641,390 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
 
 // ----------------------------------------------------------------------
 // small helpers
+
+fn check_async_refs_across_await(
+    body: &HirBlock,
+    function_span: Span,
+    path: Option<std::path::PathBuf>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut locals: BTreeMap<LocalId, (Ty, usize, usize)> = BTreeMap::new();
+    let mut uses: Vec<(LocalId, usize)> = Vec::new();
+    let mut awaits: Vec<usize> = Vec::new();
+    collect_async_decls_block(body, &mut locals);
+    collect_async_uses_block(body, &mut uses, &mut awaits);
+    for await_start in awaits {
+        for (slot, (ty, decl_start, scope_end)) in &locals {
+            if !matches!(ty, Ty::Ref { mutable: true, .. }) {
+                continue;
+            }
+            if *decl_start >= await_start || await_start >= *scope_end {
+                continue;
+            }
+            if uses
+                .iter()
+                .any(|(used, use_end)| used == slot && *use_end > await_start)
+                || *scope_end > await_start
+            {
+                let mut diagnostic = Diagnostic::error(
+                    "T126",
+                    "a mutable reference cannot live across an `await` in v0.1",
+                )
+                .at(Span::new(*decl_start, await_start))
+                .note_line("drop or reborrow the mutable reference before awaiting")
+                .note_line(format!("function span {function_span}"));
+                if let Some(path) = &path {
+                    diagnostic = diagnostic.in_file(path.clone());
+                }
+                diagnostics.push(diagnostic);
+            }
+        }
+    }
+}
+
+fn check_async_await_positions(
+    body: &HirBlock,
+    path: Option<std::path::PathBuf>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    fn report(span: Span, path: &Option<std::path::PathBuf>, diagnostics: &mut Vec<Diagnostic>) {
+        let mut diagnostic = Diagnostic::error(
+            "T129",
+            "`await` must be a standalone statement, a `let` initializer, or a `return` value",
+        )
+        .at(span)
+        .note_line("assign the awaited value to a local before using it in a larger expression");
+        if let Some(path) = path {
+            diagnostic = diagnostic.in_file(path.clone());
+        }
+        diagnostics.push(diagnostic);
+    }
+    fn scan_expr(
+        expr: &HirExpr,
+        direct: bool,
+        path: &Option<std::path::PathBuf>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let HirExprKind::Await(inner) = &expr.kind {
+            if !direct {
+                report(expr.span, path, diagnostics);
+            }
+            scan_expr(inner, false, path, diagnostics);
+            return;
+        }
+        match &expr.kind {
+            HirExprKind::Unary { expr, .. }
+            | HirExprKind::Cast { expr }
+            | HirExprKind::Borrow { expr, .. }
+            | HirExprKind::Deref(expr)
+            | HirExprKind::Old(expr) => scan_expr(expr, false, path, diagnostics),
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                scan_expr(lhs, false, path, diagnostics);
+                scan_expr(rhs, false, path, diagnostics);
+            }
+            HirExprKind::Assign { value, .. } => scan_expr(value, false, path, diagnostics),
+            HirExprKind::Call { args, .. } => {
+                for arg in args {
+                    scan_expr(arg, false, path, diagnostics);
+                }
+            }
+            HirExprKind::StructLit { fields, .. }
+            | HirExprKind::EnumCtor { fields, .. }
+            | HirExprKind::Array(fields) => {
+                for field in fields {
+                    scan_expr(field, false, path, diagnostics);
+                }
+            }
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                scan_expr(condition, false, path, diagnostics);
+                scan_block(then_block, path, diagnostics);
+                if let Some(branch) = else_branch {
+                    scan_expr(branch, false, path, diagnostics);
+                }
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                scan_expr(scrutinee, false, path, diagnostics);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        scan_expr(guard, false, path, diagnostics);
+                    }
+                    scan_expr(&arm.body, false, path, diagnostics);
+                }
+            }
+            HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+                scan_block(block, path, diagnostics)
+            }
+            HirExprKind::Closure { .. } => {}
+            _ => {}
+        }
+    }
+    fn scan_block(
+        block: &HirBlock,
+        path: &Option<std::path::PathBuf>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for statement in &block.statements {
+            match &statement.kind {
+                HirStmtKind::Let { init, .. } => {
+                    if let Some(init) = init {
+                        scan_expr(
+                            init,
+                            matches!(init.kind, HirExprKind::Await(_)),
+                            path,
+                            diagnostics,
+                        );
+                    }
+                }
+                HirStmtKind::Expr(expr) => {
+                    scan_expr(
+                        expr,
+                        matches!(expr.kind, HirExprKind::Await(_)),
+                        path,
+                        diagnostics,
+                    );
+                }
+                HirStmtKind::Return(value) => {
+                    if let Some(value) = value {
+                        scan_expr(
+                            value,
+                            matches!(value.kind, HirExprKind::Await(_)),
+                            path,
+                            diagnostics,
+                        );
+                    }
+                }
+                HirStmtKind::While { condition, body } => {
+                    scan_expr(condition, false, path, diagnostics);
+                    scan_block(body, path, diagnostics);
+                }
+                HirStmtKind::For { iter, body, .. } => {
+                    scan_expr(iter, false, path, diagnostics);
+                    scan_block(body, path, diagnostics);
+                }
+                HirStmtKind::Loop { body } => scan_block(body, path, diagnostics),
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            scan_expr(tail, false, path, diagnostics);
+        }
+    }
+    scan_block(body, &path, diagnostics);
+}
+
+fn collect_async_decls_block(block: &HirBlock, locals: &mut BTreeMap<LocalId, (Ty, usize, usize)>) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { slot, ty, .. } => {
+                locals.insert(*slot, (ty.clone(), statement.span.start, block.span.end));
+            }
+            HirStmtKind::For {
+                slot,
+                element_ty,
+                body,
+                ..
+            } => {
+                locals.insert(
+                    *slot,
+                    (element_ty.clone(), statement.span.start, block.span.end),
+                );
+                collect_async_decls_block(body, locals);
+            }
+            HirStmtKind::While { body, .. } | HirStmtKind::Loop { body } => {
+                collect_async_decls_block(body, locals);
+            }
+            HirStmtKind::Expr(expr) => collect_async_decls_expr(expr, locals),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    collect_async_decls_expr(expr, locals);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_async_decls_expr(tail, locals);
+    }
+}
+
+fn collect_async_decls_expr(expr: &HirExpr, locals: &mut BTreeMap<LocalId, (Ty, usize, usize)>) {
+    match &expr.kind {
+        HirExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_async_decls_block(then_block, locals);
+            if let Some(branch) = else_branch {
+                collect_async_decls_expr(branch, locals);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_async_pattern_decls(&arm.pattern, arm.span.end, locals);
+                collect_async_decls_expr(&arm.body, locals);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_async_decls_block(block, locals)
+        }
+        _ => {}
+    }
+}
+
+fn collect_async_pattern_decls(
+    pattern: &HirPattern,
+    scope_end: usize,
+    locals: &mut BTreeMap<LocalId, (Ty, usize, usize)>,
+) {
+    match &pattern.kind {
+        HirPatternKind::Binding { slot, .. } => {
+            locals.insert(*slot, (pattern.ty.clone(), pattern.span.start, scope_end));
+        }
+        HirPatternKind::Enum { payload, .. } => {
+            for pattern in payload {
+                collect_async_pattern_decls(pattern, scope_end, locals);
+            }
+        }
+        HirPatternKind::Or(alternatives) => {
+            for pattern in alternatives {
+                collect_async_pattern_decls(pattern, scope_end, locals);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_async_uses_block(
+    block: &HirBlock,
+    uses: &mut Vec<(LocalId, usize)>,
+    awaits: &mut Vec<usize>,
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_async_uses_expr(init, uses, awaits);
+                }
+            }
+            HirStmtKind::Expr(expr) => collect_async_uses_expr(expr, uses, awaits),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    collect_async_uses_expr(expr, uses, awaits);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_async_uses_expr(condition, uses, awaits);
+                collect_async_uses_block(body, uses, awaits);
+            }
+            HirStmtKind::For { iter, body, .. } => {
+                collect_async_uses_expr(iter, uses, awaits);
+                collect_async_uses_block(body, uses, awaits);
+            }
+            HirStmtKind::Loop { body } => collect_async_uses_block(body, uses, awaits),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_async_uses_expr(tail, uses, awaits);
+    }
+}
+
+fn collect_async_uses_expr(
+    expr: &HirExpr,
+    uses: &mut Vec<(LocalId, usize)>,
+    awaits: &mut Vec<usize>,
+) {
+    match &expr.kind {
+        HirExprKind::Local(slot) => uses.push((*slot, expr.span.end)),
+        HirExprKind::Await(inner) => {
+            awaits.push(expr.span.start);
+            collect_async_uses_expr(inner, uses, awaits);
+        }
+        HirExprKind::Field { base, .. } => collect_async_uses_expr(base, uses, awaits),
+        HirExprKind::Index { base, index } => {
+            collect_async_uses_expr(base, uses, awaits);
+            collect_async_uses_expr(index, uses, awaits);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Old(expr) => collect_async_uses_expr(expr, uses, awaits),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_async_uses_expr(lhs, uses, awaits);
+            collect_async_uses_expr(rhs, uses, awaits);
+        }
+        HirExprKind::Assign { target, value, .. } => {
+            collect_async_place_uses(target, uses, awaits);
+            collect_async_uses_expr(value, uses, awaits);
+        }
+        HirExprKind::Call { args, target } => {
+            if let CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) = target {
+                collect_async_uses_expr(callee, uses, awaits);
+            }
+            for arg in args {
+                collect_async_uses_expr(arg, uses, awaits);
+            }
+        }
+        HirExprKind::StructLit { fields, .. }
+        | HirExprKind::EnumCtor { fields, .. }
+        | HirExprKind::Array(fields) => {
+            for field in fields {
+                collect_async_uses_expr(field, uses, awaits);
+            }
+        }
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_async_uses_expr(condition, uses, awaits);
+            collect_async_uses_block(then_block, uses, awaits);
+            if let Some(branch) = else_branch {
+                collect_async_uses_expr(branch, uses, awaits);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_async_uses_expr(scrutinee, uses, awaits);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_async_uses_expr(guard, uses, awaits);
+                }
+                collect_async_uses_expr(&arm.body, uses, awaits);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_async_uses_block(block, uses, awaits)
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                collect_async_uses_expr(&capture.source, uses, awaits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_async_place_uses(
+    place: &HirPlace,
+    uses: &mut Vec<(LocalId, usize)>,
+    awaits: &mut Vec<usize>,
+) {
+    match place {
+        HirPlace::Local(slot) => uses.push((*slot, 0)),
+        HirPlace::Field { base, .. } => collect_async_place_uses(base, uses, awaits),
+        HirPlace::Index { base, index } => {
+            collect_async_place_uses(base, uses, awaits);
+            collect_async_uses_expr(index, uses, awaits);
+        }
+        HirPlace::Deref(expr) => collect_async_uses_expr(expr, uses, awaits),
+    }
+}
 
 fn int_suffix_ty(suffix: &str) -> Option<Ty> {
     Some(match suffix {

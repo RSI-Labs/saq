@@ -129,18 +129,43 @@ Cross-module calls use deterministic symbols `saq_f_<hash(id)>`.
 
 ### Async lowering
 
-For `async fn f(args) -> T`:
+Async functions are lowered to an explicit **poll state machine**, not a
+thread/stackful runtime and not compiler-internal coroutine layout:
 
 ```text
-@f.body(args...) -> T          normal body
-@f.runner(ptr ctx) -> ptr      unpack ctx, call body, heap-box result
-@f(args...) -> ptr             heap-allocate ctx, saq_task_spawn(runner)
+@f(args...) -> ptr                 wrapper: allocate zeroed frame + Task
+@f.poll(ptr task) -> i32           state machine (0=done, 1=pending, 2=waiting)
 ```
 
-`await` calls `saq_task_await`, loads the result from the box, and frees the box.
-The C runtime uses `pthread_create`/`pthread_join`; task handles are opaque.
-This keeps the public ABI stable and allows a future state-machine lowering to
-be an internal backend change.
+The heap frame contains:
+
+- `state: i32`, `child: ptr`, every persistent local, and the result slot;
+- the layout is compiler-private; only the opaque `ptr` Task crosses modules.
+
+`poll` starts with a dispatch block:
+
+```llvm
+switch i32 %state, label %init [ i32 1, label %await.check.0, ... ]
+```
+
+- state 0 executes `init` (contracts) then the body;
+- an `await` stores the child task, branches to a check block, polls the child,
+  and on pending calls `saq_task_wait`, stores its resume state, and returns
+  `2`; on ready it loads the child result, destroys the child, and continues at
+  `await.resume.N`;
+- resuming dispatches directly to `await.check.N`, so control flow and all
+  locals survive suspension;
+- normal completion calls `saq_task_complete(task, result, size)` and returns
+  `0`.
+
+The runtime `saq_task_block_on` drives a task and recursively drains any
+`waiting` child. Cancellation is cooperative: `Task.cancel()` marks the task
+and its waiting chain cancelled, frees the frame, and zeros the result buffer;
+awaiting a cancelled task yields its zeroed result.
+
+Current syntax restriction: `await` must be a standalone statement, a `let`
+initializer, or a `return` value (`T129`), and a mutable reference may not live
+across an await (`T126`). These are checked before lowering.
 
 ### Closures
 
@@ -153,8 +178,9 @@ capture slots from it.
 
 `saq-codegen/src/runtime.c` provides print functions (integers/floats/bool/
 char/UTF-8 strings), panic/assert/contract/bounds/divide-by-zero failures,
-`malloc`-backed alloc/free, string equality/ordering, pthread task spawn/await/
-cancel, and math helpers. Clang links it into every executable.
+`malloc`-backed alloc/free, string equality/ordering, cooperative Task
+state-machine scheduling/cancel/yield, and math helpers. Clang links it into
+every executable.
 
 ## Diagnostics
 

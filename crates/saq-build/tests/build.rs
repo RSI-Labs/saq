@@ -291,3 +291,65 @@ entry = "src/m0.saq"
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(run(&executable), "7\n");
 }
+
+#[test]
+fn cross_module_async_state_machine_links_and_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "asyncproj"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/tasks.saq"),
+        r#"module lib.tasks;
+export async fn compute(value: i64) -> i64 effect pure {
+    await yield_now();
+    return value + 1;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module main;
+import lib.tasks;
+export async fn main() -> i64 {
+    let value = await lib.tasks.compute(41);
+    print(value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("asyncproj");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+    let ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "lib.tasks")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        ir.contains(".poll(ptr %task)"),
+        "missing poll state machine"
+    );
+    assert!(
+        !ir.contains("saq_task_spawn"),
+        "stackful spawn leaked into IR"
+    );
+}

@@ -46,8 +46,8 @@ every dependent module.
 - Impl methods: same scheme over the resolved function ID, which includes module,
   impl index and self-type key.
 - Extern/`extern "C"` functions: the raw C symbol (`labs`, `puts`, ...).
-- Async: the callable symbol is the spawn wrapper returning `ptr`; `.body` and
-  `.runner` remain module-private.
+- Async: the callable symbol is the wrapper returning an opaque `ptr` Task;
+  `.poll` and the heap frame remain module-private.
 - Private functions are still globally unique symbols because whole-program
   linking does not rely on source-level visibility.
 

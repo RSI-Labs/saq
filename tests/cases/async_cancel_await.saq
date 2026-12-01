@@ -1,0 +1,14 @@
+// expect: 0
+module test.async_cancel_await;
+async fn worker() -> i64 effect pure {
+    await yield_now();
+    return 99;
+}
+async fn main() -> i64 {
+    let task = worker();
+    task.cancel();
+    let value = await task;
+    print(value);
+    print("\n");
+    return 0;
+}

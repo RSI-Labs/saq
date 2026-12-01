@@ -2,7 +2,6 @@
 // every native Saq program. It deliberately contains no GC: ownership handles
 // deallocation and async task handles are opaque to the ABI.
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,52 +138,134 @@ int saq_str_cmp(const char *a, unsigned long long a_len, const char *b, unsigned
 }
 
 typedef struct SaqTask {
-    pthread_t thread;
-    void *(*fn)(void *);
-    void *arg;
+    int (*poll)(void *frame);
+    void *frame;
     void *result;
+    unsigned long long result_size;
     int done;
+    int cancelled;
+    struct SaqTask *waiting;
 } SaqTask;
 
-static void *saq_task_entry(void *raw) {
-    SaqTask *task = (SaqTask *)raw;
-    task->result = task->fn(task->arg);
-    task->done = 1;
-    return NULL;
-}
-
-SaqTask *saq_task_spawn(void *(*fn)(void *), void *arg) {
+SaqTask *saq_task_new(void *poll, void *frame, unsigned long long result_size) {
     SaqTask *task = (SaqTask *)calloc(1, sizeof(SaqTask));
     if (task == NULL) {
         fputs("saq task allocation failed\n", stderr);
         abort();
     }
-    task->fn = fn;
-    task->arg = arg;
-    if (pthread_create(&task->thread, NULL, saq_task_entry, task) != 0) {
-        fputs("saq task spawn failed\n", stderr);
+    task->poll = (int (*)(void *))poll;
+    task->frame = frame;
+    task->result_size = result_size == 0 ? 1 : result_size;
+    task->result = calloc(1, (size_t)task->result_size);
+    if (task->result == NULL) {
+        fputs("saq task result allocation failed\n", stderr);
         abort();
     }
     return task;
 }
 
-void *saq_task_await(SaqTask *task) {
-    if (task == NULL) {
-        return NULL;
-    }
-    pthread_join(task->thread, NULL);
-    void *result = task->result;
-    free(task);
-    return result;
-}
+void *saq_task_frame(SaqTask *task) { return task == NULL ? NULL : task->frame; }
 
-void saq_task_cancel(SaqTask *task) {
+int saq_task_cancelled(SaqTask *task) { return task != NULL && task->cancelled; }
+
+void saq_task_complete(SaqTask *task, const void *result, unsigned long long size) {
     if (task == NULL) {
         return;
     }
-    pthread_cancel(task->thread);
-    pthread_join(task->thread, NULL);
+    if (size > 0 && result != NULL) {
+        if (size > task->result_size) {
+            void *grown = realloc(task->result, (size_t)size);
+            if (grown == NULL) {
+                fputs("saq task result grow failed\n", stderr);
+                abort();
+            }
+            task->result = grown;
+            task->result_size = size;
+        }
+        memcpy(task->result, result, (size_t)size);
+    }
+    task->done = 1;
+}
+
+int saq_task_poll(SaqTask *task) {
+    if (task == NULL || task->done || task->cancelled) {
+        return 0;
+    }
+    int status = task->poll(task);
+    if (status == 0) {
+        task->done = 1;
+    }
+    return status;
+}
+
+void saq_task_wait(SaqTask *parent, SaqTask *child) {
+    if (parent != NULL) {
+        parent->waiting = child;
+    }
+}
+
+void *saq_task_result(SaqTask *task) { return task == NULL ? NULL : task->result; }
+
+void saq_task_destroy(SaqTask *task) {
+    if (task == NULL) {
+        return;
+    }
+    task->waiting = NULL;
+    free(task->frame);
+    free(task->result);
     free(task);
+}
+
+void saq_task_cancel(SaqTask *task) {
+    if (task == NULL || task->done) {
+        return;
+    }
+    task->cancelled = 1;
+    task->done = 1;
+    if (task->waiting != NULL) {
+        SaqTask *child = task->waiting;
+        task->waiting = NULL;
+        saq_task_cancel(child);
+        saq_task_destroy(child);
+    }
+    free(task->frame);
+    task->frame = NULL;
+}
+
+static int saq_yield_poll(void *task_ptr) {
+    SaqTask *task = (SaqTask *)task_ptr;
+    int *polls = (int *)task->frame;
+    if (polls == NULL) {
+        return 0;
+    }
+    (*polls)++;
+    return *polls > 1 ? 0 : 1;
+}
+
+SaqTask *saq_task_yield(void) {
+    int *polls = (int *)calloc(1, sizeof(int));
+    if (polls == NULL) {
+        fputs("saq yield allocation failed\n", stderr);
+        abort();
+    }
+    return saq_task_new((void *)saq_yield_poll, polls, 1);
+}
+
+void *saq_task_block_on(SaqTask *task) {
+    if (task == NULL) {
+        return NULL;
+    }
+    while (!task->done && !task->cancelled) {
+        int status = saq_task_poll(task);
+        if (status == 2 && task->waiting != NULL) {
+            SaqTask *child = task->waiting;
+            task->waiting = NULL;
+            saq_task_block_on(child);
+        } else if (status == 0) {
+            break;
+        }
+    }
+    return task->result;
 }
 
 // Runtime services used by the standard library.

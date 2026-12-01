@@ -1,0 +1,12 @@
+// expect: 42
+module test.async_yield;
+async fn compute() -> i64 effect pure {
+    await yield_now();
+    return 42;
+}
+async fn main() -> i64 {
+    let value = await compute();
+    print(value);
+    print("\n");
+    return 0;
+}

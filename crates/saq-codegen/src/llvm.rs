@@ -10,7 +10,7 @@ use saq_ast::UnaryOp;
 use saq_common::{CompileOptions, Diagnostic, Span};
 use saq_semantic::hir::*;
 use saq_semantic::ty::{ArraySize, Subst, Ty};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug)]
@@ -163,9 +163,20 @@ impl<'a> Backend<'a> {
                 "saq_str_cmp",
                 "declare i32 @saq_str_cmp(ptr, i64, ptr, i64)",
             ),
-            ("saq_task_spawn", "declare ptr @saq_task_spawn(ptr, ptr)"),
-            ("saq_task_await", "declare ptr @saq_task_await(ptr)"),
+            ("saq_task_new", "declare ptr @saq_task_new(ptr, ptr, i64)"),
+            ("saq_task_frame", "declare ptr @saq_task_frame(ptr)"),
+            ("saq_task_cancelled", "declare i1 @saq_task_cancelled(ptr)"),
+            (
+                "saq_task_complete",
+                "declare void @saq_task_complete(ptr, ptr, i64)",
+            ),
+            ("saq_task_poll", "declare i32 @saq_task_poll(ptr)"),
+            ("saq_task_result", "declare ptr @saq_task_result(ptr)"),
+            ("saq_task_destroy", "declare void @saq_task_destroy(ptr)"),
+            ("saq_task_wait", "declare void @saq_task_wait(ptr, ptr)"),
+            ("saq_task_block_on", "declare ptr @saq_task_block_on(ptr)"),
             ("saq_task_cancel", "declare void @saq_task_cancel(ptr)"),
+            ("saq_task_yield", "declare ptr @saq_task_yield()"),
             ("exit", "declare void @exit(i32)"),
         ] {
             self.declarations.insert(signature.to_string());
@@ -391,7 +402,8 @@ impl<'a> Backend<'a> {
         if function.is_async {
             self.generate_async_function(function, symbol, linkonce)
         } else {
-            let mut generator = FunctionGen::new(self, function, symbol.to_string(), linkonce);
+            let mut generator =
+                FunctionGen::new(self, function, symbol.to_string(), linkonce, None);
             let body = generator.generate()?;
             self.definitions.push_str(&body);
             Ok(())
@@ -404,112 +416,64 @@ impl<'a> Backend<'a> {
         symbol: &str,
         linkonce: bool,
     ) -> Result<(), String> {
-        let body_symbol = format!("{symbol}.body");
-        let mut generator = FunctionGen::new(self, function, body_symbol.clone(), linkonce);
-        let body = generator.generate()?;
-        self.definitions.push_str(&body);
-        let prefix = if linkonce { "linkonce_odr " } else { "" };
-
         let subst = Subst::default();
-        let ret_ty = layout::llvm_ty(self.program, &function.ret, &subst)?;
-        let mut param_tys = Vec::new();
-        for param in &function.params {
-            param_tys.push((
-                param.ty.clone(),
-                layout::llvm_ty(self.program, &param.ty, &subst)?,
-            ));
-        }
-        let result_layout = layout::layout(self.program, &function.ret, &subst, 0)?;
-        let box_size = result_layout.size.max(1);
-
-        // Runner: unpack the argument context, call the body, box the result.
-        let mut runner = String::new();
-        let _ = writeln!(
-            runner,
-            "define {}ptr @{}.runner(ptr %ctx) {{",
-            prefix, symbol
+        let frame = build_async_frame(self.program, function, &subst)?;
+        let poll_symbol = format!("{symbol}.poll");
+        let mut generator = FunctionGen::new(
+            self,
+            function,
+            poll_symbol.clone(),
+            linkonce,
+            Some(frame.clone()),
         );
-        let _ = writeln!(runner, "entry:");
-        let mut call_args = Vec::new();
-        for (index, (ty, llvm_ty)) in param_tys.iter().enumerate() {
-            let _ = writeln!(
-                runner,
-                "  %p{index} = getelementptr inbounds {{ {} }}, ptr %ctx, i32 0, i32 {index}",
-                param_tys
-                    .iter()
-                    .map(|(_, ty)| ty.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let _ = writeln!(runner, "  %a{index} = load {llvm_ty}, ptr %p{index}");
-            call_args.push(format!("{llvm_ty} %a{index}"));
-            let _ = ty;
-        }
-        let call = format!("call {} @{}({})", ret_ty, body_symbol, call_args.join(", "));
-        if ret_ty == "void" {
-            let _ = writeln!(runner, "  {call}");
-            let _ = writeln!(runner, "  ret ptr null");
-        } else {
-            let _ = writeln!(runner, "  %result = {call}");
-            let _ = writeln!(runner, "  %box = call ptr @saq_alloc(i64 {box_size})");
-            let _ = writeln!(runner, "  store {ret_ty} %result, ptr %box");
-            let _ = writeln!(runner, "  ret ptr %box");
-        }
-        let _ = writeln!(runner, "}}");
-        self.definitions.push_str(&runner);
+        let poll = generator.generate_async()?;
+        self.definitions.push_str(&poll);
 
-        // Spawn wrapper: copy arguments into a heap context and start a task.
+        let prefix = if linkonce { "linkonce_odr " } else { "" };
+        let mut params = Vec::new();
+        for param in &function.params {
+            let llvm_ty = layout::llvm_ty(self.program, &param.ty, &subst)?;
+            params.push(format!("{llvm_ty} %a{}", param.slot));
+        }
         let mut wrapper = String::new();
-        let params = function
-            .params
-            .iter()
-            .map(|param| {
-                param_tys
-                    .iter()
-                    .find(|(ty, _)| ty == &param.ty)
-                    .map(|(_, llvm)| format!("{llvm} %a{}", param.slot))
-                    .unwrap_or_else(|| "ptr %invalid".into())
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(wrapper, "define {}ptr @{symbol}({params}) {{", prefix);
+        let _ = writeln!(
+            wrapper,
+            "define {}ptr @{symbol}({}) {{",
+            prefix,
+            params.join(", ")
+        );
         let _ = writeln!(wrapper, "entry:");
-        let ctx_layout = function
-            .params
-            .iter()
-            .map(|param| layout::layout(self.program, &param.ty, &subst, 0))
-            .collect::<Result<Vec<_>, _>>()?;
-        let ctx_size = {
-            let mut offset = 0u64;
-            let mut align = 1u64;
-            for field in &ctx_layout {
-                align = align.max(field.align);
-                offset = align_up(offset, field.align) + field.size;
-            }
-            align_up(offset, align).max(1)
-        };
-        let _ = writeln!(wrapper, "  %ctx = call ptr @saq_alloc(i64 {ctx_size})");
-        if !function.params.is_empty() {
-            let ctx_ty = format!(
-                "{{ {} }}",
-                param_tys
-                    .iter()
-                    .map(|(_, ty)| ty.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+        let _ = writeln!(
+            wrapper,
+            "  %sizeptr = getelementptr inbounds {}, ptr null, i32 1",
+            frame.frame_ty
+        );
+        let _ = writeln!(wrapper, "  %framesize = ptrtoint ptr %sizeptr to i64");
+        let _ = writeln!(
+            wrapper,
+            "  %frame = call ptr @saq_alloc_zeroed(i64 %framesize)"
+        );
+        for param in &function.params {
+            let index = *frame
+                .local_indices
+                .get(&param.slot)
+                .ok_or_else(|| format!("async parameter {} is not in frame", param.slot))?;
+            let llvm_ty = layout::llvm_ty(self.program, &param.ty, &subst)?;
+            let _ = writeln!(
+                wrapper,
+                "  %p{} = getelementptr inbounds {}, ptr %frame, i32 0, i32 {index}",
+                param.slot, frame.frame_ty
             );
-            for (index, (_, llvm_ty)) in param_tys.iter().enumerate() {
-                let param = &function.params[index];
-                let _ = writeln!(
-                    wrapper,
-                    "  %p{index} = getelementptr inbounds {ctx_ty}, ptr %ctx, i32 0, i32 {index}"
-                );
-                let _ = writeln!(wrapper, "  store {llvm_ty} %a{}, ptr %p{index}", param.slot);
-            }
+            let _ = writeln!(
+                wrapper,
+                "  store {llvm_ty} %a{}, ptr %p{}",
+                param.slot, param.slot
+            );
         }
         let _ = writeln!(
             wrapper,
-            "  %task = call ptr @saq_task_spawn(ptr @{symbol}.runner, ptr %ctx)"
+            "  %task = call ptr @saq_task_new(ptr @{poll_symbol}, ptr %frame, i64 {})",
+            frame.result_size
         );
         let _ = writeln!(wrapper, "  ret ptr %task");
         let _ = writeln!(wrapper, "}}");
@@ -555,12 +519,13 @@ impl<'a> Backend<'a> {
         let _ = writeln!(out, "entry:");
         if entry.is_async {
             let _ = writeln!(out, "  %task = call ptr @{entry_symbol}()");
-            let _ = writeln!(out, "  %box = call ptr @saq_task_await(ptr %task)");
+            let _ = writeln!(out, "  %box = call ptr @saq_task_block_on(ptr %task)");
             if ret_ty == "void" {
+                let _ = writeln!(out, "  call void @saq_task_destroy(ptr %task)");
                 let _ = writeln!(out, "  ret i32 0");
             } else {
                 let _ = writeln!(out, "  %value = load {ret_ty}, ptr %box");
-                let _ = writeln!(out, "  call void @saq_free(ptr %box)");
+                let _ = writeln!(out, "  call void @saq_task_destroy(ptr %task)");
                 self.emit_main_return(&mut out, &entry.ret, "%value");
             }
         } else if ret_ty == "void" {
@@ -763,6 +728,293 @@ impl Value {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AsyncFrameInfo {
+    frame_ty: String,
+    local_indices: BTreeMap<LocalId, usize>,
+    local_types: BTreeMap<LocalId, Ty>,
+    old_indices: BTreeMap<usize, usize>,
+    ret_index: usize,
+    result_size: u64,
+}
+
+fn build_async_frame(
+    program: &HirProgram,
+    function: &HirFunction,
+    subst: &Subst,
+) -> Result<AsyncFrameInfo, String> {
+    let mut locals = BTreeMap::new();
+    for param in &function.params {
+        locals.insert(param.slot, param.ty.clone());
+    }
+    for capture in &function.captures {
+        locals.insert(capture.slot, capture.ty.clone());
+    }
+    if let Some(body) = &function.body {
+        collect_async_block_locals(body, &mut locals);
+    }
+    let ret_llvm = if matches!(function.ret, Ty::Void) {
+        "i8".to_string()
+    } else {
+        layout::llvm_ty(program, &function.ret, subst)?
+    };
+    let mut fields = vec!["i32".to_string(), "ptr".to_string()];
+    let mut local_indices = BTreeMap::new();
+    for (slot, ty) in &locals {
+        let index = fields.len();
+        local_indices.insert(*slot, index);
+        fields.push(if matches!(ty, Ty::Void) {
+            "i8".to_string()
+        } else {
+            layout::llvm_ty(program, ty, subst)?
+        });
+    }
+    let mut old_indices = BTreeMap::new();
+    let mut old_values = BTreeMap::new();
+    for ensure in &function.contract.ensures {
+        collect_old_types(ensure, &mut old_values);
+    }
+    for (key, ty) in old_values {
+        let index = fields.len();
+        old_indices.insert(key, index);
+        fields.push(if matches!(ty, Ty::Void) {
+            "i8".to_string()
+        } else {
+            layout::llvm_ty(program, &ty, subst)?
+        });
+    }
+    let ret_index = fields.len();
+    fields.push(ret_llvm);
+    let result_size = layout::layout(program, &function.ret, subst, 0)?
+        .size
+        .max(1);
+    Ok(AsyncFrameInfo {
+        frame_ty: format!("{{ {} }}", fields.join(", ")),
+        local_indices,
+        local_types: locals,
+        old_indices,
+        ret_index,
+        result_size,
+    })
+}
+
+fn collect_old_types(expr: &HirExpr, out: &mut BTreeMap<usize, Ty>) {
+    match &expr.kind {
+        HirExprKind::Old(inner) => {
+            out.insert(inner.span.start, inner.ty.clone());
+            collect_old_types(inner, out);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr) => collect_old_types(expr, out),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_old_types(lhs, out);
+            collect_old_types(rhs, out);
+        }
+        HirExprKind::Call { args, .. } => {
+            for arg in args {
+                collect_old_types(arg, out);
+            }
+        }
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_old_types(condition, out);
+            collect_old_types_in_block(then_block, out);
+            if let Some(branch) = else_branch {
+                collect_old_types(branch, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_old_types(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_old_types(guard, out);
+                }
+                collect_old_types(&arm.body, out);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_old_types_in_block(block, out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_old_types_in_block(block: &HirBlock, out: &mut BTreeMap<usize, Ty>) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_old_types(init, out);
+                }
+            }
+            HirStmtKind::Expr(expr) => collect_old_types(expr, out),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    collect_old_types(expr, out);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_old_types(condition, out);
+                collect_old_types_in_block(body, out);
+            }
+            HirStmtKind::For { iter, body, .. } => {
+                collect_old_types(iter, out);
+                collect_old_types_in_block(body, out);
+            }
+            HirStmtKind::Loop { body } => collect_old_types_in_block(body, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_old_types(tail, out);
+    }
+}
+
+fn collect_async_block_locals(block: &HirBlock, locals: &mut BTreeMap<LocalId, Ty>) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { slot, ty, .. } => {
+                locals.insert(*slot, ty.clone());
+            }
+            HirStmtKind::Expr(expr) => collect_async_expr_locals(expr, locals),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    collect_async_expr_locals(expr, locals);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_async_expr_locals(condition, locals);
+                collect_async_block_locals(body, locals);
+            }
+            HirStmtKind::For {
+                slot,
+                element_ty,
+                iter,
+                body,
+                ..
+            } => {
+                locals.insert(*slot, element_ty.clone());
+                collect_async_expr_locals(iter, locals);
+                collect_async_block_locals(body, locals);
+            }
+            HirStmtKind::Loop { body } => collect_async_block_locals(body, locals),
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_async_expr_locals(tail, locals);
+    }
+}
+
+fn collect_async_expr_locals(expr: &HirExpr, locals: &mut BTreeMap<LocalId, Ty>) {
+    match &expr.kind {
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_async_expr_locals(condition, locals);
+            collect_async_block_locals(then_block, locals);
+            if let Some(branch) = else_branch {
+                collect_async_expr_locals(branch, locals);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_async_expr_locals(scrutinee, locals);
+            for arm in arms {
+                collect_async_pattern_locals(&arm.pattern, locals);
+                if let Some(guard) = &arm.guard {
+                    collect_async_expr_locals(guard, locals);
+                }
+                collect_async_expr_locals(&arm.body, locals);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_async_block_locals(block, locals)
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr)
+        | HirExprKind::Old(expr) => collect_async_expr_locals(expr, locals),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_async_expr_locals(lhs, locals);
+            collect_async_expr_locals(rhs, locals);
+        }
+        HirExprKind::Assign { target, value, .. } => {
+            collect_async_place_locals(target, locals);
+            collect_async_expr_locals(value, locals);
+        }
+        HirExprKind::Call { target, args } => {
+            if let CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) = target {
+                collect_async_expr_locals(callee, locals);
+            }
+            for arg in args {
+                collect_async_expr_locals(arg, locals);
+            }
+        }
+        HirExprKind::StructLit { fields, .. }
+        | HirExprKind::EnumCtor { fields, .. }
+        | HirExprKind::Array(fields) => {
+            for field in fields {
+                collect_async_expr_locals(field, locals);
+            }
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                collect_async_expr_locals(&capture.source, locals);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_async_expr_locals(start, locals);
+            }
+            if let Some(end) = end {
+                collect_async_expr_locals(end, locals);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_async_place_locals(place: &HirPlace, locals: &mut BTreeMap<LocalId, Ty>) {
+    match place {
+        HirPlace::Field { base, .. } => collect_async_place_locals(base, locals),
+        HirPlace::Index { base, index } => {
+            collect_async_place_locals(base, locals);
+            collect_async_expr_locals(index, locals);
+        }
+        HirPlace::Deref(expr) => collect_async_expr_locals(expr, locals),
+        HirPlace::Local(_) => {}
+    }
+}
+
+fn collect_async_pattern_locals(pattern: &HirPattern, locals: &mut BTreeMap<LocalId, Ty>) {
+    match &pattern.kind {
+        HirPatternKind::Binding { slot, .. } => {
+            locals.insert(*slot, pattern.ty.clone());
+        }
+        HirPatternKind::Enum { payload, .. } => {
+            for pattern in payload {
+                collect_async_pattern_locals(pattern, locals);
+            }
+        }
+        HirPatternKind::Or(alternatives) => {
+            for pattern in alternatives {
+                collect_async_pattern_locals(pattern, locals);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct FunctionGen<'a, 'b> {
     backend: &'a mut Backend<'b>,
     function: HirFunction,
@@ -781,6 +1033,10 @@ struct FunctionGen<'a, 'b> {
     old_values: HashMap<usize, String>,
     current_span: Span,
     linkonce: bool,
+    async_frame: Option<AsyncFrameInfo>,
+    async_frame_ptr: String,
+    await_labels: BTreeMap<usize, String>,
+    await_counter: usize,
 }
 
 impl<'a, 'b> FunctionGen<'a, 'b> {
@@ -789,6 +1045,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         function: &HirFunction,
         symbol: String,
         linkonce: bool,
+        async_frame: Option<AsyncFrameInfo>,
     ) -> Self {
         let exit_label = "exit".to_string();
         let mut local_types = HashMap::new();
@@ -816,6 +1073,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             old_values: HashMap::new(),
             current_span: function.span,
             linkonce,
+            async_frame,
+            async_frame_ptr: "%frame".into(),
+            await_labels: BTreeMap::new(),
+            await_counter: 0,
         }
     }
 
@@ -972,10 +1233,191 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         Ok(out)
     }
 
+    fn generate_async(&mut self) -> Result<String, String> {
+        let frame = self
+            .async_frame
+            .clone()
+            .ok_or_else(|| "missing async frame".to_string())?;
+        let subst = self.subst.clone();
+        let ret_ty = layout::llvm_ty(self.backend.program, &self.function.ret, &subst)?;
+        let linkage = if self.linkonce { "linkonce_odr " } else { "" };
+
+        let _ = writeln!(
+            self.entry_allocas,
+            "  %frame = call ptr @saq_task_frame(ptr %task)"
+        );
+        self.local_types.extend(frame.local_types.clone());
+        for param in self.function.params.clone() {
+            let ptr = self.local_ptr(param.slot, &param.ty)?;
+            self.locals.insert(param.slot, ptr);
+        }
+        for capture in self.function.captures.clone() {
+            let ptr = self.local_ptr(capture.slot, &capture.ty)?;
+            self.locals.insert(capture.slot, ptr);
+        }
+        let ret_slot = self.frame_field_ptr(frame.ret_index);
+        self.ret_slot = Some(ret_slot.clone());
+        if let Some(result_slot) = self.function.contract.result_slot {
+            self.locals.insert(result_slot, ret_slot.clone());
+            self.local_types
+                .insert(result_slot, self.function.ret.clone());
+        }
+
+        let _ = writeln!(self.body, "init:");
+        self.terminated = false;
+        if self.backend.options.contracts == saq_common::ContractMode::Runtime {
+            let requires = self.function.contract.requires.clone();
+            for (index, requirement) in requires.iter().enumerate() {
+                let value = self.gen_expr(requirement)?;
+                let cond = self.to_i1(&value)?;
+                let ok = self.new_label("req.ok");
+                let fail = self.new_label("req.fail");
+                self.cond_br(&cond, &ok, &fail);
+                self.label(&fail);
+                let message = format!(
+                    "precondition #{} of `{}` failed",
+                    index + 1,
+                    self.function.name
+                );
+                self.call_panic_runtime("saq_contract_fail", &message)?;
+                self.label(&ok);
+            }
+            let ensures = self.function.contract.ensures.clone();
+            for ensure in &ensures {
+                self.collect_old_values(ensure)?;
+            }
+        }
+        self.br("body");
+        self.label("body");
+
+        let body = self.function.body.clone();
+        let tail_value = if let Some(body) = &body {
+            self.gen_block(body)?
+        } else {
+            None
+        };
+        if !self.terminated {
+            if let Some(value) = tail_value {
+                let ty = layout::llvm_ty(self.backend.program, &value.ty, &subst)?;
+                let _ = writeln!(self.body, "  store {ty} {}, ptr {ret_slot}", value.repr);
+            } else if !matches!(self.function.ret, Ty::Void) {
+                let _ = writeln!(
+                    self.body,
+                    "  store {ret_ty} zeroinitializer, ptr {ret_slot}"
+                );
+            }
+            self.br(&self.exit_label.clone());
+        }
+
+        let _ = writeln!(self.body, "{}:", self.exit_label);
+        self.terminated = false;
+        if self.backend.options.contracts == saq_common::ContractMode::Runtime {
+            let ensures = self.function.contract.ensures.clone();
+            for (index, ensure) in ensures.iter().enumerate() {
+                let value = self.gen_expr(ensure)?;
+                let cond = self.to_i1(&value)?;
+                let ok = self.new_label("ens.ok");
+                let fail = self.new_label("ens.fail");
+                self.cond_br(&cond, &ok, &fail);
+                self.label(&fail);
+                let message = format!(
+                    "postcondition #{} of `{}` failed",
+                    index + 1,
+                    self.function.name
+                );
+                self.call_panic_runtime("saq_contract_fail", &message)?;
+                self.label(&ok);
+            }
+        }
+        let _ = writeln!(
+            self.body,
+            "  call void @saq_task_complete(ptr %task, ptr {ret_slot}, i64 {})",
+            frame.result_size
+        );
+        let _ = writeln!(self.body, "  ret i32 0");
+
+        let mut entry = String::new();
+        let _ = writeln!(entry, "entry:");
+        entry.push_str(&self.entry_allocas);
+        let _ = writeln!(
+            entry,
+            "  %cancelled = call i1 @saq_task_cancelled(ptr %task)"
+        );
+        let _ = writeln!(
+            entry,
+            "  br i1 %cancelled, label %cancel.exit, label %dispatch"
+        );
+        let _ = writeln!(entry, "dispatch:");
+        let _ = writeln!(
+            entry,
+            "  %stateptr = getelementptr inbounds {}, ptr %frame, i32 0, i32 0",
+            frame.frame_ty
+        );
+        let _ = writeln!(entry, "  %state = load i32, ptr %stateptr");
+        let cases = self
+            .await_labels
+            .iter()
+            .map(|(id, label)| format!("i32 {}, label %{}", id + 1, label))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cases.is_empty() {
+            let _ = writeln!(entry, "  switch i32 %state, label %init [ ]");
+        } else {
+            let _ = writeln!(entry, "  switch i32 %state, label %init [ {} ]", cases);
+        }
+        let _ = writeln!(entry, "cancel.exit:");
+        let _ = writeln!(entry, "  ret i32 0");
+
+        let mut out = String::new();
+        let _ = writeln!(out, "define {}i32 @{}(ptr %task) {{", linkage, self.symbol);
+        out.push_str(&entry);
+        out.push_str(&self.body);
+        let _ = writeln!(out, "}}");
+        Ok(out)
+    }
+
+    fn frame_field_ptr(&mut self, index: usize) -> String {
+        let frame_ty = self
+            .async_frame
+            .as_ref()
+            .map(|frame| frame.frame_ty.clone())
+            .unwrap_or_else(|| "{}".into());
+        let name = self.temp();
+        let _ = writeln!(
+            self.entry_allocas,
+            "  {name} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {index}"
+        );
+        name
+    }
+
     fn alloca(&mut self, ty: &str) -> String {
         let name = self.temp();
         let _ = writeln!(self.entry_allocas, "  {name} = alloca {ty}");
         name
+    }
+
+    fn local_ptr(&mut self, slot: LocalId, ty: &Ty) -> Result<String, String> {
+        if let Some(frame) = &self.async_frame {
+            let index = *frame
+                .local_indices
+                .get(&slot)
+                .ok_or_else(|| format!("async local {slot} is not in the frame"))?;
+            let frame_ty = frame.frame_ty.clone();
+            let name = self.temp();
+            let _ = writeln!(
+                self.entry_allocas,
+                "  {name} = getelementptr inbounds {frame_ty}, ptr {}, i32 0, i32 {index}",
+                self.async_frame_ptr
+            );
+            Ok(name)
+        } else {
+            let llvm_ty = if matches!(ty, Ty::Void) {
+                "i8".to_string()
+            } else {
+                layout::llvm_ty(self.backend.program, ty, &self.subst)?
+            };
+            Ok(self.alloca(&llvm_ty))
+        }
     }
 
     fn temp(&mut self) -> String {
@@ -1082,7 +1524,15 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 }
                 let value = self.gen_expr(inner)?;
                 let llvm_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
-                let slot = self.alloca(&llvm_ty);
+                let slot = if let Some(frame) = &self.async_frame {
+                    if let Some(index) = frame.old_indices.get(&key).copied() {
+                        self.frame_field_ptr(index)
+                    } else {
+                        self.alloca(&llvm_ty)
+                    }
+                } else {
+                    self.alloca(&llvm_ty)
+                };
                 self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
                 self.old_values.insert(key, slot);
                 Ok(())
@@ -1183,7 +1633,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         match &statement.kind {
             HirStmtKind::Let { slot, ty, init, .. } => {
                 let llvm_ty = layout::llvm_ty(self.backend.program, ty, &self.subst)?;
-                let addr = self.alloca(&llvm_ty);
+                let addr = self.local_ptr(*slot, ty)?;
                 self.locals.insert(*slot, addr.clone());
                 self.local_types.insert(*slot, ty.clone());
                 if let Some(init) = init {
@@ -1304,7 +1754,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 };
                 let index_slot = self.alloca(&llvm_ty);
                 let end_slot = self.alloca(&llvm_ty);
-                let var_slot = self.alloca(&llvm_ty);
+                let var_slot = self.local_ptr(slot, &element)?;
                 self.locals.insert(slot, var_slot.clone());
                 self.local_types.insert(slot, element.clone());
                 self.emit(&format!(
@@ -1364,11 +1814,6 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 } else {
                     layout::llvm_ty(self.backend.program, &element, &self.subst)?
                 };
-                let var_llvm = if kind == ForKind::String {
-                    "i32".to_string()
-                } else {
-                    element_llvm.clone()
-                };
                 let head = self.new_label("for.head");
                 let body_label = self.new_label("for.body");
                 let step = self.new_label("for.step");
@@ -1421,7 +1866,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     _ => unreachable!(),
                 };
                 let index_slot = self.alloca("i64");
-                let var_slot = self.alloca(&var_llvm);
+                let var_slot = self.local_ptr(slot, &element)?;
                 self.locals.insert(slot, var_slot.clone());
                 self.local_types.insert(slot, element.clone());
                 self.emit(&format!("store i64 0, ptr {index_slot}"));
@@ -1601,26 +2046,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 })
             }
             HirExprKind::Await(inner) => {
-                let task = self.gen_expr(inner)?;
-                let boxed = self.temp();
-                self.emit(&format!(
-                    "{boxed} = call ptr @saq_task_await(ptr {})",
-                    task.repr
-                ));
-                let inner_ty = match &expr.ty {
-                    Ty::Void => {
-                        return Ok(Value::void());
-                    }
-                    _ => expr.ty.clone(),
-                };
-                let llvm_ty = layout::llvm_ty(self.backend.program, &inner_ty, &self.subst)?;
-                let loaded = self.temp();
-                self.emit(&format!("{loaded} = load {llvm_ty}, ptr {boxed}"));
-                self.emit(&format!("call void @saq_free(ptr {boxed})"));
-                Ok(Value {
-                    repr: loaded,
-                    ty: inner_ty,
-                })
+                if self.async_frame.is_none() {
+                    return Err("await outside an async state machine".into());
+                }
+                self.gen_async_await(inner, &expr.ty)
             }
             HirExprKind::Old(inner) => {
                 let key = inner.span.start;
@@ -2118,7 +2547,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             HirPatternKind::Binding { slot, .. } => {
                 let llvm_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
                 let value = self.load_slot(&llvm_ty, value_slot);
-                let addr = self.alloca(&llvm_ty);
+                let addr = self.local_ptr(*slot, value_ty)?;
                 self.locals.insert(*slot, addr.clone());
                 self.local_types.insert(*slot, value_ty.clone());
                 self.emit(&format!("store {llvm_ty} {value}, ptr {addr}"));
@@ -2497,6 +2926,60 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 other => Err(format!("cannot dereference `{other}`")),
             },
         }
+    }
+
+    fn gen_async_await(&mut self, inner: &HirExpr, result_ty: &Ty) -> Result<Value, String> {
+        let frame = self
+            .async_frame
+            .clone()
+            .ok_or_else(|| "await outside async frame".to_string())?;
+        let child = self.gen_expr(inner)?;
+        let child_ptr = self.frame_field_ptr(1);
+        self.emit(&format!("store ptr {}, ptr {child_ptr}", child.repr));
+        let id = self.await_counter;
+        self.await_counter += 1;
+        let check = format!("await.check.{id}");
+        let suspend = format!("await.suspend.{id}");
+        let resume = format!("await.resume.{id}");
+        self.await_labels.insert(id, check.clone());
+        self.br(&check);
+        self.label(&check);
+        let child_value = self.temp();
+        self.emit(&format!("{child_value} = load ptr, ptr {child_ptr}"));
+        let status = self.temp();
+        self.emit(&format!(
+            "{status} = call i32 @saq_task_poll(ptr {child_value})"
+        ));
+        let pending = self.temp();
+        self.emit(&format!("{pending} = icmp ne i32 {status}, 0"));
+        self.cond_br(&pending, &suspend, &resume);
+        self.label(&suspend);
+        self.emit(&format!(
+            "call void @saq_task_wait(ptr %task, ptr {child_value})"
+        ));
+        let state_ptr = self.frame_field_ptr(0);
+        self.emit(&format!("store i32 {}, ptr {state_ptr}", id + 1));
+        self.emit("ret i32 2");
+        self.terminated = true;
+        self.label(&resume);
+        self.emit("call void @saq_task_wait(ptr %task, ptr null)");
+        let boxed = self.temp();
+        self.emit(&format!(
+            "{boxed} = call ptr @saq_task_result(ptr {child_value})"
+        ));
+        if matches!(result_ty, Ty::Void) {
+            self.emit(&format!("call void @saq_task_destroy(ptr {child_value})"));
+            return Ok(Value::void());
+        }
+        let llvm_ty = layout::llvm_ty(self.backend.program, result_ty, &self.subst)?;
+        let loaded = self.temp();
+        self.emit(&format!("{loaded} = load {llvm_ty}, ptr {boxed}"));
+        self.emit(&format!("call void @saq_task_destroy(ptr {child_value})"));
+        let _ = frame;
+        Ok(Value {
+            repr: loaded,
+            ty: result_ty.clone(),
+        })
     }
 
     fn gen_binary(
@@ -3405,9 +3888,19 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 ));
                 Ok(Value { repr: name, ty })
             }
+            Intrinsic::YieldNow => {
+                let task = self.temp();
+                self.emit(&format!("{task} = call ptr @saq_task_yield()"));
+                Ok(Value {
+                    repr: task,
+                    ty: result_ty.clone(),
+                })
+            }
             Intrinsic::TaskCancel => {
-                let value = self.gen_expr(&args[0])?;
-                self.emit(&format!("call void @saq_task_cancel(ptr {})", value.repr));
+                let reference = self.gen_expr(&args[0])?;
+                let task = self.temp();
+                self.emit(&format!("{task} = load ptr, ptr {}", reference.repr));
+                self.emit(&format!("call void @saq_task_cancel(ptr {task})"));
                 Ok(Value::void())
             }
             Intrinsic::Min | Intrinsic::Max => {

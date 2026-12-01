@@ -1,0 +1,25 @@
+module test.async_generic;
+// expect: 42
+// expect: async-string
+// expect: 42
+async fn identity<T>(value: T) -> T effect pure {
+    await yield_now();
+    return value;
+}
+struct Pair { a: i64; b: i64; }
+async fn make_pair(a: i64, b: i64) -> Pair effect pure {
+    await yield_now();
+    return Pair { a: a, b: b };
+}
+async fn main() -> i64 {
+    let number = await identity<i64>(42);
+    print(number);
+    print("\n");
+    let text = await identity<string>("async-string");
+    print(text);
+    print("\n");
+    let pair = await make_pair(20, 22);
+    print(pair.a + pair.b);
+    print("\n");
+    return 0;
+}

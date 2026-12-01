@@ -11,21 +11,23 @@ still available through clang.
 Trade-off: IR text is larger than bitcode; ThinLTO requires an explicit link
 step (future).
 
-### Stackful async
+### Poll-based async state machine
 
 `async fn` lowers to:
 
 ```text
-body(args) -> T
-runner(ptr ctx) -> ptr
-wrapper(args) -> ptr   // saq_task_spawn(runner)
+wrapper(args) -> ptr              // allocate heap frame + Task
+poll(ptr task) -> i32             // state dispatch + body + await resume labels
 ```
 
-`await` joins the task and loads the boxed result. The public ABI only sees `ptr`.
+Each await stores the child task, suspends the parent with state = resume id,
+and returns pending; a later poll dispatches directly to the await check. The
+runtime `block_on` drains waiting children recursively. The public ABI only sees
+an opaque `ptr` Task handle; the frame/state layout never crosses a module.
 
-Why: deterministic cross-module behavior, no Future layout leakage, quickly
-auditable runtime. A future backend can replace wrapper/await with a real state
-machine without touching the semantic interface.
+Why: explicit state machine lowering without compiler/LLVM-version-specific
+coroutine intrinsics, stable ABI, inspectable IR and deterministic cooperative
+scheduling/cancellation.
 
 ### NLL-lite borrow checking
 
@@ -49,7 +51,7 @@ offline-friendly.
 
 ## Explicitly deferred
 
-- True LLVM coroutine/state-machine lowering for async.
+- Richer await positions (nested expressions/multiple awaits per expression).
 - Automatic drop glue, smart pointers and general GC.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
@@ -67,7 +69,8 @@ offline-friendly.
 1. **Language completeness**: tuple-free surfaces are intentional; add
    associated constants, trait default methods (optional), richer const eval,
    `match` on references, and `?`-free error combinators.
-2. **Backend**: replace stackful async with state machines; add bitcode/LTO;
+2. **Backend**: extend await lowering to nested expressions and multiple awaits;
+   add bitcode/LTO;
    add drop glue; improve vtable deduplication.
 3. **Build**: function-granular object splitting, remote worker loop, semver
    registry, lockfiles, signed artifacts, Windows.

@@ -1,0 +1,14 @@
+// expect: 4
+module test.async_chain;
+async fn step(value: i64) -> i64 effect pure {
+    await yield_now();
+    return value + 1;
+}
+async fn main() -> i64 {
+    let a = await step(1);
+    let b = await step(a);
+    let c = await step(b);
+    print(c);
+    print("\n");
+    return 0;
+}

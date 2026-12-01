@@ -231,7 +231,7 @@ async fn main() -> i64 {
 
 - `async fn` is callable from sync or async code; it returns an opaque `Task<T>`.
 - `await` is allowed only in async functions.
-- Task ABI is `ptr`; body/runner/wrapper functions are module-private.
+- Task ABI is `ptr`; the poll state machine and heap frame are module-private.
 - Closures use explicit capture lists:
 
 ```saq

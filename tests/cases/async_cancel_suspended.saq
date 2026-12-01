@@ -1,0 +1,13 @@
+// expect: cancelled
+module test.async_cancel_suspended;
+async fn worker() -> i64 effect pure {
+    await yield_now();
+    return 99;
+}
+async fn main() -> i64 {
+    let task = worker();
+    await yield_now();
+    task.cancel();
+    print("cancelled\n");
+    return 0;
+}

@@ -119,8 +119,9 @@ mod tests {
             "saq_print_i64",
             "saq_print_str",
             "saq_panic",
-            "saq_task_spawn",
-            "saq_task_await",
+            "saq_task_new",
+            "saq_task_poll",
+            "saq_task_block_on",
             "saq_str_eq",
         ] {
             assert!(RUNTIME_C.contains(symbol), "missing {symbol}");

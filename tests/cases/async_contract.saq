@@ -1,0 +1,17 @@
+// expect: 42
+module test.async_contract;
+async fn checked(value: i64) -> i64 effect pure
+    contract {
+        requires value > 0;
+        ensures result == value;
+    }
+{
+    await yield_now();
+    return value;
+}
+async fn main() -> i64 {
+    let value = await checked(42);
+    print(value);
+    print("\n");
+    return 0;
+}

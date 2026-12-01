@@ -49,6 +49,8 @@ fn diagnostics_are_stable() {
         Case { name: "unknown field", source: "module m; struct P { x: i64; } fn main() -> i64 { let p = P { x: 1 }; return p.y; }", expected: "T044" },
         Case { name: "immutable mutable borrow", source: "module m; fn main() -> i64 { let x: i64 = 1; let y = &mut x; return 0; }", expected: "B011" },
         Case { name: "valid move", source: "module m; struct S { s: string; } fn main() -> i64 { let s = S { s: \"a\" }; match s { _ => {} } return 0; }", expected: "" },
+        Case { name: "nested await", source: "module m; async fn f() -> i64 effect pure { return 1; } async fn main() -> i64 { let x = 1 + await f(); return x; }", expected: "T129" },
+        Case { name: "mutable ref across await", source: "module m; async fn f() -> i64 effect pure { return 1; } async fn main() -> i64 { let mut x: i64 = 1; let r = &mut x; await f(); *r = 2; return x; }", expected: "T126" },
         Case { name: "duplicate impl", source: "module m; trait T { fn f(a: &Self) -> void; } struct S { x: i64; } impl T for S { fn f(a: &S) -> void {} } impl T for S { fn f(a: &S) -> void {} } fn main() -> i64 { return 0; }", expected: "S038" },
         Case { name: "orphan impl", source: "module m; import std.string; trait T { fn f(a: &Self) -> void; } impl T for string { fn f(a: &string) -> void {} } fn main() -> i64 { return 0; }", expected: "" },
         Case { name: "async reference", source: "module m; async fn f(x: &i64) -> i64 effect pure { return *x; } fn main() -> i64 { return 0; }", expected: "S037" },
