@@ -16,9 +16,12 @@ allowed_effects = []         # empty => all allowed
 denied_effects = []
 
 [registry]
-url = "http://127.0.0.1:7878"   # or SAQ_REGISTRY_URL
-public_key = "..."               # optional Ed25519 public key (hex)
-vendor = "vendor"                # optional, default vendor/
+url = "https://127.0.0.1:7878"   # or SAQ_REGISTRY_URL
+mirrors = ["https://mirror:7878"] # ordered fallback index/download sources
+ca_cert = "ca.pem"                # private CA PEM for HTTPS (or SAQ_REGISTRY_CA)
+token_file = ".registry-token"    # bearer token file (or token_env)
+public_key = "..."                # optional Ed25519 public key (hex)
+vendor = "vendor"                 # optional, default vendor/
 
 [dependencies]
 mathlib = { version = "^1.2" }                  # registry dependency
@@ -40,11 +43,18 @@ Registry bundles are deterministic JSON:
 } }
 ```
 
-The registry protocol is HTTP-only:
+The registry protocol is HTTP or HTTPS. When `auth_token` is configured on the
+server, every request needs `Authorization: Bearer <token>`:
 
 - `GET /v1/packages/<name>` → `{name, versions:[{version, checksum, signature, yanked}]}`
 - `GET /v1/packages/<name>/<version>` → bundle bytes
 - `POST /v1/packages` → publish `{name, version, bundle, signature}`
+
+The client tries the configured `url` first and then each `mirrors` entry for
+both index and download requests. A mirror response is still checked against the
+index checksum and Ed25519 signature, so a stale or tampered mirror cannot inject
+different package bytes. The lockfile keeps the logical primary source; lockfile
+reuse also uses mirror fallback.
 
 Resolution:
 
@@ -80,7 +90,10 @@ still matches and the package is available in the vendor tree, package cache or
 bundle cache, it avoids the index entirely. Missing/mismatched locks trigger a
 fresh semver resolution.
 
-`saq vendor` copies every resolved package to `vendor/<name>-<version>`.
+`saq publish <dir> --registry <url> --key <pkcs8.der> [--token ...]
+[--ca-cert ...]` builds a deterministic bundle from the package directory, signs
+it with an Ed25519 PKCS#8 key, and publishes over HTTPS/auth. `saq vendor` copies
+every resolved package to `vendor/<name>-<version>`.
 Vendor trees are trusted local inputs; a marker checksum is still checked when
 present. This supports offline builds after vendoring.
 

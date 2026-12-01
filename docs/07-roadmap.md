@@ -54,8 +54,10 @@ the resolver recursively resolves transitive registry dependencies and picks one
 version per package name. Vendored/package/bundle caches are checked before the
 index, so lockfile reuse and offline builds avoid network access.
 
-The remaining distribution work is a hosted registry with TLS/auth, mirror and
-publishing policy, not the local resolution/download/vendor path.
+TLS/bearer auth, authenticated publish, Ed25519 signatures, lockfile pinning and
+ordered mirror fallback are implemented. The remaining distribution work is a
+public hosted registry service, mirror discovery/health policy and key
+distribution, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
@@ -76,7 +78,7 @@ publishing policy, not the local resolution/download/vendor path.
    `match` on references, and `?`-free error combinators.
 2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
-   hosted registry/TLS mirrors, Windows.
+   public hosted registry/mirror discovery, Windows.
 4. **Tooling**: LSP diagnostics/completion/definition, formatter, docs,
    coverage of @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface

@@ -77,7 +77,8 @@ input/output boundary and can be cached independently.
    patterns rather than accepting unsound ones.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
-   trees are implemented over a small HTTP protocol. A public hosted registry,
-   registry-side TLS/auth and mirroring remain future work.
+   trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.
+   A public hosted registry, mirror discovery and publishing policy remain
+   future work.
 5. **Explicit raw memory.** `alloc<T>()/free(ptr)` and `*T` are unsafe; no
    hidden GC or destructor glue yet.

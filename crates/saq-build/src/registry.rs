@@ -16,16 +16,23 @@
 //! bundles must also carry a detached Ed25519 signature over the bundle bytes.
 
 use crate::manifest::{DependencySpec, Manifest};
-use ring::signature::{UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use saq_common::{hash_bytes, Diagnostic};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 pub const LOCKFILE_NAME: &str = "saq.lock";
 pub const LOCKFILE_VERSION: u32 = 1;
@@ -157,6 +164,74 @@ pub struct ResolvePaths<'a> {
     pub vendor_dir: &'a Path,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RegistryTransport {
+    mirrors: Vec<String>,
+    ca_cert: Option<PathBuf>,
+    token: Option<String>,
+}
+
+impl RegistryTransport {
+    fn from_manifest(manifest: &Manifest, root: &Path) -> Result<Self, String> {
+        let ca_cert = std::env::var("SAQ_REGISTRY_CA")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                manifest.registry.ca_cert.as_deref().map(|path| {
+                    let path = PathBuf::from(path);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    }
+                })
+            });
+        let token = manifest
+            .registry
+            .token_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+            .or_else(|| std::env::var("SAQ_REGISTRY_TOKEN").ok())
+            .or_else(|| {
+                manifest.registry.token_file.as_deref().and_then(|path| {
+                    let path = PathBuf::from(path);
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    };
+                    fs::read_to_string(path)
+                        .ok()
+                        .map(|token| token.trim().to_string())
+                })
+            })
+            .filter(|token| !token.is_empty());
+        let mut mirrors = manifest
+            .registry
+            .mirrors
+            .iter()
+            .map(|url| url.trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty())
+            .collect::<Vec<_>>();
+        mirrors.dedup();
+        Ok(Self {
+            mirrors,
+            ca_cert,
+            token,
+        })
+    }
+
+    fn sources(&self, primary: &str) -> Vec<String> {
+        let mut sources = vec![primary.trim_end_matches('/').to_string()];
+        for mirror in &self.mirrors {
+            if !sources.contains(mirror) {
+                sources.push(mirror.clone());
+            }
+        }
+        sources
+    }
+}
+
 /// Resolve all registry requirements for a project and materialize their source
 /// roots. Path-only projects return an empty output and do not create a lockfile.
 pub fn resolve_project(
@@ -182,6 +257,16 @@ pub fn resolve_project(
     }
     let env_url = std::env::var("SAQ_REGISTRY_URL").ok();
     let public_key = manifest.registry.public_key.clone();
+    let transport = match RegistryTransport::from_manifest(manifest, paths.root) {
+        Ok(transport) => transport,
+        Err(error) => {
+            diagnostics.push(Diagnostic::error(
+                "B125",
+                format!("cannot configure registry transport: {error}"),
+            ));
+            return Err(diagnostics);
+        }
+    };
     let lockfile = read_lockfile(paths.lockfile_path);
 
     if let Some(lockfile) = lockfile.as_ref() {
@@ -191,6 +276,7 @@ pub fn resolve_project(
             lockfile,
             public_key.as_deref(),
             env_url.as_deref(),
+            &transport,
         ) {
             output.lock_reused = true;
             return Ok(output);
@@ -202,6 +288,7 @@ pub fn resolve_project(
         &base,
         public_key.as_deref(),
         env_url.as_deref(),
+        &transport,
         &mut diagnostics,
     )?;
     if diagnostics.iter().any(Diagnostic::is_error) {
@@ -403,6 +490,7 @@ fn full_resolve(
     base: &[Requirement],
     public_key: Option<&str>,
     env_url: Option<&str>,
+    transport: &RegistryTransport,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<ResolveOutput, Vec<Diagnostic>> {
     let mut chosen: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
@@ -453,6 +541,7 @@ fn full_resolve(
                     &source,
                     requirements,
                     public_key,
+                    transport,
                     &mut index_cache,
                 ) {
                     Ok(result) => result,
@@ -624,11 +713,12 @@ fn choose_package(
     source: &str,
     requirements: &[Requirement],
     public_key: Option<&str>,
+    transport: &RegistryTransport,
     index_cache: &mut BTreeMap<(String, String), Vec<Candidate>>,
 ) -> Result<(ResolvedPackage, bool, bool), ResolveError> {
     let key = (source.to_string(), name.to_string());
     if !index_cache.contains_key(&key) {
-        let index = fetch_index(source, name).map_err(|error| {
+        let index = fetch_index(source, name, transport).map_err(|error| {
             ResolveError::new("B114", format!("registry fetch failed: {error}"))
         })?;
         let mut candidates = Vec::new();
@@ -691,6 +781,7 @@ fn choose_package(
         &selected.checksum,
         &selected.signature,
         public_key,
+        transport,
     )
     .map_err(|error| ResolveError::new("B116", error))?;
     Ok((package, downloaded, hit))
@@ -704,6 +795,7 @@ fn materialize_package(
     checksum: &str,
     signature: &str,
     public_key: Option<&str>,
+    transport: &RegistryTransport,
 ) -> Result<(ResolvedPackage, bool, bool), String> {
     let directory_name = format!("{name}-{version}");
     let vendor = paths.vendor_dir.join(&directory_name);
@@ -729,7 +821,7 @@ fn materialize_package(
     let bytes = if registry_cache.is_file() {
         fs::read(&registry_cache).map_err(|error| error.to_string())?
     } else {
-        let bytes = download_bundle(source, name, version)?;
+        let bytes = download_bundle(source, name, version, transport)?;
         downloaded = true;
         if let Some(parent) = registry_cache.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -878,6 +970,7 @@ fn try_lock_reuse(
     lockfile: &Lockfile,
     public_key: Option<&str>,
     env_url: Option<&str>,
+    transport: &RegistryTransport,
 ) -> Option<ResolveOutput> {
     if lockfile.version != LOCKFILE_VERSION {
         return None;
@@ -943,6 +1036,7 @@ fn try_lock_reuse(
             &package.checksum,
             &package.signature,
             public_key,
+            transport,
         ) {
             Ok(result) => result,
             Err(_) => return None,
@@ -987,8 +1081,12 @@ fn try_lock_reuse(
     })
 }
 
-fn fetch_index(source: &str, name: &str) -> Result<IndexResponse, String> {
-    let bytes = http_get(source, &format!("/v1/packages/{name}"))?;
+fn fetch_index(
+    source: &str,
+    name: &str,
+    transport: &RegistryTransport,
+) -> Result<IndexResponse, String> {
+    let bytes = http_get(source, &format!("/v1/packages/{name}"), transport)?;
     let index: IndexResponse = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid registry index for `{name}`: {error}"))?;
     if !index.name.is_empty() && index.name != name {
@@ -1000,19 +1098,30 @@ fn fetch_index(source: &str, name: &str) -> Result<IndexResponse, String> {
     Ok(index)
 }
 
-fn download_bundle(source: &str, name: &str, version: &str) -> Result<Vec<u8>, String> {
-    http_get(source, &format!("/v1/packages/{name}/{version}"))
+fn download_bundle(
+    source: &str,
+    name: &str,
+    version: &str,
+    transport: &RegistryTransport,
+) -> Result<Vec<u8>, String> {
+    http_get(source, &format!("/v1/packages/{name}/{version}"), transport)
 }
 
-fn http_get(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
+fn http_get(
+    source: &str,
+    endpoint: &str,
+    transport: &RegistryTransport,
+) -> Result<Vec<u8>, String> {
     let mut last = String::new();
-    for attempt in 0..3 {
-        match http_get_once(source, endpoint) {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) => {
-                last = error;
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+    for candidate in transport.sources(source) {
+        for attempt in 0..2 {
+            match http_get_once(&candidate, endpoint, transport) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => {
+                    last = format!("{candidate}: {error}");
+                    if attempt < 1 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
         }
@@ -1020,15 +1129,21 @@ fn http_get(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
     Err(last)
 }
 
-fn http_get_once(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
-    let (host, port, prefix) = parse_http_url(source)?;
+fn http_get_once(
+    source: &str,
+    endpoint: &str,
+    transport: &RegistryTransport,
+) -> Result<Vec<u8>, String> {
+    let (secure, host, port, prefix) = parse_registry_url(source)?;
     let path = format!("{prefix}{endpoint}");
+    let auth = transport
+        .token
+        .as_deref()
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let request =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|error| format!("cannot connect to {host}:{port}: {error}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n");
+    let mut stream = registry_connect(secure, &host, port, transport.ca_cert.as_deref())?;
     stream
         .write_all(request.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -1046,7 +1161,7 @@ fn http_get_once(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
-    if status != 200 {
+    if !(200..300).contains(&status) {
         let body = String::from_utf8_lossy(&response[header_end + 4..]).to_string();
         return Err(format!(
             "registry request {path} failed with HTTP {status}: {}",
@@ -1056,11 +1171,13 @@ fn http_get_once(source: &str, endpoint: &str) -> Result<Vec<u8>, String> {
     Ok(response[header_end + 4..].to_vec())
 }
 
-fn parse_http_url(source: &str) -> Result<(String, u16, String), String> {
-    let Some(rest) = source.strip_prefix("http://") else {
-        return Err(format!(
-            "unsupported registry URL `{source}`: only http:// is supported"
-        ));
+fn parse_registry_url(source: &str) -> Result<(bool, String, u16, String), String> {
+    let (secure, rest) = if let Some(rest) = source.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = source.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        (false, source)
     };
     let rest = rest.trim_end_matches('/');
     let (authority, prefix) = match rest.split_once('/') {
@@ -1073,12 +1190,49 @@ fn parse_http_url(source: &str) -> Result<(String, u16, String), String> {
             port.parse::<u16>()
                 .map_err(|error| format!("invalid registry port: {error}"))?,
         ),
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), if secure { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err("registry URL has an empty host".into());
     }
-    Ok((host, port, prefix))
+    Ok((secure, host, port, prefix))
+}
+
+fn registry_connect(
+    secure: bool,
+    host: &str,
+    port: u16,
+    ca_cert: Option<&Path>,
+) -> Result<Box<dyn ReadWrite>, String> {
+    let stream = TcpStream::connect((host, port))
+        .map_err(|error| format!("cannot connect to {host}:{port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    if !secure {
+        return Ok(Box::new(stream));
+    }
+    let ca_cert = ca_cert
+        .ok_or_else(|| "https registry requires registry.ca_cert or SAQ_REGISTRY_CA".to_string())?;
+    let mut reader = BufReader::new(File::open(ca_cert).map_err(|error| error.to_string())?);
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|error| error.to_string())?;
+        roots.add(cert).map_err(|error| error.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("CA certificate file contains no certificates".into());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|error| format!("invalid TLS registry name `{host}`: {error}"))?;
+    let connection =
+        ClientConnection::new(Arc::new(config), server_name).map_err(|error| error.to_string())?;
+    Ok(Box::new(StreamOwned::new(connection, stream)))
 }
 
 fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
@@ -1114,4 +1268,179 @@ fn hex_digit(byte: u8) -> Result<u8, String> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(format!("invalid hex digit `{}`", byte as char)),
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublishOutcome {
+    pub name: String,
+    pub version: String,
+    pub checksum: String,
+}
+
+/// Publish a package directory (saq.toml + source files) using a raw PKCS#8
+/// Ed25519 private key. The registry may require a bearer token and HTTPS CA.
+pub fn publish_package_dir(
+    directory: &Path,
+    registry: &str,
+    key_file: &Path,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> Result<PublishOutcome, String> {
+    let bundle = bundle_from_directory(directory)?;
+    let key_bytes = fs::read(key_file).map_err(|error| error.to_string())?;
+    let key = Ed25519KeyPair::from_pkcs8(&key_bytes)
+        .map_err(|error| format!("invalid PKCS#8 Ed25519 key: {error}"))?;
+    let bytes = bundle.encode()?;
+    let signature = hex_encode(key.sign(&bytes).as_ref());
+    publish_bundle(registry, &bytes, &signature, token, ca_cert)?;
+    Ok(PublishOutcome {
+        name: bundle.name,
+        version: bundle.version,
+        checksum: hash_bytes(&bytes),
+    })
+}
+
+pub fn publish_bundle(
+    registry: &str,
+    bundle_bytes: &[u8],
+    signature: &str,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> Result<(), String> {
+    let bundle = PackageBundle::decode(bundle_bytes)?;
+    let bundle_text =
+        String::from_utf8(bundle_bytes.to_vec()).map_err(|error| error.to_string())?;
+    let body = serde_json::json!({
+        "name": bundle.name,
+        "version": bundle.version,
+        "bundle": bundle_text,
+        "signature": signature,
+    })
+    .to_string();
+    let transport = RegistryTransport {
+        mirrors: Vec::new(),
+        ca_cert,
+        token,
+    };
+    http_post(registry, "/v1/packages", &body, &transport)
+}
+
+pub fn bundle_from_directory(directory: &Path) -> Result<PackageBundle, String> {
+    let manifest_path = directory.join("saq.toml");
+    let manifest_text = fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
+    let manifest: Manifest = toml::from_str(&manifest_text)
+        .map_err(|error| format!("invalid {}: {error}", manifest_path.display()))?;
+    let mut files = BTreeMap::new();
+    collect_package_files(directory, directory, &mut files)?;
+    if !files.contains_key("saq.toml") {
+        return Err("package has no saq.toml".into());
+    }
+    Ok(PackageBundle {
+        name: manifest.package.name,
+        version: manifest.package.version,
+        files,
+    })
+}
+
+fn collect_package_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(name.as_ref(), ".saq" | ".git" | "target" | "vendor") {
+                continue;
+            }
+            collect_package_files(root, &path, files)?;
+        } else {
+            if name == "saq.lock" {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| error.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = fs::read_to_string(&path).map_err(|error| {
+                format!(
+                    "package file `{}` is not readable UTF-8: {error}",
+                    path.display()
+                )
+            })?;
+            files.insert(relative, content);
+        }
+    }
+    Ok(())
+}
+
+fn http_post(
+    source: &str,
+    endpoint: &str,
+    body: &str,
+    transport: &RegistryTransport,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match http_post_once(source, endpoint, body, transport) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last = error;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn http_post_once(
+    source: &str,
+    endpoint: &str,
+    body: &str,
+    transport: &RegistryTransport,
+) -> Result<(), String> {
+    let (secure, host, port, prefix) = parse_registry_url(source)?;
+    let path = format!("{prefix}{endpoint}");
+    let auth = transport
+        .token
+        .as_deref()
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = registry_connect(secure, &host, port, transport.ca_cert.as_deref())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| error.to_string())?;
+    let Some(header_end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("malformed registry publish response".into());
+    };
+    let header = String::from_utf8_lossy(&response[..header_end]).to_string();
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        let body = String::from_utf8_lossy(&response[header_end + 4..]).to_string();
+        return Err(format!(
+            "registry publish failed with HTTP {status}: {}",
+            body.trim()
+        ));
+    }
+    Ok(())
 }

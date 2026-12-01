@@ -76,6 +76,19 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Publish a package directory to a registry.
+    Publish {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, env = "SAQ_REGISTRY_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
     /// Run a remote compile worker against a global server.
     Worker {
         #[arg(long, default_value = "http://127.0.0.1:7878")]
@@ -270,6 +283,24 @@ fn main() {
                     std::process::exit(1);
                 });
             std::process::exit(status.code().unwrap_or(1));
+        }
+        Command::Publish {
+            path,
+            registry,
+            key,
+            token,
+            ca_cert,
+        } => {
+            match saq_build::registry::publish_package_dir(&path, &registry, &key, token, ca_cert) {
+                Ok(outcome) => println!(
+                    "published {} {} ({})",
+                    outcome.name, outcome.version, outcome.checksum
+                ),
+                Err(error) => {
+                    eprintln!("publish failed: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::Worker {
             server,

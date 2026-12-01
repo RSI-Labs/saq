@@ -67,6 +67,10 @@ metadata is stored next to them as `<version>.json`. The server validates that
 the bundle header matches the publish request and computes the BLAKE3 checksum.
 Signature verification is a client policy (`[registry].public_key`); the server
 stores the detached Ed25519 signature without needing the private key.
+The package endpoints obey the same TLS/bearer-token policy as the rest of
+`/v1/*`. Clients can publish with `saq publish` and configure ordered
+`[registry].mirrors`; the resolver falls back to a mirror for index/download and
+still enforces the selected checksum/signature.
 
 ### Actions / workers
 

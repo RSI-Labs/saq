@@ -97,6 +97,9 @@ programs.
 - resource-aware scheduling: capability filters skip ineligible workers,
   capacity limits concurrent actions, and a resource-cost-too-large action stays
   queued;
+- registry TLS/auth/mirror: authenticated Ed25519 publish over HTTPS, dead
+  primary + live mirror fallback, lockfile regeneration after a tampered
+  checksum, and bad-signature rejection (`B116`);
 - cross-module generic dictionary ABI: opaque `identity<T>` and
   `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
   private dictionary and no erased definition, interface JSON exposes
@@ -125,7 +128,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 99 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 100 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -154,9 +157,9 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (36 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
-| build | 3 unit + 12 integration |
+| build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 100 Rust test functions (99 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
+| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

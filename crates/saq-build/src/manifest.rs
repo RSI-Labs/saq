@@ -35,10 +35,22 @@ pub struct RegistrySettings {
     /// overrides it for local/CI testing.
     #[serde(default)]
     pub url: Option<String>,
+    /// Ordered fallback registries for index/download requests.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     /// Optional Ed25519 public key (hex). When present, downloaded bundles must
     /// carry a valid detached signature.
     #[serde(default)]
     pub public_key: Option<String>,
+    /// Optional CA certificate PEM for HTTPS registries.
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+    /// File containing a bearer token for registry authorization.
+    #[serde(default)]
+    pub token_file: Option<String>,
+    /// Environment variable containing a registry bearer token.
+    #[serde(default)]
+    pub token_env: Option<String>,
     /// Optional vendor directory, relative to the project root.
     #[serde(default)]
     pub vendor: Option<String>,

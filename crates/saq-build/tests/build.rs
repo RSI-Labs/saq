@@ -1040,3 +1040,170 @@ fn tls_authenticated_multi_worker_remote_build() {
     );
     handle.stop();
 }
+
+#[test]
+fn tls_registry_publish_mirror_failover_and_lockfile_checksum() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let (ca_cert, cert, key) = make_tls_cert(registry_dir.path());
+    let token = "registry-secret";
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = registry_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config.tls_cert = Some(cert.to_string_lossy().to_string());
+    config.tls_key = Some(key.to_string_lossy().to_string());
+    config.auth_token = Some(token.into());
+    let server = saq_server::Server::bind(config).unwrap();
+    let mirror = format!("https://{}", server.addr);
+    let handle = server.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let package_key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = hex_encode(package_key.public_key().as_ref());
+    let bundle = PackageBundle {
+        name: "mathlib".into(),
+        version: "1.0.0".into(),
+        files: [
+            (
+                "saq.toml".to_string(),
+                "[package]\nname = \"mathlib\"\nversion = \"1.0.0\"\n".to_string(),
+            ),
+            (
+                "src/math.saq".to_string(),
+                "module lib.math;\nexport fn answer() -> i64 effect pure { return 42; }\n"
+                    .to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let bundle_bytes = bundle.encode().unwrap();
+    let signature = hex_encode(package_key.sign(&bundle_bytes).as_ref());
+    let unauthorized = saq_build::registry::publish_bundle(
+        &mirror,
+        &bundle_bytes,
+        &signature,
+        Some("wrong".into()),
+        Some(ca_cert.clone()),
+    );
+    assert!(unauthorized.is_err(), "publish without auth should fail");
+    saq_build::registry::publish_bundle(
+        &mirror,
+        &bundle_bytes,
+        &signature,
+        Some(token.into()),
+        Some(ca_cert.clone()),
+    )
+    .unwrap();
+
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+    let token_file = registry_dir.path().join("registry-token");
+    write(&token_file, token);
+    let token_path = token_file.to_string_lossy().to_string();
+    let ca_path = ca_cert.to_string_lossy().to_string();
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    write(
+        &root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[registry]
+url = "{primary}"
+mirrors = ["{mirror}"]
+ca_cert = "{ca_path}"
+token_file = "{token_path}"
+public_key = "{public_key}"
+
+[dependencies]
+mathlib = {{ version = "^1.0" }}
+"#
+        ),
+    );
+    write(
+        &root.join("src/main.saq"),
+        "module app.main;\nimport lib.math;\nexport fn main() -> i64 { print(lib.math.answer()); print(\"\\n\"); return 0; }\n",
+    );
+    let mut project = Project::load(root).unwrap();
+    assert_eq!(project.resolved_packages.len(), 1);
+    let lock = fs::read_to_string(root.join("saq.lock")).unwrap();
+    assert!(lock.contains(&format!("source = \"{primary}\"")), "{lock}");
+    assert!(lock.contains("checksum = "), "{lock}");
+    assert!(lock.contains("signature = "), "{lock}");
+    let executable = root.join("app");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    // Force lockfile reuse to fetch through the mirror, not the dead primary.
+    fs::remove_dir_all(root.join(".saq/packages")).unwrap();
+    fs::remove_dir_all(root.join(".saq/registry")).unwrap();
+    let restored = Project::load(root).unwrap();
+    assert!(
+        restored.lock_reused,
+        "lockfile should survive failed primary"
+    );
+    assert_eq!(restored.registry_downloads, 1);
+
+    // A tampered lock checksum must not be trusted; re-resolution repairs it.
+    let lock = fs::read_to_string(root.join("saq.lock")).unwrap();
+    let tampered = lock.replace("checksum = \"", "checksum = \"00");
+    fs::write(root.join("saq.lock"), tampered).unwrap();
+    fs::remove_dir_all(root.join(".saq/packages")).unwrap();
+    fs::remove_dir_all(root.join(".saq/registry")).unwrap();
+    let repaired = Project::load(root).unwrap();
+    assert!(!repaired.lock_reused, "tampered lock should be re-resolved");
+    let repaired_lock = fs::read_to_string(root.join("saq.lock")).unwrap();
+    assert!(
+        !repaired_lock.contains("checksum = \"00"),
+        "{repaired_lock}"
+    );
+    assert_eq!(repaired.resolved_packages[0].checksum.len(), 64);
+
+    let bad_key_dir = tempfile::tempdir().unwrap();
+    let bad_root = bad_key_dir.path();
+    write(
+        &bad_root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+entry = "src/main.saq"
+[registry]
+url = "{mirror}"
+ca_cert = "{ca_path}"
+token_file = "{token_path}"
+public_key = "{}"
+[dependencies]
+mathlib = {{ version = "^1.0" }}
+"#,
+            hex_encode(&[0u8; 32])
+        ),
+    );
+    write(
+        &bad_root.join("src/main.saq"),
+        "module app.main;
+import lib.math;
+export fn main() -> i64 { return lib.math.answer(); }
+",
+    );
+    let error = match Project::load(bad_root) {
+        Ok(_) => panic!("bad registry signature should fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B116"
+            && diagnostic.message.contains("signature")),
+        "{error:?}"
+    );
+    handle.stop();
+}
