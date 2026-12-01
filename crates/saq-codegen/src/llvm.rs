@@ -1051,8 +1051,11 @@ fn collect_old_types_in_block(block: &HirBlock, out: &mut BTreeMap<usize, Ty>) {
 fn collect_async_block_locals(block: &HirBlock, locals: &mut BTreeMap<LocalId, Ty>) {
     for statement in &block.statements {
         match &statement.kind {
-            HirStmtKind::Let { slot, ty, .. } => {
+            HirStmtKind::Let { slot, ty, init, .. } => {
                 locals.insert(*slot, ty.clone());
+                if let Some(init) = init {
+                    collect_async_expr_locals(init, locals);
+                }
             }
             HirStmtKind::Expr(expr) => collect_async_expr_locals(expr, locals),
             HirStmtKind::Return(expr) => {
@@ -1116,6 +1119,11 @@ fn collect_async_expr_locals(expr: &HirExpr, locals: &mut BTreeMap<LocalId, Ty>)
         | HirExprKind::Deref(expr)
         | HirExprKind::Await(expr)
         | HirExprKind::Old(expr) => collect_async_expr_locals(expr, locals),
+        HirExprKind::Field { base, .. } => collect_async_expr_locals(base, locals),
+        HirExprKind::Index { base, index } => {
+            collect_async_expr_locals(base, locals);
+            collect_async_expr_locals(index, locals);
+        }
         HirExprKind::Binary { lhs, rhs, .. } => {
             collect_async_expr_locals(lhs, locals);
             collect_async_expr_locals(rhs, locals);

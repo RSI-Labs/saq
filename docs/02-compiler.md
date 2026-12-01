@@ -190,9 +190,18 @@ The runtime `saq_task_block_on` drives a task and recursively drains any
 and its waiting chain cancelled, frees the frame, and zeros the result buffer;
 awaiting a cancelled task yields its zeroed result.
 
-Current syntax restriction: `await` must be a standalone statement, a `let`
-initializer, or a `return` value (`T129`), and a mutable reference may not live
-across an await (`T126`). These are checked before lowering.
+Before codegen, async bodies are normalized by an ANF-style await lowering pass.
+Arbitrary expressions are rewritten so every suspension point is a statement:
+`f(await a, await b)` becomes temporaries plus a final call, and `&&`/`||` become
+`if` expressions so short-circuiting is preserved. Earlier operands are spilled
+to frame locals whenever a later operand can suspend; this preserves
+left-to-right evaluation order and keeps live values out of LLVM SSA across a
+poll. Nested awaits in binary/call/struct/enum/array/index/if/match/while
+conditions and assignment values are supported.
+
+A mutable reference may not live across an await (`T126`). `await` in `for`
+headers/bodies, contract clauses and `old(...)` snapshots is still rejected with
+`T130`.
 
 ### Closures
 

@@ -39,12 +39,14 @@ and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
 a multi-feature integration program. Async cases include a real yield/resume
 state machine, three sequential awaits, await in a `while` loop/`if`, cancellation
-before and after suspension, and await of a cancelled task. There are 32 `.saq`
-cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
+before and after suspension, await of a cancelled task, nested await in binary/call/
+struct/array/short-circuit expressions, multiple awaits in one expression, and
+await in `if`/`match`/`while` conditions. There are 34 `.saq` cases plus an
+`@test`-function file; `saq test .` reports 35 passing programs.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 33 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 34 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -52,8 +54,8 @@ cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures;
-- contract `result` misuse, await outside async, `?`, tuple rejection, missing
-  module, break outside loop.
+- contract `result` misuse, await outside async, await in a for-loop body
+  (`T130`), `?`, tuple rejection, missing module, break outside loop.
 
 ### 5. Stress and scalability
 
@@ -61,7 +63,9 @@ cases plus an `@test`-function file; `saq test .` reports 33 passing programs.
 - Generated 120-function/40-struct program compiled and run.
 - 80-level nested expression (test thread uses a larger stack; compiler uses
   native recursion).
-- many generic instantiations (`Box<i64>`, `Box<i32>`, `Box<string>`).
+- many generic instantiations (`Box<i64>`, `Box<i32>`, `Box<string>`);
+- nested await lowering IR test: multiple `await.check.*` labels, `switch i32 %state`,
+  `saq_task_wait` and `saq_task_complete` in the generated poll function.
 - 4 concurrent builds shared an action cache.
 
 ### 6. Build system
@@ -113,7 +117,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 95 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 96 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -141,10 +145,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (32 programs + @test file, via `saq test`) + errors (33 cases) + 3 stress |
+| driver | native conformance (34 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
 | build | 3 unit + 6 integration |
 | server | 10 integration |
-| **Total test functions** | 96 Rust test functions (95 passed, 1 native-conformance runner ignored) + 33 native conformance programs + 33 diagnostic cases + fuzz |
+| **Total test functions** | 97 Rust test functions (96 passed, 1 native-conformance runner ignored) + 35 native conformance programs + 34 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

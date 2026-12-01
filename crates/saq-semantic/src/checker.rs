@@ -405,7 +405,7 @@ impl<'a> FunctionChecker<'a> {
         self.pop_scope();
         self.contract_phase = ContractPhase::Body;
 
-        let body_hir = self.check_block(body, Some(&ret));
+        let mut body_hir = self.check_block(body, Some(&ret));
         if self.info.is_async {
             let path = self
                 .ctx
@@ -418,7 +418,23 @@ impl<'a> FunctionChecker<'a> {
                 path.clone(),
                 &mut self.ctx.diagnostics,
             );
-            check_async_await_positions(&body_hir, path, &mut self.ctx.diagnostics);
+            for contract_expr in requires.iter().chain(ensures.iter()) {
+                if crate::async_lower::contains_await(contract_expr) {
+                    self.error(
+                        "T130",
+                        "`await` is not supported in an async contract clause yet",
+                        contract_expr.span,
+                    );
+                }
+            }
+            let mut next_local = self.next_local;
+            body_hir = crate::async_lower::lower_async_body(
+                body_hir,
+                &mut next_local,
+                path,
+                &mut self.ctx.diagnostics,
+            );
+            self.next_local = next_local;
         }
         if !matches!(self.resolve_ty(&ret), Ty::Void)
             && body_hir.tail.is_none()
@@ -4680,140 +4696,6 @@ fn check_async_refs_across_await(
             }
         }
     }
-}
-
-fn check_async_await_positions(
-    body: &HirBlock,
-    path: Option<std::path::PathBuf>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    fn report(span: Span, path: &Option<std::path::PathBuf>, diagnostics: &mut Vec<Diagnostic>) {
-        let mut diagnostic = Diagnostic::error(
-            "T129",
-            "`await` must be a standalone statement, a `let` initializer, or a `return` value",
-        )
-        .at(span)
-        .note_line("assign the awaited value to a local before using it in a larger expression");
-        if let Some(path) = path {
-            diagnostic = diagnostic.in_file(path.clone());
-        }
-        diagnostics.push(diagnostic);
-    }
-    fn scan_expr(
-        expr: &HirExpr,
-        direct: bool,
-        path: &Option<std::path::PathBuf>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        if let HirExprKind::Await(inner) = &expr.kind {
-            if !direct {
-                report(expr.span, path, diagnostics);
-            }
-            scan_expr(inner, false, path, diagnostics);
-            return;
-        }
-        match &expr.kind {
-            HirExprKind::Unary { expr, .. }
-            | HirExprKind::Cast { expr }
-            | HirExprKind::Borrow { expr, .. }
-            | HirExprKind::Deref(expr)
-            | HirExprKind::Old(expr) => scan_expr(expr, false, path, diagnostics),
-            HirExprKind::Binary { lhs, rhs, .. } => {
-                scan_expr(lhs, false, path, diagnostics);
-                scan_expr(rhs, false, path, diagnostics);
-            }
-            HirExprKind::Assign { value, .. } => scan_expr(value, false, path, diagnostics),
-            HirExprKind::Call { args, .. } => {
-                for arg in args {
-                    scan_expr(arg, false, path, diagnostics);
-                }
-            }
-            HirExprKind::StructLit { fields, .. }
-            | HirExprKind::EnumCtor { fields, .. }
-            | HirExprKind::Array(fields) => {
-                for field in fields {
-                    scan_expr(field, false, path, diagnostics);
-                }
-            }
-            HirExprKind::If {
-                condition,
-                then_block,
-                else_branch,
-            } => {
-                scan_expr(condition, false, path, diagnostics);
-                scan_block(then_block, path, diagnostics);
-                if let Some(branch) = else_branch {
-                    scan_expr(branch, false, path, diagnostics);
-                }
-            }
-            HirExprKind::Match { scrutinee, arms } => {
-                scan_expr(scrutinee, false, path, diagnostics);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        scan_expr(guard, false, path, diagnostics);
-                    }
-                    scan_expr(&arm.body, false, path, diagnostics);
-                }
-            }
-            HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
-                scan_block(block, path, diagnostics)
-            }
-            HirExprKind::Closure { .. } => {}
-            _ => {}
-        }
-    }
-    fn scan_block(
-        block: &HirBlock,
-        path: &Option<std::path::PathBuf>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        for statement in &block.statements {
-            match &statement.kind {
-                HirStmtKind::Let { init, .. } => {
-                    if let Some(init) = init {
-                        scan_expr(
-                            init,
-                            matches!(init.kind, HirExprKind::Await(_)),
-                            path,
-                            diagnostics,
-                        );
-                    }
-                }
-                HirStmtKind::Expr(expr) => {
-                    scan_expr(
-                        expr,
-                        matches!(expr.kind, HirExprKind::Await(_)),
-                        path,
-                        diagnostics,
-                    );
-                }
-                HirStmtKind::Return(value) => {
-                    if let Some(value) = value {
-                        scan_expr(
-                            value,
-                            matches!(value.kind, HirExprKind::Await(_)),
-                            path,
-                            diagnostics,
-                        );
-                    }
-                }
-                HirStmtKind::While { condition, body } => {
-                    scan_expr(condition, false, path, diagnostics);
-                    scan_block(body, path, diagnostics);
-                }
-                HirStmtKind::For { iter, body, .. } => {
-                    scan_expr(iter, false, path, diagnostics);
-                    scan_block(body, path, diagnostics);
-                }
-                HirStmtKind::Loop { body } => scan_block(body, path, diagnostics),
-                _ => {}
-            }
-        }
-        if let Some(tail) = &block.tail {
-            scan_expr(tail, false, path, diagnostics);
-        }
-    }
-    scan_block(body, &path, diagnostics);
 }
 
 fn collect_async_decls_block(block: &HirBlock, locals: &mut BTreeMap<LocalId, (Ty, usize, usize)>) {

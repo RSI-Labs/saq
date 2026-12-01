@@ -4,6 +4,7 @@
 //! The public entry point is [`analyze`], which turns parsed modules into a
 //! checked [`hir::HirProgram`] suitable for LLVM lowering.
 
+pub mod async_lower;
 pub mod borrow;
 pub mod checker;
 pub mod effects;

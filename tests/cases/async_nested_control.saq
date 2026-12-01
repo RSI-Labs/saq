@@ -1,0 +1,47 @@
+// expect: 2
+// expect: 11
+// expect: 20
+// expect: 105
+// expect: 8
+// expect: true
+module test.async_nested_control;
+async fn value(n: i64) -> i64 effect pure {
+    await yield_now();
+    return n;
+}
+async fn truth(n: i64) -> bool effect pure {
+    await yield_now();
+    return n > 0;
+}
+fn choose(a: i64, b: i64) -> i64 effect pure { return a * 100 + b; }
+
+async fn main() -> i64 {
+    let mut i: i64 = 0;
+    while await truth(2) && (await value(1) > 0) && i < 2 {
+        i += await value(1);
+    }
+    print(i);
+    print("\n");
+    if await truth(1) {
+        print(await value(11));
+    } else {
+        print(await value(22));
+    }
+    print("\n");
+    let m = match await value(2) {
+        1 => await value(10),
+        _ => await value(20),
+    };
+    print(m);
+    print("\n");
+    let c = choose(await value(1), (await value(2)) + (await value(3)));
+    print(c);
+    print("\n");
+    let arr = [await value(7), await value(8), await value(9)];
+    print(arr[1]);
+    print("\n");
+    let nested = (await truth(1)) && (await value(3) > 2) || (await truth(0));
+    print(nested);
+    print("\n");
+    return 0;
+}

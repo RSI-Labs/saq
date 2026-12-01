@@ -42,11 +42,12 @@ impl TestServer {
         );
         let mut response = Vec::new();
         for attempt in 0..3 {
-            let mut stream = TcpStream::connect(self.addr).unwrap();
-            stream.write_all(request.as_bytes()).unwrap();
-            stream.write_all(body).unwrap();
             response.clear();
-            stream.read_to_end(&mut response).unwrap();
+            if let Ok(mut stream) = TcpStream::connect(self.addr) {
+                if stream.write_all(request.as_bytes()).is_ok() && stream.write_all(body).is_ok() {
+                    let _ = stream.read_to_end(&mut response);
+                }
+            }
             if response.windows(4).any(|window| window == b"\r\n\r\n") {
                 break;
             }
