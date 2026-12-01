@@ -200,9 +200,17 @@ For each module the client submits a self-contained action:
 RemoteCompileAction {
   key, module,
   units: [{module, path, source}, ...],   # entire checked program
-  options, source_hash, interface_hash, dependencies, compiler_version
+  options, source_hash, interface_hash, dependencies, compiler_version,
+  required_capabilities, resource_cost
 }
 ```
+
+Workers advertise capabilities such as `native`, `compile`,
+`target:<triple>`, `os:<os>`, `arch:<arch>` and `compiler:<version>`. The server
+only assigns an action when every `required_capability` is advertised and
+`resource_cost <= worker.capacity`; priority and submission time break ties.
+A worker can hold at most `capacity` running actions; the server persists
+`current_actions` so lease recovery requeues each owned action.
 
 The worker does not read the client filesystem:
 
@@ -232,18 +240,26 @@ compatible with the existing reference graph, pin/trash and GC behavior.
 CLI:
 
 ```bash
-saq worker --server http://127.0.0.1:7878 --id worker-1
+saq worker --server http://127.0.0.1:7878 --id worker-1 --jobs 4 --token secret
+saq worker --server https://127.0.0.1:7878 --id worker-1 --token secret --ca-cert ca.pem
 saq worker --server http://127.0.0.1:7878 --once
 saq build examples/project --server http://127.0.0.1:7878 --remote
+saq build examples/project --server https://127.0.0.1:7878 --remote \
+  --token secret --ca-cert ca.pem
 ```
+
+HTTPS is enabled by setting `tls_cert`/`tls_key` in the server config. With
+`auth_token` set, every `/v1/*` request must carry
+`Authorization: Bearer <token>`. Clients use `--token`/`--ca-cert` (or
+`SAQ_SERVER_TOKEN`); the CA PEM is required for a private/self-signed test CA.
 
 A remote worker needs the same compiler version and a working `clang`; mismatched
 compiler versions, source hashes or interface hashes are rejected before upload.
 
 Security boundary: a worker runs the compiler and clang over source supplied by
-the submitting client. The HTTP protocol currently has no authentication/TLS,
-so workers must run on a trusted network or inside an isolated sandbox. Add
-TLS/auth and per-client authorization before exposing a worker publicly.
+the submitting client. TLS protects transport and the bearer token gates the
+API, but workers still need OS-level sandboxing/isolation before accepting
+untrusted source. Per-client authorization scopes and quotas remain future work.
 
 ## CLI
 

@@ -1,12 +1,14 @@
 //! Global Saq build manager: artifact store, reference graph, leases, pins,
 //! trash, cost-aware GC, action deduplication and an operable web dashboard.
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use saq_common::hash_bytes;
 use saq_common::protocol::RemoteCompileAction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +38,15 @@ pub struct ServerConfig {
     pub lease_grace_seconds: u64,
     #[serde(default = "default_concurrency")]
     pub max_concurrent_compiles: usize,
+    /// PEM certificate chain for HTTPS. Requires `tls_key`.
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    /// PEM private key for HTTPS. Requires `tls_cert`.
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    /// Optional bearer token required by every `/v1/*` API request.
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 fn default_cache_size() -> u64 {
@@ -70,6 +81,9 @@ impl Default for ServerConfig {
             lease_seconds: default_lease(),
             lease_grace_seconds: default_lease(),
             max_concurrent_compiles: default_concurrency(),
+            tls_cert: None,
+            tls_key: None,
+            auth_token: None,
         }
     }
 }
@@ -189,7 +203,14 @@ pub struct Worker {
     pub id: String,
     pub capabilities: Vec<String>,
     pub last_seen: u64,
-    pub current_action: Option<String>,
+    #[serde(default = "default_worker_capacity")]
+    pub capacity: u32,
+    #[serde(default)]
+    pub current_actions: BTreeSet<String>,
+}
+
+fn default_worker_capacity() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -710,7 +731,7 @@ impl Manager {
             if let Some(record) = self.state.compile_queue.get_mut(&key) {
                 if let Some(worker) = record.worker.clone() {
                     if let Some(worker) = self.state.workers.get_mut(&worker) {
-                        worker.current_action = None;
+                        worker.current_actions.remove(&key);
                     }
                 }
                 record.status = "queued".into();
@@ -730,12 +751,17 @@ impl Manager {
         let Some(worker) = self.state.workers.get(worker_id) else {
             return None;
         };
-        if let Some(current) = worker.current_action.clone() {
-            if let Some(record) = self.state.compile_queue.get(&current) {
-                if record.status == "running" && record.worker.as_deref() == Some(worker_id) {
-                    return Some(record.action.clone());
+        if worker.capacity == 1 {
+            if let Some(current) = worker.current_actions.iter().next().cloned() {
+                if let Some(record) = self.state.compile_queue.get(&current) {
+                    if record.status == "running" && record.worker.as_deref() == Some(worker_id) {
+                        return Some(record.action.clone());
+                    }
                 }
             }
+        }
+        if worker.current_actions.len() >= worker.capacity as usize {
+            return None;
         }
         let running = self
             .state
@@ -746,6 +772,8 @@ impl Manager {
         if running >= self.state.config.max_concurrent_compiles {
             return None;
         }
+        let capabilities = worker.capabilities.iter().cloned().collect::<BTreeSet<_>>();
+        let capacity = worker.capacity;
         if let Some(worker) = self.state.workers.get_mut(worker_id) {
             worker.last_seen = now();
         }
@@ -754,6 +782,14 @@ impl Manager {
             .compile_queue
             .iter()
             .filter(|(_, record)| record.status == "queued")
+            .filter(|(_, record)| {
+                record.action.resource_cost <= capacity
+                    && record
+                        .action
+                        .required_capabilities
+                        .iter()
+                        .all(|capability| capabilities.contains(capability))
+            })
             .min_by(|(_, a), (_, b)| {
                 b.action
                     .priority
@@ -772,7 +808,7 @@ impl Manager {
             record.action.clone()
         };
         if let Some(worker) = self.state.workers.get_mut(worker_id) {
-            worker.current_action = Some(selected.clone());
+            worker.current_actions.insert(selected.clone());
             worker.last_seen = current;
         }
         self.state.metrics.compiles_claimed += 1;
@@ -829,7 +865,7 @@ impl Manager {
         let worker = record.worker.clone();
         if let Some(worker) = worker {
             if let Some(worker) = self.state.workers.get_mut(&worker) {
-                worker.current_action = None;
+                worker.current_actions.remove(&key);
                 worker.last_seen = now();
             }
         }
@@ -881,7 +917,7 @@ impl Manager {
         record.error = Some(error.into());
         if let Some(worker) = record.worker.clone() {
             if let Some(worker) = self.state.workers.get_mut(&worker) {
-                worker.current_action = None;
+                worker.current_actions.remove(&key);
                 worker.last_seen = now();
             }
         }
@@ -894,9 +930,16 @@ impl Manager {
         Ok(record)
     }
 
-    pub fn register_worker(&mut self, id: String, capabilities: Vec<String>) -> Worker {
+    pub fn register_worker(
+        &mut self,
+        id: String,
+        capabilities: Vec<String>,
+        capacity: u32,
+    ) -> Worker {
+        let capacity = capacity.max(1);
         let worker = if let Some(worker) = self.state.workers.get_mut(&id) {
             worker.capabilities = capabilities;
+            worker.capacity = capacity;
             worker.last_seen = now();
             worker.clone()
         } else {
@@ -904,7 +947,8 @@ impl Manager {
                 id: id.clone(),
                 capabilities,
                 last_seen: now(),
-                current_action: None,
+                capacity,
+                current_actions: BTreeSet::new(),
             };
             self.state.workers.insert(id, worker.clone());
             worker
@@ -1123,10 +1167,12 @@ pub struct Server {
     pub manager: Arc<Mutex<Manager>>,
     listener: TcpListener,
     pub addr: SocketAddr,
+    tls: Option<Arc<RustlsServerConfig>>,
 }
 
 impl Server {
     pub fn bind(config: ServerConfig) -> std::io::Result<Self> {
+        let tls = load_tls_config(&config)?;
         let root = config.root_path();
         let manager = Manager::open(root, config);
         let listener = TcpListener::bind(&manager.state.config.bind)?;
@@ -1136,6 +1182,7 @@ impl Server {
             manager: Arc::new(Mutex::new(manager)),
             listener,
             addr,
+            tls,
         })
     }
 
@@ -1144,14 +1191,28 @@ impl Server {
         let manager = Arc::clone(&self.manager);
         let listener = self.listener;
         let addr = self.addr;
+        let tls = self.tls;
         let stop_thread = Arc::clone(&stop);
         let join = thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        let _ = stream.set_nonblocking(false);
                         let manager = Arc::clone(&manager);
+                        let tls = tls.clone();
                         thread::spawn(move || {
-                            let _ = handle_connection(stream, manager);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            if let Some(tls) = tls {
+                                if let Ok(connection) = ServerConnection::new(tls) {
+                                    let mut stream = StreamOwned::new(connection, stream);
+                                    let _ = handle_connection(&mut stream, manager);
+                                    stream.conn.send_close_notify();
+                                    let _ = stream.flush();
+                                }
+                            } else {
+                                let mut stream = stream;
+                                let _ = handle_connection(&mut stream, manager);
+                            }
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1166,6 +1227,45 @@ impl Server {
             stop,
             join: Some(join),
         })
+    }
+}
+
+fn load_tls_config(config: &ServerConfig) -> std::io::Result<Option<Arc<RustlsServerConfig>>> {
+    match (&config.tls_cert, &config.tls_key) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "both tls_cert and tls_key are required",
+        )),
+        (Some(cert), Some(key)) => {
+            let mut cert_reader = BufReader::new(fs::File::open(cert)?);
+            let certs = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+                .map_err(std::io::Error::other)?;
+            if certs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TLS certificate file contains no certificates",
+                ));
+            }
+            let mut key_reader = BufReader::new(fs::File::open(key)?);
+            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "TLS key file contains no private key",
+                    )
+                })?;
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls = RustlsServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(std::io::Error::other)?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(std::io::Error::other)?;
+            Ok(Some(Arc::new(tls)))
+        }
     }
 }
 
@@ -1205,8 +1305,10 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn handle_connection(mut stream: TcpStream, manager: Arc<Mutex<Manager>>) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+fn handle_connection<S: Read + Write>(
+    mut stream: S,
+    manager: Arc<Mutex<Manager>>,
+) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end;
@@ -1236,6 +1338,7 @@ fn handle_connection(mut stream: TcpStream, manager: Arc<Mutex<Manager>>) -> std
     let target = pieces.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
     let mut deps = Vec::new();
+    let mut authorization: Option<String> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             match name.to_ascii_lowercase().as_str() {
@@ -1248,6 +1351,7 @@ fn handle_connection(mut stream: TcpStream, manager: Arc<Mutex<Manager>>) -> std
                         .map(ToString::to_string)
                         .collect()
                 }
+                "authorization" => authorization = Some(value.trim().to_string()),
                 _ => {}
             }
         }
@@ -1262,6 +1366,22 @@ fn handle_connection(mut stream: TcpStream, manager: Arc<Mutex<Manager>>) -> std
     }
     body.truncate(content_length);
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    if path.starts_with("/v1/") {
+        let required = {
+            let state = manager.lock().unwrap();
+            state.state.config.auth_token.clone()
+        };
+        if let Some(token) = required.filter(|token| !token.is_empty()) {
+            let expected = format!("Bearer {token}");
+            if authorization.as_deref() != Some(expected.as_str()) {
+                return respond_json(
+                    &mut stream,
+                    401,
+                    serde_json::json!({"error":"unauthorized"}),
+                );
+            }
+        }
+    }
     let response = route(&method, path, query, &body, &deps, &manager);
     match response {
         Response::Json(status, value) => respond_json(&mut stream, status, value),
@@ -1462,7 +1582,11 @@ fn route(
                     .collect()
             })
             .unwrap_or_default();
-        let worker = state.register_worker(id, capabilities);
+        let capacity = value
+            .get("capacity")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1) as u32;
+        let worker = state.register_worker(id, capabilities, capacity);
         return Response::Json(200, serde_json::json!({ "worker": worker }));
     }
 
@@ -1763,8 +1887,8 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
-fn respond_json(
-    stream: &mut TcpStream,
+fn respond_json<W: Write>(
+    stream: &mut W,
     status: u16,
     value: serde_json::Value,
 ) -> std::io::Result<()> {
@@ -1776,8 +1900,8 @@ fn respond_json(
     )
 }
 
-fn respond(
-    stream: &mut TcpStream,
+fn respond<W: Write>(
+    stream: &mut W,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -1785,6 +1909,7 @@ fn respond(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",

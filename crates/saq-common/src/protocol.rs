@@ -27,6 +27,18 @@ pub struct RemoteCompileAction {
     pub compiler_version: String,
     #[serde(default)]
     pub priority: i32,
+    /// Worker capabilities required to execute this action, e.g.
+    /// `native`, `compile`, `target:<triple>`, `os:<os>`, `arch:<arch>`.
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    /// Abstract capacity cost. Workers only claim actions whose cost fits
+    /// their advertised capacity.
+    #[serde(default = "default_resource_cost")]
+    pub resource_cost: u32,
+}
+
+fn default_resource_cost() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

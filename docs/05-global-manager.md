@@ -73,9 +73,18 @@ stores the detached Ed25519 signature without needing the private key.
 - `POST /v1/actions/claim` `{key, client}` → `{acquired}` (legacy single-flight)
 - `POST /v1/actions/<key>/complete`
 - `GET /v1/actions`
-- `POST /v1/workers/register`
+- `POST /v1/workers/register` `{id, capabilities, capacity}`
 - `POST /v1/workers/<id>/heartbeat`
 - `GET /v1/workers`
+
+Workers execute the compile queue only for actions whose required capabilities
+they advertise and whose resource cost fits their capacity. The scheduler
+orders eligible actions by priority then submission time, tracks
+`current_actions`, and requeues all actions owned by an expired worker lease.
+
+All `/v1/*` endpoints require `Authorization: Bearer <auth_token>` when
+`auth_token` is configured. TLS is enabled with `tls_cert`/`tls_key`; clients
+trust a private CA through `--ca-cert`.
 
 ### Remote compile queue
 
@@ -134,6 +143,6 @@ refresh, and (through the JSON API) pin/unpin, dependency edits, config changes.
 
 - Key names are sanitized to prevent path traversal.
 - The default bind is loopback.
-- No TLS/auth in v0.1; deploy behind a reverse proxy or trust boundary.
-- Untrusted binaries must still run under OS sandboxing; effect metadata is a
-  contract, not a proof.
+- HTTPS (`tls_cert`/`tls_key`) and bearer-token auth (`auth_token`) are supported.
+- Workers still compile untrusted source with clang; run them under OS-level
+  sandboxing. Effect metadata is a contract, not a proof.

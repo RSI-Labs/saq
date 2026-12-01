@@ -59,7 +59,9 @@ input/output boundary and can be cached independently.
 | Server config/log/metrics/dashboard | `ServerConfig`, `/v1/config`, `/metrics`, `/`, `/v1/logs` |
 | Native/local Docker/remote modes | client `mode` recorded; lease expiry handles unreachable clients |
 | Compile queue dedup | `/v1/actions/claim` per-key ownership |
-| Remote compile workers | action queue + worker claim/execute/complete/fail + lease requeue |
+| Remote compile workers | action queue + claim/execute/complete/fail + lease requeue |
+| Worker auth/transport | HTTPS PEM cert/key + bearer token |
+| Resource-aware scheduling | required capabilities + capacity + resource cost |
 | Distributed build execution | `saq build --remote` submits self-contained actions and fetches uploaded objects |
 
 ## Deliberate v0.1 choices
@@ -76,6 +78,6 @@ input/output boundary and can be cached independently.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
    trees are implemented over a small HTTP protocol. A public hosted registry,
-   TLS/auth and mirroring remain future work.
+   registry-side TLS/auth and mirroring remain future work.
 5. **Explicit raw memory.** `alloc<T>()/free(ptr)` and `*T` are unsafe; no
    hidden GC or destructor glue yet.

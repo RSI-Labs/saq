@@ -1,15 +1,32 @@
 //! Small HTTP client used to consult the global build server.
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use saq_common::protocol::{RemoteActionStatus, RemoteCompileAction};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct ServerClient {
     pub base: String,
+    pub token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
 }
+
+#[derive(Clone, Debug)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    secure: bool,
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArtifactLookup {
@@ -21,13 +38,67 @@ pub struct ArtifactLookup {
 
 impl ServerClient {
     pub fn new(base: impl Into<String>) -> Self {
-        Self { base: base.into() }
+        Self {
+            base: base.into(),
+            token: None,
+            ca_cert: None,
+        }
+    }
+
+    pub fn with_auth(
+        base: impl Into<String>,
+        token: Option<String>,
+        ca_cert: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            base: base.into(),
+            token,
+            ca_cert,
+        }
+    }
+
+    pub fn status(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/v1/status")
+    }
+
+    pub fn list_compile_actions(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/v1/compile/actions")
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+        let endpoint = parse_endpoint(&self.base)?;
+        request(
+            &endpoint,
+            self.token.as_deref(),
+            self.ca_cert.as_deref(),
+            method,
+            path,
+            body,
+        )
+    }
+
+    fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        deps: &[String],
+    ) -> Result<Vec<u8>, String> {
+        let endpoint = parse_endpoint(&self.base)?;
+        request_bytes_with_deps(
+            &endpoint,
+            self.token.as_deref(),
+            self.ca_cert.as_deref(),
+            method,
+            path,
+            body,
+            deps,
+        )
     }
 
     pub fn lookup(&self, key: &str) -> Result<ArtifactLookup, String> {
-        let (host, port) = parse_host(&self.base)?;
         let body = serde_json::json!({ "key": key }).to_string();
-        let response = request(&host, port, "POST", "/v1/artifacts/lookup", Some(&body))?;
+        let response = self.request("POST", "/v1/artifacts/lookup", Some(&body))?;
         serde_json::from_str(&response).map_err(|error| error.to_string())
     }
 
@@ -36,15 +107,7 @@ impl ServerClient {
     }
 
     pub fn put_with_deps(&self, key: &str, bytes: &[u8], deps: &[String]) -> Result<(), String> {
-        let (host, port) = parse_host(&self.base)?;
-        let response = request_bytes_with_deps(
-            &host,
-            port,
-            "PUT",
-            &format!("/v1/artifacts/{key}"),
-            bytes,
-            deps,
-        )?;
+        let response = self.request_bytes("PUT", &format!("/v1/artifacts/{key}"), bytes, deps)?;
         let text = String::from_utf8_lossy(&response);
         if text.starts_with("HTTP/1.1 2") || text.starts_with("HTTP/1.0 2") {
             Ok(())
@@ -60,7 +123,6 @@ impl ServerClient {
         path: &str,
         mode: &str,
     ) -> Result<serde_json::Value, String> {
-        let (host, port) = parse_host(&self.base)?;
         let body = serde_json::json!({
             "id": id,
             "repo": repo,
@@ -70,19 +132,12 @@ impl ServerClient {
             "capabilities": ["native", "cache"],
         })
         .to_string();
-        let response = request(&host, port, "POST", "/v1/clients/register", Some(&body))?;
+        let response = self.request("POST", "/v1/clients/register", Some(&body))?;
         serde_json::from_str(&response).map_err(|error| error.to_string())
     }
 
     pub fn heartbeat(&self, id: &str) -> Result<(), String> {
-        let (host, port) = parse_host(&self.base)?;
-        let response = request(
-            &host,
-            port,
-            "POST",
-            &format!("/v1/clients/{id}/heartbeat"),
-            Some("{}"),
-        )?;
+        let response = self.request("POST", &format!("/v1/clients/{id}/heartbeat"), Some("{}"))?;
         if response.contains("error") {
             Err(response)
         } else {
@@ -91,7 +146,6 @@ impl ServerClient {
     }
 
     pub fn add_dependency(&self, client: &str, name: &str, checksum: &str) -> Result<(), String> {
-        let (host, port) = parse_host(&self.base)?;
         let body = serde_json::json!({
             "name": name,
             "checksum": checksum,
@@ -100,9 +154,7 @@ impl ServerClient {
             "target": null,
         })
         .to_string();
-        let response = request(
-            &host,
-            port,
+        let response = self.request(
             "POST",
             &format!("/v1/clients/{client}/dependencies"),
             Some(&body),
@@ -115,15 +167,13 @@ impl ServerClient {
     }
 
     fn post_json(&self, path: &str, value: serde_json::Value) -> Result<serde_json::Value, String> {
-        let (host, port) = parse_host(&self.base)?;
         let body = value.to_string();
-        let response = request(&host, port, "POST", path, Some(&body))?;
+        let response = self.request("POST", path, Some(&body))?;
         serde_json::from_str(&response).map_err(|error| error.to_string())
     }
 
     fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
-        let (host, port) = parse_host(&self.base)?;
-        let response = request(&host, port, "GET", path, None)?;
+        let response = self.request("GET", path, None)?;
         serde_json::from_str(&response).map_err(|error| error.to_string())
     }
 
@@ -131,10 +181,11 @@ impl ServerClient {
         &self,
         id: &str,
         capabilities: &[String],
+        capacity: u32,
     ) -> Result<serde_json::Value, String> {
         self.post_json(
             "/v1/workers/register",
-            serde_json::json!({"id": id, "capabilities": capabilities}),
+            serde_json::json!({"id": id, "capabilities": capabilities, "capacity": capacity}),
         )
     }
 
@@ -241,47 +292,58 @@ impl ServerClient {
     }
 
     pub fn get(&self, key: &str) -> Result<Vec<u8>, String> {
-        let (host, port) = parse_host(&self.base)?;
-        request_bytes(
-            &host,
-            port,
-            "GET",
-            &format!("/v1/artifacts/{key}/data"),
-            &[],
-        )
+        self.request_bytes("GET", &format!("/v1/artifacts/{key}/data"), &[], &[])
     }
 }
 
-fn parse_host(base: &str) -> Result<(String, u16), String> {
-    let base = base
-        .strip_prefix("http://")
-        .unwrap_or(base)
-        .trim_end_matches('/');
-    let (host, port) = match base.rsplit_once(':') {
+fn parse_endpoint(base: &str) -> Result<Endpoint, String> {
+    let (secure, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        (false, base)
+    };
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = match rest.rsplit_once(':') {
         Some((host, port)) => (
             host.to_string(),
             port.parse::<u16>().map_err(|error| error.to_string())?,
         ),
-        None => (base.to_string(), 80),
+        None => (rest.to_string(), if secure { 443 } else { 80 }),
     };
-    Ok((host, port))
+    if host.is_empty() {
+        return Err("server URL has an empty host".into());
+    }
+    Ok(Endpoint { host, port, secure })
+}
+
+fn auth_header(token: Option<&str>) -> String {
+    token
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default()
 }
 
 fn request(
-    host: &str,
-    port: u16,
+    endpoint: &Endpoint,
+    token: Option<&str>,
+    ca_cert: Option<&std::path::Path>,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<String, String> {
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        endpoint.host,
+        endpoint.port,
+        auth_header(token),
         body.map(str::len).unwrap_or(0),
         body.unwrap_or("")
     );
     let mut last = String::new();
     for attempt in 0..3 {
-        match request_once(host, port, &request) {
+        match request_once(endpoint, ca_cert, &request) {
             Ok(text) if !text.is_empty() => return Ok(text),
             Ok(_) => last = "empty server response".into(),
             Err(error) => last = error,
@@ -293,8 +355,12 @@ fn request(
     Err(last)
 }
 
-fn request_once(host: &str, port: u16, request: &str) -> Result<String, String> {
-    let mut stream = connect(host, port)?;
+fn request_once(
+    endpoint: &Endpoint,
+    ca_cert: Option<&std::path::Path>,
+    request: &str,
+) -> Result<String, String> {
+    let mut stream = connect(endpoint, ca_cert)?;
     stream
         .write_all(request.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -304,24 +370,20 @@ fn request_once(host: &str, port: u16, request: &str) -> Result<String, String> 
         .map_err(|error| error.to_string())?;
     let text = String::from_utf8_lossy(&response).to_string();
     match text.split_once("\r\n\r\n") {
-        Some((_, body)) => Ok(body.to_string()),
+        Some((header, body)) => {
+            if !header.starts_with("HTTP/1.1 2") && !header.starts_with("HTTP/1.0 2") {
+                return Err(format!("server returned: {header} {body}"));
+            }
+            Ok(body.to_string())
+        }
         None => Ok(text),
     }
 }
 
-fn request_bytes(
-    host: &str,
-    port: u16,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Result<Vec<u8>, String> {
-    request_bytes_with_deps(host, port, method, path, body, &[])
-}
-
 fn request_bytes_with_deps(
-    host: &str,
-    port: u16,
+    endpoint: &Endpoint,
+    token: Option<&str>,
+    ca_cert: Option<&std::path::Path>,
     method: &str,
     path: &str,
     body: &[u8],
@@ -333,13 +395,16 @@ fn request_bytes_with_deps(
         format!("X-Saq-Deps: {}\r\n", deps.join(","))
     };
     let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.host,
+        endpoint.port,
         deps,
+        auth_header(token),
         body.len()
     );
     let mut last = String::new();
     for attempt in 0..3 {
-        match request_bytes_once(host, port, method, &header, body) {
+        match request_bytes_once(endpoint, ca_cert, method, &header, body) {
             Ok(response) if !response.is_empty() => return Ok(response),
             Ok(_) => last = "empty server response".into(),
             Err(error) => last = error,
@@ -352,13 +417,13 @@ fn request_bytes_with_deps(
 }
 
 fn request_bytes_once(
-    host: &str,
-    port: u16,
+    endpoint: &Endpoint,
+    ca_cert: Option<&std::path::Path>,
     method: &str,
     header: &str,
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let mut stream = connect(host, port)?;
+    let mut stream = connect(endpoint, ca_cert)?;
     stream
         .write_all(header.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -369,6 +434,10 @@ fn request_bytes_once(
         .map_err(|error| error.to_string())?;
     if method == "GET" {
         if let Some(index) = find_headers_end(&response) {
+            let header = String::from_utf8_lossy(&response[..index]).to_string();
+            if !header.starts_with("HTTP/1.1 2") && !header.starts_with("HTTP/1.0 2") {
+                return Err(format!("server returned: {header}"));
+            }
             return Ok(response[index..].to_vec());
         }
     }
@@ -382,9 +451,37 @@ fn find_headers_end(bytes: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
-fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
-    let address = format!("{host}:{port}");
+fn connect(
+    endpoint: &Endpoint,
+    ca_cert: Option<&std::path::Path>,
+) -> Result<Box<dyn ReadWrite>, String> {
+    let address = format!("{}:{}", endpoint.host, endpoint.port);
     let stream = TcpStream::connect(&address).map_err(|error| error.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    Ok(stream)
+    if !endpoint.secure {
+        return Ok(Box::new(stream));
+    }
+    let ca_cert = ca_cert.ok_or_else(|| {
+        "https server requires --ca-cert or ServerClient::with_auth CA certificate".to_string()
+    })?;
+    let mut reader = BufReader::new(File::open(ca_cert).map_err(|error| error.to_string())?);
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|error| error.to_string())?;
+        roots.add(cert).map_err(|error| error.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("CA certificate file contains no certificates".into());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(endpoint.host.clone())
+        .map_err(|error| format!("invalid TLS server name `{}`: {error}", endpoint.host))?;
+    let connection =
+        ClientConnection::new(Arc::new(config), server_name).map_err(|error| error.to_string())?;
+    Ok(Box::new(StreamOwned::new(connection, stream)))
 }

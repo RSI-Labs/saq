@@ -35,6 +35,10 @@ enum Command {
         server: Option<String>,
         #[arg(long)]
         remote: bool,
+        #[arg(long, env = "SAQ_SERVER_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
     /// Compile and run a Saq source file.
     Run {
@@ -47,6 +51,10 @@ enum Command {
         server: Option<String>,
         #[arg(long)]
         remote: bool,
+        #[arg(long, env = "SAQ_SERVER_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
     /// Print the checked HIR of a file as JSON-like debug output.
     Hir { file: PathBuf },
@@ -80,6 +88,12 @@ enum Command {
         once: bool,
         #[arg(long)]
         work_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        jobs: u32,
+        #[arg(long, env = "SAQ_SERVER_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
     /// Run the global build manager (cache server).
     Server {
@@ -138,6 +152,8 @@ fn main() {
             contracts,
             server,
             remote,
+            token,
+            ca_cert,
         } => {
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
@@ -150,6 +166,8 @@ fn main() {
                 options.force = false;
                 options.server = server.clone();
                 options.remote = remote;
+                options.auth_token = token.clone();
+                options.ca_cert = ca_cert.clone();
                 let output =
                     output.or_else(|| Some(project.root.join(&project.manifest.package.name)));
                 let result = project.build(output, &options);
@@ -208,6 +226,8 @@ fn main() {
             contracts,
             server,
             remote,
+            token,
+            ca_cert,
         } => {
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
@@ -222,6 +242,8 @@ fn main() {
                 options.force = false;
                 options.server = server.clone();
                 options.remote = remote;
+                options.auth_token = token.clone();
+                options.ca_cert = ca_cert.clone();
                 let result = project.build(Some(executable.clone()), &options);
                 if result.has_errors() {
                     fail(&result.diagnostics, &project.units());
@@ -255,6 +277,9 @@ fn main() {
             poll_ms,
             once,
             work_dir,
+            jobs,
+            token,
+            ca_cert,
         } => {
             let id = id.unwrap_or_else(|| {
                 format!(
@@ -265,6 +290,9 @@ fn main() {
             let mut options = saq_build::remote::WorkerOptions::new(server, id);
             options.poll_interval = std::time::Duration::from_millis(poll_ms.max(1));
             options.max_actions = once.then_some(1);
+            options.capacity = jobs.max(1);
+            options.token = token;
+            options.ca_cert = ca_cert;
             if let Some(work_dir) = work_dir {
                 options.work_dir = work_dir;
             }

@@ -91,6 +91,12 @@ programs.
   uploaded, queue counters are zero, and the worker reports two completions;
 - remote worker lease expiry: a claimed action is requeued after the worker
   lease expires, another worker can claim it, and the attempt count increments;
+- HTTPS + bearer auth: openssl-generated CA/server certificate, wrong token gets
+  `401`, two TLS workers execute a two-module remote build with distinct worker
+  IDs and the program runs;
+- resource-aware scheduling: capability filters skip ineligible workers,
+  capacity limits concurrent actions, and a resource-cost-too-large action stays
+  queued;
 - cross-module generic dictionary ABI: opaque `identity<T>` and
   `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
   private dictionary and no erased definition, interface JSON exposes
@@ -119,7 +125,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 97 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 99 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 33 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -148,9 +154,9 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (36 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
-| build | 3 unit + 6 integration |
-| server | 10 integration |
-| **Total test functions** | 98 Rust test functions (97 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
+| build | 3 unit + 12 integration |
+| server | 12 integration |
+| **Total test functions** | 100 Rust test functions (99 passed, 1 native-conformance runner ignored) + 37 native conformance programs + 34 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

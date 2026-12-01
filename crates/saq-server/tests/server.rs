@@ -384,6 +384,8 @@ fn expired_worker_lease_requeues_remote_action() {
         dependencies: Vec::new(),
         compiler_version: saq_common::compiler_version().into(),
         priority: 0,
+        required_capabilities: Vec::new(),
+        resource_cost: 1,
     };
     let (status, submitted) = server.json(
         "POST",
@@ -418,4 +420,78 @@ fn expired_worker_lease_requeues_remote_action() {
     assert_eq!(record["action"]["status"], "running");
     assert_eq!(record["action"]["worker"], "worker-2");
     assert_eq!(record["action"]["attempts"], 2);
+}
+
+#[test]
+fn worker_scheduler_matches_capabilities_and_capacity() {
+    let server = TestServer::start(|_| {});
+    let action = |key: &str, priority: i32, caps: &[&str], cost: u32| {
+        json!({
+            "key": key,
+            "module": "app.main",
+            "units": [],
+            "options": serde_json::to_value(saq_common::CompileOptions::default()).unwrap(),
+            "source_hash": "source",
+            "interface_hash": "interface",
+            "dependencies": [],
+            "compiler_version": saq_common::compiler_version(),
+            "priority": priority,
+            "required_capabilities": caps,
+            "resource_cost": cost,
+        })
+    };
+    for (key, priority, caps, cost) in [
+        ("native-low", 1, &["native"][..], 1),
+        ("special-high", 100, &["special"][..], 1),
+        ("native-mid", 50, &["native"][..], 1),
+        ("gpu-large", 200, &["gpu"][..], 4),
+    ] {
+        let (status, body) = server.json(
+            "POST",
+            "/v1/compile/actions",
+            Some(json!({"client":"c1","action":action(key, priority, caps, cost)})),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    for (id, caps, capacity) in [
+        ("worker-native", vec!["native"], 1),
+        ("worker-special", vec!["native", "special"], 2),
+    ] {
+        let (status, body) = server.json(
+            "POST",
+            "/v1/workers/register",
+            Some(json!({"id":id,"capabilities":caps,"capacity":capacity})),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    let (_, first) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-native"})),
+    );
+    assert_eq!(first["action"]["key"], "native-mid");
+    let (_, second) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-special"})),
+    );
+    assert_eq!(second["action"]["key"], "special-high");
+    let (_, third) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-special"})),
+    );
+    assert_eq!(third["action"]["key"], "native-low");
+    let (_, fourth) = server.json(
+        "POST",
+        "/v1/compile/actions/claim",
+        Some(json!({"worker":"worker-special"})),
+    );
+    assert!(
+        fourth["action"].is_null(),
+        "capacity was exceeded: {fourth}"
+    );
+    let (_, record) = server.json("GET", "/v1/compile/actions/gpu-large", None);
+    assert_eq!(record["action"]["status"], "queued");
+    assert_eq!(record["action"]["attempts"], 0);
 }

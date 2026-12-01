@@ -28,6 +28,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 tempfile = "3.20"
 semver = "1.0"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
+rustls-pemfile = "2.2"
 
 [profile.dev]
 debug = 1

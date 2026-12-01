@@ -118,6 +118,7 @@ local = { path = "../local", version = "0.1.0" }
 - 成本感知 GC：引用/可达性、Pin、cache limit、reuse hits、fetch cost、rarity/age 评分；
 - per-key compile action claim/complete，保证多个 Agent 只编译一次；
 - remote worker 注册/心跳、action queue、claim/execute/complete/fail 循环、worker lease 过期 requeue；
+- HTTPS（PEM cert/key）、bearer-token API auth、worker capability + capacity/resource-cost 调度；
 - 可操作 dashboard、Prometheus `/metrics`、结构化 `/v1/logs`；
 - 配置 API（cache size、log size、pin/trash、lease、默认 optimization、最大并发）。
 
@@ -137,8 +138,9 @@ local = { path = "../local", version = "0.1.0" }
 远程 worker 执行：
 
 ```bash
-./target/debug/saq worker --server http://127.0.0.1:7878 --id worker-1
-./target/debug/saq build examples/project --server http://127.0.0.1:7878 --remote
+./target/debug/saq worker --server https://127.0.0.1:7878 --id worker-1 --token secret --ca-cert ca.pem
+./target/debug/saq build examples/project --server https://127.0.0.1:7878 \
+  --remote --token secret --ca-cert ca.pem
 ```
 
 `--remote` 在本地 cache miss 后提交完整 module action（所有 source unit + 编译选项 + action key），server 排队并由 worker claim；worker 编译 object、上传 artifact、complete action，server 更新 client 引用图。worker 失联超过 lease 后 action 自动 requeue。
@@ -177,7 +179,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 - 37 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 34 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
-- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor、4 线程并发构建、server-backed remote cache、remote worker 执行循环、denied effect policy；
+- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
 
@@ -190,7 +192,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 97 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 99 passed, 1 ignored
 ./target/debug/saq test .                    # 37 passed
 ```
 
@@ -223,7 +225,7 @@ draft/                  原始设计稿
 - package 依赖支持 path 与 HTTP registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、`saq.lock` 和 `saq vendor`，但还没有公共中心化 registry 服务、TLS/auth 或镜像协议。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
 - trait 不支持 inheritance/associated types/default methods/specialization。
-- remote worker 执行循环已实现（本机/远程 HTTP worker 均可）；worker 会在本机运行 clang 编译提交的源码，当前 HTTP 协议无 TLS/auth，必须部署在可信网络或 sandbox 中。跨主机 TLS/auth、集中式调度策略仍是后续工作。
+- remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
 - 没有自动 drop glue/GC；ownership 负责值语义，`alloc/free` 是显式 raw 内存 API。
 

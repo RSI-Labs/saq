@@ -1,6 +1,7 @@
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use saq_build::registry::{hex_encode, PackageBundle};
+use saq_build::server_client::ServerClient;
 use saq_build::{BuildOptions, Project};
 use std::fs;
 use std::io::{Read, Write};
@@ -862,5 +863,180 @@ fn remote_worker_executes_actions_and_updates_reference_graph() {
     stop.store(true, Ordering::SeqCst);
     let completed = worker.join().unwrap().unwrap();
     assert_eq!(completed, 2);
+    handle.stop();
+}
+
+fn make_tls_cert(directory: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let ca_key = directory.join("ca-key.pem");
+    let ca_cert = directory.join("ca-cert.pem");
+    let server_key = directory.join("server-key.pem");
+    let server_csr = directory.join("server.csr");
+    let server_cert = directory.join("server-cert.pem");
+    let extensions = directory.join("server.ext");
+    write(
+        &extensions,
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n\
+         basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature,keyEncipherment\n\
+         extendedKeyUsage=serverAuth\n",
+    );
+    let run = |args: &[&std::ffi::OsStr]| {
+        let output = Command::new("openssl").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&[
+        "genrsa".as_ref(),
+        "-out".as_ref(),
+        ca_key.as_os_str(),
+        "2048".as_ref(),
+    ]);
+    run(&[
+        "req".as_ref(),
+        "-x509".as_ref(),
+        "-new".as_ref(),
+        "-nodes".as_ref(),
+        "-key".as_ref(),
+        ca_key.as_os_str(),
+        "-sha256".as_ref(),
+        "-days".as_ref(),
+        "2".as_ref(),
+        "-subj".as_ref(),
+        "/CN=Saq Test CA".as_ref(),
+        "-addext".as_ref(),
+        "basicConstraints=critical,CA:TRUE".as_ref(),
+        "-out".as_ref(),
+        ca_cert.as_os_str(),
+    ]);
+    run(&[
+        "genrsa".as_ref(),
+        "-out".as_ref(),
+        server_key.as_os_str(),
+        "2048".as_ref(),
+    ]);
+    run(&[
+        "req".as_ref(),
+        "-new".as_ref(),
+        "-key".as_ref(),
+        server_key.as_os_str(),
+        "-subj".as_ref(),
+        "/CN=localhost".as_ref(),
+        "-out".as_ref(),
+        server_csr.as_os_str(),
+    ]);
+    run(&[
+        "x509".as_ref(),
+        "-req".as_ref(),
+        "-in".as_ref(),
+        server_csr.as_os_str(),
+        "-CA".as_ref(),
+        ca_cert.as_os_str(),
+        "-CAkey".as_ref(),
+        ca_key.as_os_str(),
+        "-CAcreateserial".as_ref(),
+        "-out".as_ref(),
+        server_cert.as_os_str(),
+        "-days".as_ref(),
+        "2".as_ref(),
+        "-sha256".as_ref(),
+        "-extfile".as_ref(),
+        extensions.as_os_str(),
+    ]);
+    (ca_cert, server_cert, server_key)
+}
+
+#[test]
+fn tls_authenticated_multi_worker_remote_build() {
+    let server_dir = tempfile::tempdir().unwrap();
+    let (ca_cert, cert, key) = make_tls_cert(server_dir.path());
+    let token = "secret-worker-token";
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = server_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config.tls_cert = Some(cert.to_string_lossy().to_string());
+    config.tls_key = Some(key.to_string_lossy().to_string());
+    config.auth_token = Some(token.into());
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr.to_string();
+    let handle = server.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let base = format!("https://{addr}");
+
+    let authorized = ServerClient::with_auth(&base, Some(token.into()), Some(ca_cert.clone()));
+    let status = authorized.status().unwrap();
+    assert_eq!(status["workers"], 0);
+    let unauthorized = ServerClient::with_auth(&base, Some("wrong".into()), Some(ca_cert.clone()));
+    let error = unauthorized.status().unwrap_err();
+    assert!(error.contains("401"), "{error}");
+
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let mut worker_options =
+            saq_build::remote::WorkerOptions::new(base.clone(), format!("tls-worker-{index}"));
+        worker_options.poll_interval = std::time::Duration::from_millis(10);
+        worker_options.max_actions = Some(1);
+        worker_options.token = Some(token.into());
+        worker_options.ca_cert = Some(ca_cert.clone());
+        worker_options.work_dir = server_dir.path().join(format!("worker-{index}"));
+        workers.push(std::thread::spawn(move || {
+            saq_build::remote::run_worker(worker_options, Arc::new(AtomicBool::new(false)))
+        }));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status = authorized.status().unwrap();
+        if status["workers"].as_u64().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workers did not register"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let dir = make_project();
+    let root = dir.path();
+    let mut project = Project::load(root).unwrap();
+    let mut options = local_options(root);
+    options.server = Some(base.clone());
+    options.remote = true;
+    options.remote_timeout_secs = 30;
+    options.auth_token = Some(token.into());
+    options.ca_cert = Some(ca_cert.clone());
+    let executable = root.join("demo-tls");
+    let result = project.build(Some(executable.clone()), &options);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(result.remote_executions, 2);
+    assert_eq!(run(&executable), "42\n");
+
+    let completed = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap().unwrap())
+        .sum::<usize>();
+    assert_eq!(completed, 2);
+
+    let actions = authorized.list_compile_actions().unwrap();
+    let actions = actions["actions"].as_object().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert!(actions
+        .values()
+        .all(|action| action["status"] == "completed"));
+    let workers_used = actions
+        .values()
+        .filter_map(|action| action["worker"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        workers_used.len(),
+        2,
+        "both workers should execute: {actions:?}"
+    );
     handle.stop();
 }

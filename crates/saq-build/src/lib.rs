@@ -34,6 +34,8 @@ pub struct BuildOptions {
     /// compiling locally.
     pub remote: bool,
     pub remote_timeout_secs: u64,
+    pub auth_token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
 }
 
 impl BuildOptions {
@@ -51,6 +53,8 @@ impl BuildOptions {
             server: None,
             remote: false,
             remote_timeout_secs: 120,
+            auth_token: None,
+            ca_cert: None,
         }
     }
 }
@@ -542,10 +546,13 @@ impl Project {
         let mut cache_hits = 0;
         let mut remote_hits = 0;
         let mut remote_executions = 0;
-        let server_client = options
-            .server
-            .as_ref()
-            .map(server_client::ServerClient::new);
+        let server_client = options.server.as_ref().map(|server| {
+            server_client::ServerClient::with_auth(
+                server.clone(),
+                options.auth_token.clone(),
+                options.ca_cert.clone(),
+            )
+        });
         let client_id = format!(
             "build-{}",
             &hash_bytes(self.root.to_string_lossy().as_bytes())[..16]
@@ -864,6 +871,15 @@ impl Project {
             dependencies: dependencies.to_vec(),
             compiler_version: saq_common::compiler_version().into(),
             priority: 0,
+            required_capabilities: vec![
+                "native".into(),
+                "compile".into(),
+                format!("target:{}", options.target.triple),
+                format!("os:{}", options.target.os),
+                format!("arch:{}", options.target.arch),
+                format!("compiler:{}", saq_common::compiler_version()),
+            ],
+            resource_cost: 1,
         }
     }
 
