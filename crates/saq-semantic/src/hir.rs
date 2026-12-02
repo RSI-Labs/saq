@@ -384,7 +384,8 @@ pub struct HirTrait {
     pub module: String,
     pub name: String,
     pub generics: Vec<GenericInfo>,
-    pub associated_types: BTreeMap<String, Vec<String>>,
+    pub supertraits: Vec<TraitId>,
+    pub associated_types: BTreeMap<String, Vec<TraitId>>,
     pub methods: Vec<HirTraitMethod>,
     pub span: Span,
 }
@@ -770,6 +771,7 @@ pub struct HirTraitSignature {
     pub id: TraitId,
     pub name: String,
     pub generics: Vec<GenericInfo>,
+    pub supertraits: Vec<TraitId>,
     pub methods: Vec<HirTraitMethod>,
 }
 
@@ -802,6 +804,29 @@ pub fn type_path(module: &str, name: &str, args: Vec<Ty>) -> TypePath {
 /// A generic function signature may contain `T.Item` (represented as
 /// `Param("T.Item")`). At a call site with `T = Concrete`, the bound trait's
 /// impl supplies the projection value used by substitution and codegen.
+pub fn trait_closure(program: &HirProgram, trait_id: &str) -> Vec<TraitId> {
+    fn visit(program: &HirProgram, id: &str, out: &mut Vec<TraitId>) {
+        if out.iter().any(|existing| existing == id) {
+            return;
+        }
+        out.push(id.to_string());
+        if let Some(trait_def) = program.traits.get(id) {
+            for supertrait in &trait_def.supertraits {
+                visit(program, supertrait, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(program, trait_id, &mut out);
+    out
+}
+
+pub fn trait_extends(program: &HirProgram, trait_id: &str, target: &str) -> bool {
+    trait_closure(program, trait_id)
+        .iter()
+        .any(|id| id == target)
+}
+
 pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, subst: &mut Subst) {
     for generic in function
         .generics
@@ -812,19 +837,22 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
             continue;
         };
         for bound in &generic.bounds {
-            let Some(trait_def) = program.traits.get(bound) else {
-                continue;
-            };
-            let Some((implementation, impl_subst)) = program.find_impl(bound, &concrete) else {
-                continue;
-            };
-            for associated in trait_def.associated_types.keys() {
-                if let Some(ty) = implementation.associated_types.get(associated) {
-                    let ty = ty.substitute(&impl_subst);
-                    subst
-                        .types
-                        .entry(format!("{}.{}", generic.name, associated))
-                        .or_insert(ty);
+            for trait_id in trait_closure(program, bound) {
+                let Some(trait_def) = program.traits.get(&trait_id) else {
+                    continue;
+                };
+                let Some((implementation, impl_subst)) = program.find_impl(&trait_id, &concrete)
+                else {
+                    continue;
+                };
+                for associated in trait_def.associated_types.keys() {
+                    if let Some(ty) = implementation.associated_types.get(associated) {
+                        let ty = ty.substitute(&impl_subst);
+                        subst
+                            .types
+                            .entry(format!("{}.{}", generic.name, associated))
+                            .or_insert(ty);
+                    }
                 }
             }
         }
@@ -865,15 +893,17 @@ pub fn erased_dictionary_fields(
         fields.push(ErasedDictionaryField::Size(generic.name.clone()));
         fields.push(ErasedDictionaryField::Align(generic.name.clone()));
         for bound in &generic.bounds {
-            let Some(trait_def) = program.traits.get(bound) else {
-                continue;
-            };
-            for (method, _) in trait_def.methods.iter().enumerate() {
-                fields.push(ErasedDictionaryField::Method {
-                    type_param: generic.name.clone(),
-                    trait_id: bound.clone(),
-                    method,
-                });
+            for trait_id in trait_closure(program, bound) {
+                let Some(trait_def) = program.traits.get(&trait_id) else {
+                    continue;
+                };
+                for (method, _) in trait_def.methods.iter().enumerate() {
+                    fields.push(ErasedDictionaryField::Method {
+                        type_param: generic.name.clone(),
+                        trait_id: trait_id.clone(),
+                        method,
+                    });
+                }
             }
         }
     }

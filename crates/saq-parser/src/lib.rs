@@ -676,6 +676,15 @@ impl Parser {
     ) -> PResult<TraitDecl> {
         let (name, _) = self.parse_ident("trait name")?;
         let generics = self.parse_generic_params()?;
+        let mut supertraits = Vec::new();
+        if self.eat(&TokenKind::Colon) {
+            loop {
+                supertraits.push(self.parse_path()?);
+                if !self.eat(&TokenKind::Plus) {
+                    break;
+                }
+            }
+        }
         self.expect(&TokenKind::LBrace, "`{` after trait name")?;
         let mut associated_types = Vec::new();
         let mut methods = Vec::new();
@@ -707,6 +716,7 @@ impl Parser {
             name,
             vis,
             generics,
+            supertraits,
             associated_types,
             methods,
             attrs,

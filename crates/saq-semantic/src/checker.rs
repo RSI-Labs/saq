@@ -3428,11 +3428,16 @@ impl<'a> FunctionChecker<'a> {
         let is_dyn = matches!(receiver_ty, Ty::Dyn(_));
         let mut subst = subst.clone();
         if let Some(Ty::Param(base)) = subst.types.get("Self").cloned() {
-            for associated in trait_def.associated_types.keys() {
-                subst
-                    .types
-                    .entry(format!("Self.{associated}"))
-                    .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+            for trait_id in trait_closure(&self.ctx.hir, &trait_def.id) {
+                let Some(definition) = self.ctx.hir.traits.get(&trait_id) else {
+                    continue;
+                };
+                for associated in definition.associated_types.keys() {
+                    subst
+                        .types
+                        .entry(format!("Self.{associated}"))
+                        .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+                }
             }
         }
         let params = method
@@ -3553,13 +3558,24 @@ impl<'a> FunctionChecker<'a> {
 
         // A generic type parameter can only call methods from its bounds.
         if let Ty::Param(name) = &base_ty {
-            let bounds = self
-                .info
-                .generics
-                .iter()
-                .find(|generic| &generic.name == name)
-                .map(|generic| generic.bounds.clone())
-                .unwrap_or_default();
+            let direct_bounds = if name.contains('.') {
+                self.projection_bounds(name)
+            } else {
+                self.info
+                    .generics
+                    .iter()
+                    .find(|generic| &generic.name == name)
+                    .map(|generic| generic.bounds.clone())
+                    .unwrap_or_default()
+            };
+            let mut bounds = Vec::new();
+            for bound in direct_bounds {
+                for id in trait_closure(&self.ctx.hir, &bound) {
+                    if !bounds.contains(&id) {
+                        bounds.push(id);
+                    }
+                }
+            }
             for trait_id in bounds {
                 let Some(trait_def) = self.ctx.hir.traits.get(&trait_id).cloned() else {
                     continue;
@@ -3573,11 +3589,16 @@ impl<'a> FunctionChecker<'a> {
                     let mut subst = Subst::default();
                     subst.types.insert("Self".into(), base_ty.clone());
                     if let Ty::Param(base) = &base_ty {
-                        for associated in trait_def.associated_types.keys() {
-                            subst
-                                .types
-                                .entry(format!("Self.{associated}"))
-                                .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+                        for closure_id in trait_closure(&self.ctx.hir, &trait_id) {
+                            let Some(definition) = self.ctx.hir.traits.get(&closure_id) else {
+                                continue;
+                            };
+                            for associated in definition.associated_types.keys() {
+                                subst
+                                    .types
+                                    .entry(format!("Self.{associated}"))
+                                    .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+                            }
                         }
                     }
                     let params = method
@@ -4147,7 +4168,10 @@ impl<'a> FunctionChecker<'a> {
                 }
             }
             Ty::Dyn(traits) => {
-                if !traits.iter().any(|id| id == trait_id) {
+                if !traits
+                    .iter()
+                    .any(|id| id == trait_id || trait_extends(&self.ctx.hir, id, trait_id))
+                {
                     self.error(
                         "T109",
                         format!("`dyn {ty}` does not implement `{trait_id}`"),
@@ -4169,12 +4193,62 @@ impl<'a> FunctionChecker<'a> {
     }
 
     fn generic_has_bound(&self, name: &str, trait_id: &str) -> bool {
+        if name.contains('.') {
+            return self.projection_has_bound(name, trait_id);
+        }
         self.info
             .generics
             .iter()
             .find(|generic| generic.name == name)
-            .map(|generic| generic.bounds.iter().any(|bound| bound == trait_id))
+            .map(|generic| {
+                generic
+                    .bounds
+                    .iter()
+                    .any(|bound| bound == trait_id || trait_extends(&self.ctx.hir, bound, trait_id))
+            })
             .unwrap_or(false)
+    }
+
+    /// Resolve the trait bounds attached to an associated-type projection such
+    /// as `T.Item`. The bounds come from the declaration of `Item` on every
+    /// trait in `T`'s bound closure.
+    fn projection_bounds(&self, name: &str) -> Vec<TraitId> {
+        let Some((base, associated)) = name.split_once('.') else {
+            return Vec::new();
+        };
+        let Some(generic) = self
+            .info
+            .generics
+            .iter()
+            .find(|generic| generic.name == base)
+        else {
+            return Vec::new();
+        };
+        let mut bounds = Vec::new();
+        for bound in &generic.bounds {
+            for trait_id in trait_closure(&self.ctx.hir, bound) {
+                let Some(trait_def) = self.ctx.hir.traits.get(&trait_id) else {
+                    continue;
+                };
+                let Some(associated_bounds) = trait_def.associated_types.get(associated) else {
+                    continue;
+                };
+                for associated_bound in associated_bounds {
+                    for id in trait_closure(&self.ctx.hir, associated_bound) {
+                        if !bounds.contains(&id) {
+                            bounds.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        bounds
+    }
+
+    fn projection_has_bound(&self, name: &str, trait_id: &str) -> bool {
+        self.projection_bounds(name)
+            .iter()
+            .any(|bound| bound == trait_id || trait_extends(&self.ctx.hir, bound, trait_id))
     }
 
     fn resolve_trait_id_path(&mut self, segments: &[String]) -> Option<TraitId> {

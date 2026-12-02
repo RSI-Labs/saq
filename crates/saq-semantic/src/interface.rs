@@ -55,6 +55,8 @@ pub struct InterfaceEnum {
 pub struct InterfaceTrait {
     pub name: String,
     #[serde(default)]
+    pub supertraits: Vec<String>,
+    #[serde(default)]
     pub associated_types: Vec<(String, Vec<String>)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
 }
@@ -196,10 +198,35 @@ impl ModuleInterface {
             }
             traits.push(InterfaceTrait {
                 name: trait_def.name.clone(),
+                supertraits: trait_def
+                    .supertraits
+                    .iter()
+                    .map(|id| {
+                        program
+                            .traits
+                            .get(id)
+                            .map(|trait_def| trait_def.name.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .collect(),
                 associated_types: trait_def
                     .associated_types
                     .iter()
-                    .map(|(name, bounds)| (name.clone(), bounds.clone()))
+                    .map(|(name, bounds)| {
+                        (
+                            name.clone(),
+                            bounds
+                                .iter()
+                                .map(|id| {
+                                    program
+                                        .traits
+                                        .get(id)
+                                        .map(|trait_def| trait_def.name.clone())
+                                        .unwrap_or_else(|| id.clone())
+                                })
+                                .collect(),
+                        )
+                    })
                     .collect(),
                 methods: trait_def
                     .methods

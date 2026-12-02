@@ -49,8 +49,9 @@ union-find-style table with occurs check.
 
 ### Bounds and traits
 
-- `HirTrait` stores method signatures with `Self` represented as `Param("Self")`
-  and associated-type names in `associated_types`.
+- `HirTrait` stores method signatures with `Self` represented as `Param("Self")`,
+  associated-type names/bounds in `associated_types`, and resolved supertraits in
+  `supertraits`.
 - `HirImpl` stores `trait_id`, self type, generics, associated-type mappings and
   method `FunctionId`s.
 - Default trait methods are synthesized as concrete impl methods with the
@@ -59,11 +60,21 @@ union-find-style table with occurs check.
 - `Self.Item` is represented as `Param("Self.Item")` in trait signatures and
   substituted from the impl associated-type map before body checking/codegen.
 - Generic projections `T.Item` are represented as `Param("T.Item")` and mapped
-  at instantiation by consulting the bound trait's concrete impl (`add_associated_type_subst`).
+  at instantiation by consulting the concrete impl of every trait in the bound
+  closure (`add_associated_type_subst`).
+- Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
+  can resolve inherited methods, `dyn Child` contains base-trait method slots,
+  and erased dictionaries include supertrait method pointers.
+- Associated-type bounds are recorded on `HirTrait::associated_types`; projection
+  method lookup consults those bounds and impl checking reports `S047` when the
+  concrete associated type does not satisfy them.
+- Impl checking requires an impl of each supertrait (`S049`) and detects
+  supertrait cycles (`S046`) and unknown supertraits/bounds (`S045`/`S048`).
 - Generic calls create fresh variables for type params, unify argument/return
   types, and require `find_impl` for each bound.
 - Dynamic dispatch creates a vtable in the backend; the method slot order is the
-  trait declaration order.
+  trait declaration order, with each trait's own methods before its supertraits,
+  flattened depth-first.
 
 ### Effects
 

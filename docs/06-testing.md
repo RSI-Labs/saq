@@ -34,7 +34,8 @@ and exit codes are declared in comments:
 
 Covered cases: arithmetic/control flow, structs/enums/match, enum struct
 variants, generics/trait bounds, generic const params, trait default methods,
-trait associated types, dynamic dispatch (single and multi-trait), contracts/old,
+trait associated types, supertraits with inherited/default methods, dynamic
+dispatch (single and multi-trait), contracts/old,
 async/cancellation, closures (by value
 and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
@@ -45,16 +46,17 @@ struct/array/short-circuit expressions, multiple awaits in one expression,
 await in `if`/`match`/`while` conditions, for-loop header/body suspension for
 range/array/slice/string loops, and async contract/`old(...)` awaits. Trait
 cases cover default methods calling overridden/default methods, default methods
-in generic impls, associated types in static/default calls, simple `T.Item` generic projections, and `dyn` dispatch
-of a default method that does not depend on an unresolved associated type. There
-are 40 `.saq` cases plus an `@test`-function file; `saq test .` reports 41
-passing programs. The drop-glue case compares `alloc_balance()` before/after
+in generic impls, associated types in static/default calls, `T.Item` generic
+projections including supertrait-associated types and associated-type bounds,
+and `dyn` dispatch of default/supertrait methods that do not depend on an
+unresolved associated type. There are 41 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 42 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 37 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 41 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -62,7 +64,10 @@ zero net allocations.
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures, missing trait methods
-  (`S016`), missing/unknown associated types (`S043`/`S044`);
+  (`S016`), missing/unknown associated types (`S043`/`S044`), unknown supertraits
+  (`S045`), supertrait cycles (`S046`), unsatisfied associated-type bounds
+  (`S047`), missing supertrait impls (`S049`), and `dyn` methods with unresolved
+  associated returns (`T093`);
 - contract `result` misuse, await outside async, `?`, tuple rejection, missing
   module, break outside loop.
 
@@ -166,10 +171,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (40 programs + @test file, via `saq test`) + errors (37 cases) + 4 stress/codegen |
+| driver | native conformance (41 programs + @test file, via `saq test`) + errors (41 cases) + 4 stress/codegen |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 41 native conformance programs + 37 diagnostic cases + fuzz |
+| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 42 native conformance programs + 41 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

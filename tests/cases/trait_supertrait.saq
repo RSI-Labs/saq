@@ -1,0 +1,82 @@
+// expect: 7
+// expect: 20
+// expect: 4
+// expect: 31
+// expect: 31
+// expect: 20
+// expect: 7
+// expect: 4
+// expect: 31
+module test.trait_supertrait;
+
+trait Label {
+    fn label(self: &Self) -> i64;
+}
+
+trait Base {
+    type Item: Label;
+    fn base_id(self: &Self) -> i64;
+    fn item(self: &Self) -> Self.Item;
+}
+
+trait Scale {
+    fn scale(self: &Self) -> i64;
+}
+
+trait Child: Base + Scale {
+    fn total(self: &Self) -> i64 {
+        return self.base_id() + self.item().label() + self.scale();
+    }
+}
+
+struct Tag { value: i64; }
+
+impl Label for Tag {
+    fn label(self: &Tag) -> i64 effect pure { return self.value; }
+}
+
+struct Sample { tag: Tag; factor: i64; }
+
+impl Base for Sample {
+    type Item = Tag;
+    fn base_id(self: &Sample) -> i64 effect pure { return 7; }
+    fn item(self: &Sample) -> Tag effect pure { return self.tag; }
+}
+
+impl Scale for Sample {
+    fn scale(self: &Sample) -> i64 effect pure { return self.factor * 2; }
+}
+
+impl Child for Sample {}
+
+fn projected<T: Child>(value: &T) -> i64 {
+    return value.base_id() + value.item().label() + value.scale();
+}
+
+fn pick<T: Child>(value: &T) -> T.Item {
+    return value.item();
+}
+
+fn main() -> i64 {
+    let sample = Sample { tag: Tag { value: 20 }, factor: 2 };
+    print(sample.base_id());
+    print("\n");
+    print(sample.item().label());
+    print("\n");
+    print(sample.scale());
+    print("\n");
+    print(sample.total());
+    print("\n");
+    print(projected(&sample));
+    print("\n");
+    print(pick(&sample).label());
+    print("\n");
+    let dynamic = cast<dyn Child>(&sample);
+    print(dynamic.base_id());
+    print("\n");
+    print(dynamic.scale());
+    print("\n");
+    print(dynamic.total());
+    print("\n");
+    return 0;
+}

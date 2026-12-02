@@ -495,20 +495,34 @@ impl ProgramContext {
                     span: method.span,
                 });
             }
-            let associated_types = decl
-                .associated_types
-                .iter()
-                .map(|associated| {
-                    (
-                        associated.name.clone(),
-                        associated
-                            .bounds
-                            .iter()
-                            .map(|bound| bound.display())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
+            let mut supertraits = Vec::new();
+            for path in &decl.supertraits {
+                match self.resolve_trait_id(&module, path) {
+                    Ok(Some(trait_id)) => supertraits.push(trait_id),
+                    Ok(None) => self.error(
+                        "S045",
+                        format!("supertrait `{}` was not found", path.display()),
+                        path.span,
+                    ),
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+            }
+            let mut associated_types = BTreeMap::new();
+            for associated in &decl.associated_types {
+                let mut bounds = Vec::new();
+                for path in &associated.bounds {
+                    match self.resolve_trait_id(&module, path) {
+                        Ok(Some(trait_id)) => bounds.push(trait_id),
+                        Ok(None) => self.error(
+                            "S048",
+                            format!("associated type bound `{}` was not found", path.display()),
+                            path.span,
+                        ),
+                        Err(diagnostic) => self.diagnostics.push(diagnostic),
+                    }
+                }
+                associated_types.insert(associated.name.clone(), bounds);
+            }
             self.hir.traits.insert(
                 id.clone(),
                 HirTrait {
@@ -516,11 +530,34 @@ impl ProgramContext {
                     module,
                     name: decl.name.clone(),
                     generics,
+                    supertraits,
                     associated_types,
                     methods,
                     span: decl.span,
                 },
             );
+        }
+
+        let trait_ids = self.hir.traits.keys().cloned().collect::<Vec<_>>();
+        for id in trait_ids {
+            let mut seen = BTreeSet::new();
+            if self.hir.traits.get(&id).is_some()
+                && trait_reaches(&self.hir.traits, &id, &id, &mut seen)
+            {
+                let span = self
+                    .hir
+                    .traits
+                    .get(&id)
+                    .map(|trait_def| trait_def.span)
+                    .unwrap_or_else(|| Span::empty(0));
+                let name = self
+                    .hir
+                    .traits
+                    .get(&id)
+                    .map(|definition| definition.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                self.error("S046", format!("supertrait cycle involving `{name}`"), span);
+            }
         }
 
         // Module functions and extern declarations.
@@ -537,6 +574,65 @@ impl ProgramContext {
         let impl_modules = self.impl_modules.clone();
         for (index, (decl, module)) in impls.iter().zip(&impl_modules).enumerate() {
             self.build_impl(index, module, decl);
+        }
+
+        let implementations = self.hir.impls.clone();
+        for implementation in &implementations {
+            let Some(trait_id) = &implementation.trait_id else {
+                continue;
+            };
+            let Some(trait_def) = self.hir.traits.get(trait_id).cloned() else {
+                continue;
+            };
+            for supertrait in &trait_def.supertraits {
+                if self
+                    .hir
+                    .find_impl(supertrait, &implementation.self_ty)
+                    .is_none()
+                {
+                    let supertrait_name = self
+                        .hir
+                        .traits
+                        .get(supertrait)
+                        .map(|definition| definition.name.clone())
+                        .unwrap_or_else(|| supertrait.clone());
+                    self.error(
+                        "S049",
+                        format!(
+                            "implementation of `{}` also requires an impl of supertrait `{supertrait_name}`",
+                            trait_def.name
+                        ),
+                        implementation.span,
+                    );
+                }
+            }
+            for (associated, bounds) in &trait_def.associated_types {
+                let Some(associated_ty) = implementation.associated_types.get(associated) else {
+                    continue;
+                };
+                for bound in bounds {
+                    if !type_satisfies_trait(
+                        &self.hir,
+                        associated_ty,
+                        bound,
+                        &implementation.generics,
+                    ) {
+                        let bound_name = self
+                            .hir
+                            .traits
+                            .get(bound)
+                            .map(|definition| definition.name.clone())
+                            .unwrap_or_else(|| bound.clone());
+                        self.error(
+                            "S047",
+                            format!(
+                                "associated type `{associated}` = `{associated_ty}` does not implement bound `{bound_name}`"
+                            ),
+                            implementation.span,
+                        );
+                    }
+                }
+            }
         }
 
         // Constants (types only; values are evaluated by the checker).
@@ -1148,7 +1244,15 @@ impl ProgramContext {
                         }
                     }
                 }
-                Ok(Ty::Dyn(ids))
+                let mut flattened = Vec::new();
+                for id in ids {
+                    for closure_id in trait_closure(&self.hir, &id) {
+                        if !flattened.contains(&closure_id) {
+                            flattened.push(closure_id);
+                        }
+                    }
+                }
+                Ok(Ty::Dyn(flattened))
             }
             TypeKind::Named { path, args } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
@@ -1651,4 +1755,47 @@ fn impl_type_key(ty: &Ty) -> String {
 
 fn is_builtin_effect(name: &str) -> bool {
     saq_ast::is_builtin_effect(name)
+}
+
+fn trait_reaches(
+    traits: &BTreeMap<TraitId, HirTrait>,
+    current: &str,
+    target: &str,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    if !seen.insert(current.to_string()) {
+        return false;
+    }
+    let Some(trait_def) = traits.get(current) else {
+        return false;
+    };
+    for supertrait in &trait_def.supertraits {
+        if supertrait == target || trait_reaches(traits, supertrait, target, seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_satisfies_trait(
+    program: &HirProgram,
+    ty: &Ty,
+    trait_id: &str,
+    generics: &[GenericInfo],
+) -> bool {
+    match ty {
+        Ty::Param(name) => generics
+            .iter()
+            .find(|generic| &generic.name == name)
+            .map(|generic| {
+                generic
+                    .bounds
+                    .iter()
+                    .any(|bound| bound == trait_id || trait_extends(program, bound, trait_id))
+            })
+            .unwrap_or(false),
+        Ty::Error => true,
+        _ if ty.contains_param() => true,
+        _ => program.find_impl(trait_id, ty).is_some(),
+    }
 }

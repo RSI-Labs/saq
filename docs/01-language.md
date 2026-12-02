@@ -132,10 +132,21 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
       fn get(self: &Number) -> i64 { return self.value; }
   }
   ```
-  Associated types are resolved through the concrete impl for static calls and
-  default methods. Methods whose signatures contain unresolved associated
-  types are not available through `dyn Trait` yet; projections through a generic
-  bound (`T.Item`) are also future work.
+  Associated types are resolved through the concrete impl for static calls,
+  default methods and generic projections (`T.Item`). Associated-type bounds
+  (`type Item: Label`) allow method calls on projections. Methods whose
+  signatures contain unresolved associated types are not available through
+  `dyn Trait` yet.
+- Supertraits:
+  ```saq
+  trait Base { fn base(self: &Self) -> i64; }
+  trait Scaled: Base { fn scaled(self: &Self) -> i64; }
+  ```
+  An impl of `Scaled` requires an impl of every supertrait. Supertrait methods
+  are available through generic bounds, static calls, and `dyn Scaled`; the
+  vtable places the trait's own methods first, then supertraits in declaration
+  order. Associated types declared by supertraits are inherited by projections
+  on the subtrait bound.
 - Static generic bounds require a matching `impl`.
 - Dynamic dispatch is explicit:
 

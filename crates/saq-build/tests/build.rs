@@ -376,10 +376,21 @@ entry = "src/main.saq"
     write(
         &root.join("src/generic.saq"),
         r#"module lib.generic;
-export trait Scale {
+export trait Base {
+    fn base(self: &Self) -> i64;
+}
+export trait Scale: Base {
     fn scale(self: &Self, factor: i64) -> i64;
 }
+export trait Named {
+    type Name: Scale;
+}
 export struct Point { x: i64; }
+impl Base for Point {
+    fn base(self: &Point) -> i64 effect pure {
+        return self.x;
+    }
+}
 impl Scale for Point {
     fn scale(self: &Point, factor: i64) -> i64 effect pure {
         return self.x * factor;
@@ -390,6 +401,9 @@ export fn identity<T>(value: T) -> T effect pure {
 }
 export fn apply<T: Scale>(value: T, factor: i64) -> i64 effect pure {
     return value.scale(factor);
+}
+export fn apply_super<T: Scale>(value: T) -> i64 effect pure {
+    return value.base() + value.scale(1);
 }
 export fn identity_contract<T>(value: T) -> T effect pure
     contract {
@@ -416,6 +430,9 @@ export fn main() -> i64 {
     print("\n");
     print(lib.generic.identity_contract<string>("fallback"));
     print("\n");
+    let third = lib.generic.Point { x: 5 };
+    print(lib.generic.apply_super(third));
+    print("\n");
     return 0;
 }
 "#,
@@ -424,7 +441,7 @@ export fn main() -> i64 {
     let executable = root.join("genericproj");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n");
+    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n10\n");
 
     let lib_ir = std::fs::read_to_string(
         result
@@ -482,6 +499,22 @@ export fn main() -> i64 {
     assert!(interface.contains("\"erased_compatible\": true"));
     assert!(interface.contains("\"erased_symbol\": \"saq_erased_"));
     assert!(interface.contains("\"method:T:Scale::scale\""));
+    assert!(interface.contains("\"method:T:Base::base\""));
+    let interface_json: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let traits = interface_json["traits"].as_array().unwrap();
+    let scale = traits
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Scale")
+        .expect("Scale trait interface");
+    assert_eq!(scale["supertraits"], serde_json::json!(["Base"]));
+    let named = traits
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Named")
+        .expect("Named trait interface");
+    assert_eq!(
+        named["associated_types"],
+        serde_json::json!([["Name", ["Scale"]]])
+    );
     assert!(
         interface.contains("\"name\": \"identity_contract\"")
             && interface.contains("\"erased_compatible\": false"),

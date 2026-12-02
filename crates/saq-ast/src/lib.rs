@@ -210,6 +210,7 @@ pub struct TraitDecl {
     pub name: String,
     pub vis: Visibility,
     pub generics: Vec<GenericParam>,
+    pub supertraits: Vec<Path>,
     pub associated_types: Vec<AssociatedTypeDecl>,
     pub methods: Vec<FnDecl>,
     pub attrs: Vec<Attribute>,

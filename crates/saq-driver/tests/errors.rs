@@ -59,6 +59,11 @@ fn diagnostics_are_stable() {
         Case { name: "orphan impl", source: "module m; import std.string; trait T { fn f(a: &Self) -> void; } impl T for string { fn f(a: &string) -> void {} } fn main() -> i64 { return 0; }", expected: "" },
         Case { name: "async reference", source: "module m; async fn f(x: &i64) -> i64 effect pure { return *x; } fn main() -> i64 { return 0; }", expected: "S037" },
         Case { name: "or pattern binding", source: "module m; enum E { A(i64), B(i64) } fn main() -> i64 { let e = E.A(1); match e { E.A(x) | E.B(x) => { print(x); }, } return 0; }", expected: "T122" },
+        Case { name: "unknown supertrait", source: "module m; trait Child: Missing { fn child(a: &Self) -> i64; } fn main() -> i64 { return 0; }", expected: "S045" },
+        Case { name: "supertrait cycle", source: "module m; trait A: B { fn a(self: &Self) -> i64; } trait B: A { fn b(self: &Self) -> i64; } fn main() -> i64 { return 0; }", expected: "S046" },
+        Case { name: "missing supertrait impl", source: "module m; trait Base { fn base(self: &Self) -> i64; } trait Child: Base { fn child(self: &Self) -> i64; } struct S { x: i64; } impl Child for S { fn child(self: &S) -> i64 { return self.x; } } fn main() -> i64 { return 0; }", expected: "S049" },
+        Case { name: "associated type bound", source: "module m; trait Label { fn label(self: &Self) -> i64; } trait Source { type Item: Label; fn get(self: &Self) -> Self.Item; } struct Bad { x: i64; } struct Holder { item: Bad; } impl Source for Holder { type Item = Bad; fn get(self: &Holder) -> Bad { return self.item; } } fn main() -> i64 { return 0; }", expected: "S047" },
+        Case { name: "dyn associated return", source: "module m; trait Source { type Item; fn get(self: &Self) -> Self.Item; } struct S { x: i64; } impl Source for S { type Item = i64; fn get(self: &S) -> i64 { return self.x; } } fn main() -> i64 { let s = S { x: 1 }; let d = cast<dyn Source>(&s); print(d.get()); return 0; }", expected: "T093" },
     ];
     let options = CompileOptions::default();
     let mut failures = Vec::new();

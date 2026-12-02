@@ -64,7 +64,7 @@ distribution, not the local resolution/download/vendor path.
 - Smart pointers, tracing GC and cross-module drop specialization.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Trait inheritance, specialization, associated-type bounds and advanced projections.
+- Trait specialization, trait-object upcasting and higher-order associated-type projections.
 - Full NLL region solver and Polonius-style reborrows.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
