@@ -1184,7 +1184,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 12,
+            abi_version: 13,
         }
     }
 

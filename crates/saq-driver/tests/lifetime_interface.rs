@@ -448,3 +448,195 @@ fn use_it() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn field_and_constant_condition_return_sources() {
+    let library = r#"module lib.fields;
+export struct Pair { left: &i64, right: &i64 }
+export struct PairMut<'a> { left: &'a mut i64, right: &'a mut i64 }
+export struct Inner { value: &i64 }
+export struct Outer { inner: Inner }
+export fn left_of_pair(left: &i64, right: &i64) -> &i64 effect pure {
+    let pair = Pair { left: left, right: right };
+    return pair.left;
+}
+export fn updated_pair(left: &i64, right: &i64) -> &i64 effect pure {
+    let mut pair = Pair { left: left, right: right };
+    pair.left = right;
+    return pair.left;
+}
+export fn updated_pair_mut(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut pair = PairMut { left: first, right: second };
+    pair.left = second;
+    return pair.left;
+}
+export fn nested_second(first: &i64, second: &i64) -> &i64 effect pure {
+    let outer = Outer { inner: Inner { value: second } };
+    return outer.inner.value;
+}
+export fn true_branch(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if true {
+        selected = second;
+    }
+    return selected;
+}
+export fn folded_condition(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if 1 < 2 {
+        selected = second;
+    }
+    return selected;
+}
+export fn flag_branch(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if flag {
+        selected = second;
+    }
+    return selected;
+}
+export fn maybe_left(flag: bool, left: &mut i64, right: &mut i64) -> &mut i64 effect pure {
+    let mut pair = PairMut { left: left, right: right };
+    if flag {
+        pair.left = right;
+    }
+    return pair.left;
+}
+"#;
+    let main = r#"module app.main;
+import lib.fields;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.fields.updated_pair_mut(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    let selected2 = lib.fields.true_branch(&mut first, &mut second);
+    *selected2 = 41;
+    first = 43;
+    print(first);
+    print("\n");
+    print(*selected2);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+
+    let library_interface = interfaces.get("lib.fields").expect("library interface");
+    let function = |name: &str| {
+        library_interface
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("left_of_pair").return_from_params,
+        vec![("_".to_string(), vec![0])]
+    );
+    assert_eq!(
+        function("updated_pair").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("updated_pair_mut").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("nested_second").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("true_branch").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("folded_condition").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("flag_branch").return_from_params,
+        vec![("_".to_string(), vec![1, 2])]
+    );
+    assert_eq!(
+        function("maybe_left").return_from_params,
+        vec![("_".to_string(), vec![1, 2])]
+    );
+
+    let bad_flag = r#"module app.bad;
+import lib.fields;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.fields.flag_branch(true, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_flag),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "unknown branch condition was not merged: {:?}",
+        result.diagnostics
+    );
+
+    let bad_field = r#"module app.bad;
+import lib.fields;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.fields.maybe_left(true, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_field),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "conditional field alias was not merged: {:?}",
+        result.diagnostics
+    );
+}

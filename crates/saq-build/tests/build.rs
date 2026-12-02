@@ -655,6 +655,136 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_field_and_condition_sensitive_return_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "fieldlifetime"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.fields;
+export struct Pair { left: &i64, right: &i64 }
+export struct PairMut<'a> { left: &'a mut i64, right: &'a mut i64 }
+export struct Inner { value: &i64 }
+export struct Outer { inner: Inner }
+export fn left_of_pair(left: &i64, right: &i64) -> &i64 effect pure {
+    let pair = Pair { left: left, right: right };
+    return pair.left;
+}
+export fn updated_pair(left: &i64, right: &i64) -> &i64 effect pure {
+    let mut pair = Pair { left: left, right: right };
+    pair.left = right;
+    return pair.left;
+}
+export fn updated_pair_mut(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut pair = PairMut { left: first, right: second };
+    pair.left = second;
+    return pair.left;
+}
+export fn nested_second(first: &i64, second: &i64) -> &i64 effect pure {
+    let outer = Outer { inner: Inner { value: second } };
+    return outer.inner.value;
+}
+export fn true_branch(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if true {
+        selected = second;
+    }
+    return selected;
+}
+export fn folded_condition(first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if 1 < 2 {
+        selected = second;
+    }
+    return selected;
+}
+export fn flag_branch(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if flag {
+        selected = second;
+    }
+    return selected;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.fields;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.fields.updated_pair_mut(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    let selected2 = lib.fields.true_branch(&mut first, &mut second);
+    *selected2 = 41;
+    first = 43;
+    print(first);
+    print("\n");
+    print(*selected2);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("fieldlifetime");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n40\n43\n41\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_fields.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let function = |name: &str| {
+        interface["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|function| function["name"] == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("left_of_pair")["return_from_params"],
+        serde_json::json!([["_", [0]]])
+    );
+    assert_eq!(
+        function("updated_pair")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+    assert_eq!(
+        function("updated_pair_mut")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+    assert_eq!(
+        function("nested_second")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+    assert_eq!(
+        function("true_branch")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+    assert_eq!(
+        function("folded_condition")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+    assert_eq!(
+        function("flag_branch")["return_from_params"],
+        serde_json::json!([["_", [1, 2]]])
+    );
+}
+
+#[test]
 fn cross_module_path_sensitive_return_sources() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1095,7 +1225,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(12)
+        Some(13)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -1172,7 +1302,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(12)
+        Some(13)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1520,7 +1650,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(12)
+        Some(13)
     );
 }
 

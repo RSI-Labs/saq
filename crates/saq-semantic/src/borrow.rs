@@ -19,7 +19,7 @@
 
 use crate::hir::*;
 use crate::ty::Ty;
-use saq_ast::BinaryOp;
+use saq_ast::{BinaryOp, UnaryOp};
 use saq_common::{Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -1965,13 +1965,13 @@ impl RefSummaries {
             program,
             summaries: self,
             visiting,
-            params: function
+            env: function
                 .params
                 .iter()
                 .enumerate()
-                .map(|(index, param)| (param.slot, index))
+                .map(|(index, param)| (param.slot, AliasValue::Whole(BTreeSet::from([index]))))
                 .collect(),
-            env: HashMap::new(),
+            const_env: HashMap::new(),
             returned: BTreeSet::new(),
         };
         if let Some(body) = &function.body {
@@ -1990,38 +1990,84 @@ struct SummaryTracer<'a> {
     program: &'a HirProgram,
     summaries: &'a RefSummaries,
     visiting: &'a mut BTreeSet<FunctionId>,
-    params: HashMap<LocalId, usize>,
-    env: HashMap<LocalId, BTreeSet<usize>>,
+    env: SummaryEnv,
+    const_env: HashMap<LocalId, bool>,
     returned: BTreeSet<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum AliasValue {
+    #[default]
+    Empty,
+    Whole(BTreeSet<usize>),
+    Fields(BTreeMap<usize, AliasValue>),
+}
+
+impl AliasValue {
+    fn from_origins(origins: BTreeSet<usize>) -> Self {
+        if origins.is_empty() {
+            Self::Empty
+        } else {
+            Self::Whole(origins)
+        }
+    }
+
+    fn summarize(&self) -> BTreeSet<usize> {
+        match self {
+            Self::Empty => BTreeSet::new(),
+            Self::Whole(origins) => origins.clone(),
+            Self::Fields(fields) => fields.values().flat_map(Self::summarize).collect(),
+        }
+    }
+
+    fn field(&self, index: usize) -> Self {
+        match self {
+            Self::Fields(fields) => fields.get(&index).cloned().unwrap_or_default(),
+            Self::Whole(origins) => Self::Whole(origins.clone()),
+            Self::Empty => Self::Empty,
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if let (Self::Fields(left), Self::Fields(right)) = (&mut *self, other) {
+            for (index, value) in right {
+                match left.get_mut(index) {
+                    Some(existing) => existing.merge(value),
+                    None => {
+                        left.insert(*index, value.clone());
+                    }
+                }
+            }
+            return;
+        }
+        let merged = match (&*self, other) {
+            (Self::Empty, Self::Fields(right)) => Self::Fields(right.clone()),
+            (Self::Fields(_), Self::Empty) => return,
+            _ => Self::from_origins(
+                self.summarize()
+                    .union(&other.summarize())
+                    .copied()
+                    .collect(),
+            ),
+        };
+        *self = merged;
+    }
 }
 
 impl SummaryTracer<'_> {
     fn origins(&mut self, expr: &HirExpr) -> BTreeSet<usize> {
         match &expr.kind {
-            HirExprKind::Local(slot) => {
-                if let Some(index) = self.params.get(slot) {
-                    BTreeSet::from([*index])
-                } else {
-                    self.env.get(slot).cloned().unwrap_or_default()
-                }
-            }
-            HirExprKind::Borrow { expr, .. } => match &expr.kind {
-                HirExprKind::Deref(inner) => self.origins(inner),
-                HirExprKind::Local(slot) => {
-                    if let Some(index) = self.params.get(slot) {
-                        BTreeSet::from([*index])
-                    } else {
-                        self.env.get(slot).cloned().unwrap_or_default()
-                    }
-                }
-                HirExprKind::Field { base, .. } => self.origins(base),
-                _ => BTreeSet::new(),
-            },
+            HirExprKind::Local(_)
+            | HirExprKind::Field { .. }
+            | HirExprKind::Index { .. }
+            | HirExprKind::StructLit { .. }
+            | HirExprKind::EnumCtor { .. }
+            | HirExprKind::Array(_)
+            | HirExprKind::Borrow { .. } => self.alias(expr).summarize(),
             HirExprKind::Deref(inner)
             | HirExprKind::Cast { expr: inner }
             | HirExprKind::Await(inner)
-            | HirExprKind::Old(inner) => self.origins(inner),
-            HirExprKind::Field { base, .. } => self.origins(base),
+            | HirExprKind::Old(inner) => self.alias(inner).summarize(),
             HirExprKind::Call { target, args } => {
                 if let CallTarget::FnValue(callee) | CallTarget::ClosureValue(callee) = target {
                     if let Ty::Fn {
@@ -2084,49 +2130,156 @@ impl SummaryTracer<'_> {
                 then_block,
                 else_branch,
             } => {
+                let known = self.const_bool(condition);
                 self.origins(condition);
-                let entry = self.env.clone();
-                self.env = entry.clone();
-                let mut result = self.block(then_block);
-                let then_env = self.env.clone();
-                self.env = entry.clone();
-                if let Some(branch) = else_branch {
-                    result.extend(self.origins(branch));
+                match known {
+                    Some(true) => self.block(then_block),
+                    Some(false) => else_branch
+                        .as_ref()
+                        .map(|branch| self.origins(branch))
+                        .unwrap_or_default(),
+                    None => {
+                        let entry_env = self.env.clone();
+                        let entry_const = self.const_env.clone();
+                        self.env = entry_env.clone();
+                        self.const_env = entry_const.clone();
+                        let mut result = self.block(then_block);
+                        let then_env = self.env.clone();
+                        let then_const = self.const_env.clone();
+                        self.env = entry_env.clone();
+                        self.const_env = entry_const.clone();
+                        if let Some(branch) = else_branch {
+                            result.extend(self.origins(branch));
+                        }
+                        let else_env = self.env.clone();
+                        let else_const = self.const_env.clone();
+                        self.env = merge_envs(&then_env, &else_env);
+                        self.const_env = merge_const_envs(&then_const, &else_const);
+                        result
+                    }
                 }
-                let else_env = self.env.clone();
-                self.env = merge_envs(&then_env, &else_env);
-                result
             }
             HirExprKind::Block(block) | HirExprKind::Unsafe(block) => self.block(block),
             HirExprKind::Match { scrutinee, arms } => {
                 self.origins(scrutinee);
-                let entry = self.env.clone();
+                let entry_env = self.env.clone();
+                let entry_const = self.const_env.clone();
                 let mut result = BTreeSet::new();
-                let mut merged: Option<SummaryEnv> = None;
+                let mut merged_env: Option<SummaryEnv> = None;
+                let mut merged_const: Option<HashMap<LocalId, bool>> = None;
                 for arm in arms {
-                    self.env = entry.clone();
+                    self.env = entry_env.clone();
+                    self.const_env = entry_const.clone();
                     if let Some(guard) = &arm.guard {
                         self.origins(guard);
                     }
                     result.extend(self.origins(&arm.body));
-                    merged = Some(match merged {
+                    merged_env = Some(match merged_env {
                         Some(previous) => merge_envs(&previous, &self.env),
                         None => self.env.clone(),
                     });
+                    merged_const = Some(match merged_const {
+                        Some(previous) => merge_const_envs(&previous, &self.const_env),
+                        None => self.const_env.clone(),
+                    });
                 }
-                self.env = merged.unwrap_or(entry);
-                result
-            }
-            HirExprKind::StructLit { fields, .. }
-            | HirExprKind::EnumCtor { fields, .. }
-            | HirExprKind::Array(fields) => {
-                let mut result = BTreeSet::new();
-                for field in fields {
-                    result.extend(self.origins(field));
-                }
+                self.env = merged_env.unwrap_or(entry_env);
+                self.const_env = merged_const.unwrap_or(entry_const);
                 result
             }
             _ => BTreeSet::new(),
+        }
+    }
+
+    fn alias(&mut self, expr: &HirExpr) -> AliasValue {
+        match &expr.kind {
+            HirExprKind::Local(slot) => self.env.get(slot).cloned().unwrap_or_default(),
+            HirExprKind::Field { base, index, .. } => self.alias(base).field(*index),
+            HirExprKind::Index { base, index } => {
+                let base = self.alias(base);
+                match const_index_expr(index) {
+                    Some(index) => base.field(index),
+                    None => AliasValue::from_origins(base.summarize()),
+                }
+            }
+            HirExprKind::StructLit { fields, .. } | HirExprKind::EnumCtor { fields, .. } => {
+                AliasValue::Fields(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| (index, self.alias(field)))
+                        .collect(),
+                )
+            }
+            HirExprKind::Array(fields) => AliasValue::Fields(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| (index, self.alias(field)))
+                    .collect(),
+            ),
+            HirExprKind::Borrow { expr, .. } => self.alias(expr),
+            _ => AliasValue::from_origins(self.origins(expr)),
+        }
+    }
+
+    fn const_bool(&self, expr: &HirExpr) -> Option<bool> {
+        match &expr.kind {
+            HirExprKind::Bool(value) => Some(*value),
+            HirExprKind::Local(slot) => self.const_env.get(slot).copied(),
+            HirExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => self.const_bool(expr).map(|value| !value),
+            HirExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => {
+                    let left = self.const_bool(lhs)?;
+                    if !left {
+                        Some(false)
+                    } else {
+                        self.const_bool(rhs)
+                    }
+                }
+                BinaryOp::Or => {
+                    let left = self.const_bool(lhs)?;
+                    if left {
+                        Some(true)
+                    } else {
+                        self.const_bool(rhs)
+                    }
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    let left = self.const_int(lhs)?;
+                    let right = self.const_int(rhs)?;
+                    Some(match op {
+                        BinaryOp::Eq => left == right,
+                        BinaryOp::Ne => left != right,
+                        BinaryOp::Lt => left < right,
+                        BinaryOp::Le => left <= right,
+                        BinaryOp::Gt => left > right,
+                        BinaryOp::Ge => left >= right,
+                        _ => unreachable!(),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn const_int(&self, expr: &HirExpr) -> Option<i128> {
+        match &expr.kind {
+            HirExprKind::Int { value, .. } => Some(*value as i128),
+            HirExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => Some(-self.const_int(expr)?),
+            _ => None,
         }
     }
 
@@ -2134,16 +2287,34 @@ impl SummaryTracer<'_> {
         for statement in &block.statements {
             match &statement.kind {
                 HirStmtKind::Let { slot, init, .. } => {
-                    let origins = init
+                    let alias = init
                         .as_ref()
-                        .map(|init| self.origins(init))
+                        .map(|init| self.alias(init))
                         .unwrap_or_default();
-                    self.env.insert(*slot, origins);
+                    self.env.insert(*slot, alias);
+                    match init.as_ref().and_then(|init| self.const_bool(init)) {
+                        Some(value) => {
+                            self.const_env.insert(*slot, value);
+                        }
+                        None => {
+                            self.const_env.remove(slot);
+                        }
+                    }
                 }
                 HirStmtKind::Expr(expr) => {
                     if let HirExprKind::Assign { target, value, .. } = &expr.kind {
-                        let origins = self.origins(value);
-                        self.assign_place(target, origins);
+                        let alias = self.alias(value);
+                        self.assign_place(target, alias);
+                        if let HirPlace::Local(slot) = target {
+                            match self.const_bool(value) {
+                                Some(value) => {
+                                    self.const_env.insert(*slot, value);
+                                }
+                                None => {
+                                    self.const_env.remove(slot);
+                                }
+                            }
+                        }
                     } else {
                         self.origins(expr);
                     }
@@ -2174,30 +2345,24 @@ impl SummaryTracer<'_> {
             .unwrap_or_default()
     }
 
-    fn assign_place(&mut self, place: &HirPlace, origins: BTreeSet<usize>) {
-        match place {
-            HirPlace::Local(slot) => {
-                self.env.insert(*slot, origins);
+    fn assign_place(&mut self, place: &HirPlace, value: AliasValue) {
+        if let Some((root, path)) = place_path(place) {
+            if path.is_empty() {
+                self.env.insert(root, value);
+                return;
             }
-            HirPlace::Field { base, .. } | HirPlace::Index { base, .. } => {
-                self.assign_place_field(base, &origins);
+            let entry = self.env.entry(root).or_default();
+            match entry {
+                AliasValue::Fields(fields) => insert_alias_path(fields, &path, value),
+                AliasValue::Whole(origins) => origins.extend(value.summarize()),
+                AliasValue::Empty => {
+                    let mut fields = BTreeMap::new();
+                    insert_alias_path(&mut fields, &path, value);
+                    *entry = AliasValue::Fields(fields);
+                }
             }
-            HirPlace::Deref(_) => {}
-        }
-    }
-
-    fn assign_place_field(&mut self, place: &HirPlace, origins: &BTreeSet<usize>) {
-        match place {
-            HirPlace::Local(slot) => {
-                self.env
-                    .entry(*slot)
-                    .or_default()
-                    .extend(origins.iter().copied());
-            }
-            HirPlace::Field { base, .. } | HirPlace::Index { base, .. } => {
-                self.assign_place_field(base, origins);
-            }
-            HirPlace::Deref(_) => {}
+        } else if let Some(root) = place_root_local(place) {
+            union_alias(&mut self.env.entry(root).or_default(), &value.summarize());
         }
     }
 
@@ -2206,6 +2371,9 @@ impl SummaryTracer<'_> {
     /// edge, so a value assigned inside a loop is not assumed to alias only
     /// the final iteration's source.
     fn loop_body(&mut self, condition: Option<&HirExpr>, body: &HirBlock) {
+        if condition.and_then(|condition| self.const_bool(condition)) == Some(false) {
+            return;
+        }
         let entry = self.env.clone();
         let mut head = entry.clone();
         for _ in 0..64 {
@@ -2222,16 +2390,20 @@ impl SummaryTracer<'_> {
             head = merged;
         }
         self.env = head;
+        self.const_env.clear();
     }
 }
 
-type SummaryEnv = HashMap<LocalId, BTreeSet<usize>>;
+type SummaryEnv = HashMap<LocalId, AliasValue>;
 
 fn merge_into(into: &mut SummaryEnv, other: &SummaryEnv) {
-    for (slot, origins) in other {
-        into.entry(*slot)
-            .or_default()
-            .extend(origins.iter().copied());
+    for (slot, value) in other {
+        match into.get_mut(slot) {
+            Some(existing) => existing.merge(value),
+            None => {
+                into.insert(*slot, value.clone());
+            }
+        }
     }
 }
 
@@ -2239,4 +2411,89 @@ fn merge_envs(left: &SummaryEnv, right: &SummaryEnv) -> SummaryEnv {
     let mut merged = left.clone();
     merge_into(&mut merged, right);
     merged
+}
+
+fn merge_const_envs(
+    left: &HashMap<LocalId, bool>,
+    right: &HashMap<LocalId, bool>,
+) -> HashMap<LocalId, bool> {
+    left.iter()
+        .filter_map(|(slot, value)| {
+            right
+                .get(slot)
+                .filter(|other| *other == value)
+                .map(|_| (*slot, *value))
+        })
+        .collect()
+}
+
+fn const_index_expr(expr: &HirExpr) -> Option<usize> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => usize::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn place_path(place: &HirPlace) -> Option<(LocalId, Vec<usize>)> {
+    match place {
+        HirPlace::Local(slot) => Some((*slot, Vec::new())),
+        HirPlace::Field { base, index } => {
+            let (root, mut path) = place_path(base)?;
+            path.push(*index);
+            Some((root, path))
+        }
+        HirPlace::Index { base, index } => {
+            let index = const_index_expr(index)?;
+            let (root, mut path) = place_path(base)?;
+            path.push(index);
+            Some((root, path))
+        }
+        HirPlace::Deref(_) => None,
+    }
+}
+
+fn place_root_local(place: &HirPlace) -> Option<LocalId> {
+    match place {
+        HirPlace::Local(slot) => Some(*slot),
+        HirPlace::Field { base, .. } | HirPlace::Index { base, .. } => place_root_local(base),
+        HirPlace::Deref(_) => None,
+    }
+}
+
+fn insert_alias_path(fields: &mut BTreeMap<usize, AliasValue>, path: &[usize], value: AliasValue) {
+    let Some((index, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        fields.insert(*index, value);
+        return;
+    }
+    let entry = fields.entry(*index).or_default();
+    match entry {
+        AliasValue::Fields(nested) => insert_alias_path(nested, rest, value),
+        AliasValue::Whole(origins) => origins.extend(value.summarize()),
+        AliasValue::Empty => {
+            let mut nested = BTreeMap::new();
+            insert_alias_path(&mut nested, rest, value);
+            *entry = AliasValue::Fields(nested);
+        }
+    }
+}
+
+fn union_alias(value: &mut AliasValue, origins: &BTreeSet<usize>) {
+    match value {
+        AliasValue::Empty => {
+            *value = AliasValue::from_origins(origins.clone());
+        }
+        AliasValue::Whole(set) => set.extend(origins.iter().copied()),
+        AliasValue::Fields(fields) => {
+            if fields.is_empty() {
+                *value = AliasValue::from_origins(origins.clone());
+            } else {
+                for field in fields.values_mut() {
+                    union_alias(field, origins);
+                }
+            }
+        }
+    }
 }

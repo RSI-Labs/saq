@@ -92,7 +92,13 @@ union-find-style table with occurs check.
   to a fixed point for `while`/`for`/`loop`, so a mutable alias selected on only
   one branch or assigned inside a possibly-zero-iteration loop publishes both
   entry and body sources instead of being unsoundly narrowed to one path.
-  Field/index assignments conservatively extend the root local's source set.
+  Alias environments are trees keyed by struct field/index: struct literals,
+  field reads and field assignments preserve per-field origins, so
+  `Pair { left: a, right: b }.left` is `[0]` and `pair.left = b` only updates
+  `left`. Constant `bool` locals and literal comparisons are evaluated, so
+  `if true` / `if 1 < 2` analyze only the taken branch; unknown predicates still
+  merge both paths. Dynamic indices and assignments through dereferences fall
+  back to conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

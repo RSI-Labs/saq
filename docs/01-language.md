@@ -198,6 +198,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   inside an `if` branch, or inside a loop that may execute zero times, is
   reported as aliasing both possible sources; later mutations through either
   source are rejected until the result's borrow ends.
+
+  Alias summaries are field-sensitive for local aggregates
+  (`Pair { left: a, right: b }.left` aliases only `a`, and assigning
+  `pair.left = b` updates only that field), and statically decidable branch
+  conditions such as `if true` or `if 1 < 2` select one path. Runtime predicates
+  still merge both branch environments.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }
