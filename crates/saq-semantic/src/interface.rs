@@ -77,10 +77,13 @@ fn lifetime_bounds(generics: &[GenericInfo]) -> Vec<(String, String)> {
     generics
         .iter()
         .flat_map(|generic| {
-            generic
-                .lifetime_bounds
-                .iter()
-                .map(|bound| (format!("'{}", generic.name), format!("'{bound}")))
+            generic.lifetime_bounds.iter().map(|bound| {
+                let name = match generic.kind {
+                    GenericKind::Lifetime => format!("'{}", generic.name),
+                    _ => generic.name.clone(),
+                };
+                (name, format!("'{bound}"))
+            })
         })
         .collect()
 }

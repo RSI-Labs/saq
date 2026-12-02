@@ -6,6 +6,7 @@
 // expect: 41
 // expect: 41
 // expect: 41
+// expect: 43
 module test.lifetimes;
 
 fn identity<'a>(value: &'a i64) -> &'a i64 effect pure {
@@ -38,6 +39,16 @@ fn transitive<'a, 'b: 'a, 'c: 'b>(value: &'c i64) -> &'a i64 effect pure {
 
 fn where_bound<'a, 'b>(value: &'b i64) -> &'a i64 where 'b: 'a effect pure {
     return value;
+}
+
+fn keep<'a, T: 'a>(value: &'a T) -> &'a T effect pure {
+    return value;
+}
+
+fn nested_bound<'a, 'b: 'a>(x: &'a i64, y: &'b i64) -> i64 effect pure {
+    let ry: &'a &'b i64 = &y;
+    let kept = keep(ry);
+    return **kept + *x;
 }
 
 fn elided(value: &i64) -> &i64 effect pure {
@@ -73,6 +84,9 @@ fn main() -> i64 {
     print(*transitive(&x));
     print("\n");
     print(*where_bound(&x));
+    print("\n");
+    let other: i64 = 2;
+    print(nested_bound(&x, &other));
     print("\n");
     return 0;
 }

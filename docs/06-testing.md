@@ -36,9 +36,10 @@ Covered cases: arithmetic/control flow, structs/enums/match, enum struct
 variants, generics/trait bounds, generic const params, trait default methods,
 trait associated types, supertraits with inherited/default methods, dynamic
 dispatch (single and multi-trait), explicit lifetime parameters/return
-relationships, transitive `'a: 'b` bounds and struct/type-path lifetime
-arguments, NLL borrow expiry/reborrows/disjoint fields and reference-returning
-calls, contracts/old,
+relationships, transitive `'a: 'b` and type-parameter `T: 'a` bounds on
+function and named-type instantiation, struct/type-path lifetime arguments and
+field substitution, NLL borrow
+expiry/reborrows/disjoint fields and reference-returning calls, contracts/old,
 async/cancellation, closures (by value
 and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
@@ -59,14 +60,15 @@ zero net allocations.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 63 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 69 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
   of immutable value, dangling return, conflicting/parent-used reborrows, move
   while borrowed, a borrow that outlives its local storage, unknown lifetime
   names (`S050`), lifetime-argument arity (`S051`), unknown lifetime bounds
-  (`S052`), and return lifetimes not tied to a matching parameter (`B014`);
+  (`S052`), return lifetimes not tied to a matching parameter (`B014`), and
+  type-argument lifetime-bound failures (`B015`);
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures, missing trait methods
@@ -177,10 +179,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (43 programs + @test file, via `saq test`) + errors (63 cases) + 4 stress/codegen + lifetime HIR/interface test |
+| driver | native conformance (43 programs + @test file, via `saq test`) + errors (69 cases) + 4 stress/codegen + lifetime HIR/interface test |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 102 Rust test functions (101 passed, 1 native-conformance runner ignored) + 44 native conformance programs + 63 diagnostic cases + fuzz |
+| **Total test functions** | 102 Rust test functions (101 passed, 1 native-conformance runner ignored) + 44 native conformance programs + 69 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

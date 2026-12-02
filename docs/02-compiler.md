@@ -117,8 +117,13 @@ lifetime-argument arity (`S051`) and validates lifetime bounds (`S052`). The
 borrow checker builds a transitive outlives relation from `GenericInfo
 .lifetime_bounds` (including where-clause bounds); an explicit return lifetime
 must be satisfied by every returned loan's parameter origin, otherwise `B014` is
-reported. Type compatibility intentionally ignores lifetime names because actual
-regions are inferred by the NLL pass. Branch joins merge moved/ref states; loops
+reported. Generic call sites infer a mapping from callee lifetime names to
+argument lifetimes and check type-parameter bounds such as `T: 'a` (`B015`);
+named-type instantiations use the same relation against their declared generic
+lifetime arguments.
+Named-type lifetime arguments are substituted into struct field/enum payload
+types through `Subst::lifetimes`. Type compatibility intentionally ignores
+lifetime names because actual regions are inferred by the NLL pass. Branch joins merge moved/ref states; loops
 merge the pre-state with the body state.
 
 Checked errors include use-after-move, move/borrow conflicts, reading while

@@ -201,9 +201,11 @@ match status {
   fn borrow<'a, 'b: 'a>(value: &'b i64) -> &'a i64 { return value; }
   fn borrow_where<'a, 'b>(value: &'b i64) -> &'a i64 where 'b: 'a { ... }
   ```
-  Lifetime arguments on named types are preserved (`Borrowed<'a>`), and a
-  bounded parameter lifetime may satisfy a shorter return lifetime. HRTB and
-  type-parameter lifetime-bound enforcement are not yet implemented.
+  Lifetime arguments on named types are preserved (`Borrowed<'a>`), substitute
+  into struct field types, and a bounded parameter lifetime may satisfy a
+  shorter return lifetime. Type-parameter bounds such as `T: 'a` are checked
+  at generic function calls and named-type instantiations. HRTB is not yet
+  implemented.
 - Rules enforced:
   - use after move;
   - move while borrowed;

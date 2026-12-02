@@ -69,7 +69,7 @@ distribution, not the local resolution/download/vendor path.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - Trait specialization, trait-object upcasting and higher-order associated-type projections.
-- HRTB, higher-ranked trait bounds, type-parameter lifetime-bound enforcement, full struct-field lifetime substitution, and whole-program loan/lifetime propagation across external crate boundaries.
+- HRTB/higher-ranked trait bounds, lifetime-parameterized trait objects, and whole-program loan/lifetime propagation across external crate boundaries.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

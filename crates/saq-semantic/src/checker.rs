@@ -2,7 +2,7 @@
 
 use crate::hir::*;
 use crate::program::{FnEntry, ProgramContext};
-use crate::ty::{ArraySize, Inference, Subst, Ty, TypePath, UnifyResult};
+use crate::ty::{ArraySize, Inference, Lifetime, Subst, Ty, TypePath, UnifyResult};
 use saq_ast::*;
 use saq_common::{CompileOptions, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -238,7 +238,7 @@ impl<'a> FunctionChecker<'a> {
         let generics = self.generic_names();
         let module = self.module().to_string();
         let self_ty = self.info.self_ty.clone();
-        match self
+        let resolved = match self
             .ctx
             .resolve_type(&module, ty, &generics, self_ty.as_ref(), 0)
         {
@@ -247,7 +247,9 @@ impl<'a> FunctionChecker<'a> {
                 self.ctx.diagnostics.push(diagnostic);
                 Ty::Error
             }
-        }
+        };
+        self.validate_type_lifetime_bounds(&resolved, ty.span);
+        resolved
     }
 
     fn coerce(&mut self, mut expr: HirExpr, expected: &Ty, span: Span) -> HirExpr {
@@ -364,6 +366,11 @@ impl<'a> FunctionChecker<'a> {
             return;
         };
         let ret = self.info.ret.clone();
+        let params = self.info.params.clone();
+        for param in &params {
+            self.validate_type_lifetime_bounds(&param.ty, param.span);
+        }
+        self.validate_type_lifetime_bounds(&ret, decl.span);
 
         // `requires` clauses are checked in the parameter scope.
         self.contract_phase = ContractPhase::Requires;
@@ -1033,7 +1040,7 @@ impl<'a> FunctionChecker<'a> {
                                     span,
                                 );
                             }
-                            let subst = struct_args_subst(struct_id, &path.args);
+                            let subst = struct_args_subst(struct_id, &path.args, &path.lifetimes);
                             return HirExpr::new(
                                 HirExprKind::Field {
                                     base: Box::new(base),
@@ -1367,17 +1374,25 @@ impl<'a> FunctionChecker<'a> {
                 span,
             );
         }
-        let subst = type_args_subst(&struct_def.generics, &args);
-        Some((
-            struct_id,
-            Ty::Struct(TypePath {
-                module,
-                name,
-                lifetimes: Vec::new(),
-                args,
-            }),
-            subst,
-        ))
+        let lifetimes = expected
+            .and_then(|expected| match self.resolve_ty(expected) {
+                Ty::Struct(expected_path)
+                    if expected_path.module == module && expected_path.name == name =>
+                {
+                    Some(expected_path.lifetimes)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| fresh_lifetime_args(&struct_def.generics));
+        let subst = struct_args_subst(&struct_def, &args, &lifetimes);
+        let ty = Ty::Struct(TypePath {
+            module,
+            name,
+            lifetimes,
+            args,
+        });
+        self.validate_type_lifetime_bounds(&ty, span);
+        Some((struct_id, ty, subst))
     }
 
     fn resolve_enum_variant_struct(
@@ -1399,7 +1414,9 @@ impl<'a> FunctionChecker<'a> {
             .enums
             .get(&format!("{}::{}", enum_path.module, enum_path.name))?
             .clone();
-        let subst = type_args_subst(&enum_def.generics, &enum_path.args);
+        let subst =
+            type_and_lifetime_args_subst(&enum_def.generics, &enum_path.args, &enum_path.lifetimes);
+        self.validate_type_lifetime_bounds(&enum_ty, _span);
         Some((enum_ty, variant, subst))
     }
 
@@ -1454,15 +1471,24 @@ impl<'a> FunctionChecker<'a> {
             );
             args = self.fresh_type_args(&enum_def.generics);
         }
-        Some((
-            Ty::Enum(TypePath {
-                module,
-                name,
-                lifetimes: Vec::new(),
-                args,
-            }),
-            enum_def.variants[variant_index].clone(),
-        ))
+        let lifetimes = expected
+            .and_then(|expected| match self.resolve_ty(expected) {
+                Ty::Enum(expected_path)
+                    if expected_path.module == module && expected_path.name == name =>
+                {
+                    Some(expected_path.lifetimes)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| fresh_lifetime_args(&enum_def.generics));
+        let ty = Ty::Enum(TypePath {
+            module,
+            name,
+            lifetimes,
+            args,
+        });
+        self.validate_type_lifetime_bounds(&ty, span);
+        Some((ty, enum_def.variants[variant_index].clone()))
     }
 
     fn resolve_symbol_path(&mut self, path: &Path) -> Option<(String, String, bool)> {
@@ -1560,7 +1586,7 @@ impl<'a> FunctionChecker<'a> {
             return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
         };
         let field = field.clone();
-        let subst = type_args_subst(&struct_def.generics, &path.args);
+        let subst = struct_args_subst(&struct_def, &path.args, &path.lifetimes);
         let field_ty = field.ty.substitute(&subst);
         HirExpr::new(
             HirExprKind::Field {
@@ -2375,7 +2401,13 @@ impl<'a> FunctionChecker<'a> {
                     .cloned();
                 let subst = enum_def
                     .as_ref()
-                    .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                    .map(|def| {
+                        type_and_lifetime_args_subst(
+                            &def.generics,
+                            &enum_path.args,
+                            &enum_path.lifetimes,
+                        )
+                    })
                     .unwrap_or_default();
                 if payload.len() != variant.fields.len() {
                     self.error(
@@ -2431,7 +2463,13 @@ impl<'a> FunctionChecker<'a> {
                     .cloned();
                 let subst = enum_def
                     .as_ref()
-                    .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                    .map(|def| {
+                        type_and_lifetime_args_subst(
+                            &def.generics,
+                            &enum_path.args,
+                            &enum_path.lifetimes,
+                        )
+                    })
                     .unwrap_or_default();
                 let mut provided = BTreeMap::new();
                 for (name, pattern) in fields {
@@ -2843,7 +2881,13 @@ impl<'a> FunctionChecker<'a> {
                         .cloned();
                     let subst = enum_def
                         .as_ref()
-                        .map(|def| type_args_subst(&def.generics, &enum_path.args))
+                        .map(|def| {
+                            type_and_lifetime_args_subst(
+                                &def.generics,
+                                &enum_path.args,
+                                &enum_path.lifetimes,
+                            )
+                        })
                         .unwrap_or_default();
                     let fields = args
                         .iter()
@@ -4057,6 +4101,7 @@ impl<'a> FunctionChecker<'a> {
             .map(|(name, ty)| (name.clone(), self.inference.resolve(ty)))
             .collect::<BTreeMap<_, _>>();
         subst.types = resolved_types;
+        self.check_lifetime_bounds(&function, &subst, &param_types, &hir_args, span);
         for generic in &function.generics {
             if let GenericKind::Type = generic.kind {
                 if let Some(ty) = subst.types.get(&generic.name) {
@@ -4187,6 +4232,197 @@ impl<'a> FunctionChecker<'a> {
             }
             _ => {
                 self.unify(&expected, &actual, span);
+            }
+        }
+    }
+
+    fn validate_type_lifetime_bounds(&mut self, ty: &Ty, span: Span) {
+        let relations = lifetime_relations(&self.info.generics);
+        self.validate_type_lifetime_bounds_with(ty, span, &relations);
+    }
+
+    fn validate_type_lifetime_bounds_with(
+        &mut self,
+        ty: &Ty,
+        span: Span,
+        relations: &BTreeMap<String, BTreeSet<String>>,
+    ) {
+        match ty {
+            Ty::Struct(path) | Ty::Enum(path) => {
+                let id = format!("{}::{}", path.module, path.name);
+                let generics = match ty {
+                    Ty::Struct(_) => self
+                        .ctx
+                        .hir
+                        .structs
+                        .get(&id)
+                        .map(|definition| definition.generics.clone()),
+                    Ty::Enum(_) => self
+                        .ctx
+                        .hir
+                        .enums
+                        .get(&id)
+                        .map(|definition| definition.generics.clone()),
+                    _ => None,
+                };
+                if let Some(generics) = generics {
+                    let mut lifetime_map = BTreeMap::new();
+                    let mut type_map = BTreeMap::new();
+                    let mut lifetime_index = 0;
+                    let mut type_index = 0;
+                    for generic in &generics {
+                        match generic.kind {
+                            GenericKind::Lifetime => {
+                                if let Some(lifetime) = path.lifetimes.get(lifetime_index) {
+                                    if let Some(name) = lifetime.name() {
+                                        lifetime_map.insert(generic.name.clone(), name.to_string());
+                                    }
+                                }
+                                lifetime_index += 1;
+                            }
+                            _ => {
+                                if let Some(argument) = path.args.get(type_index) {
+                                    type_map.insert(generic.name.clone(), argument.clone());
+                                }
+                                type_index += 1;
+                            }
+                        }
+                    }
+                    for generic in &generics {
+                        if generic.lifetime_bounds.is_empty() {
+                            continue;
+                        }
+                        let actual = match generic.kind {
+                            GenericKind::Type => type_map.get(&generic.name).cloned(),
+                            GenericKind::Lifetime => {
+                                lifetime_map.get(&generic.name).map(|name| Ty::Ref {
+                                    mutable: false,
+                                    lifetime: Lifetime::named(name),
+                                    inner: Box::new(Ty::Void),
+                                })
+                            }
+                            _ => None,
+                        };
+                        let Some(actual) = actual else {
+                            continue;
+                        };
+                        for required in &generic.lifetime_bounds {
+                            if required == "static" {
+                                if !type_lifetimes_outlive(&actual, "static", relations) {
+                                    self.error(
+                                        "B015",
+                                        format!(
+                                            "type argument `{}` = `{actual}` does not satisfy lifetime bound `'static`",
+                                            generic.name
+                                        ),
+                                        span,
+                                    );
+                                }
+                                continue;
+                            }
+                            let Some(actual_lifetime) = lifetime_map.get(required) else {
+                                continue;
+                            };
+                            if !type_lifetimes_outlive(&actual, actual_lifetime, relations) {
+                                self.error(
+                                    "B015",
+                                    format!(
+                                        "type argument `{}` = `{actual}` does not satisfy lifetime bound `'{required}`",
+                                        generic.name
+                                    ),
+                                    span,
+                                );
+                            }
+                        }
+                    }
+                }
+                for argument in &path.args {
+                    self.validate_type_lifetime_bounds_with(argument, span, relations);
+                }
+            }
+            Ty::Array(element, _)
+            | Ty::Slice(element)
+            | Ty::Ptr(element)
+            | Ty::Task(element)
+            | Ty::Range(element) => {
+                self.validate_type_lifetime_bounds_with(element, span, relations)
+            }
+            Ty::Ref { inner, .. } => {
+                self.validate_type_lifetime_bounds_with(inner, span, relations)
+            }
+            Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+                for parameter in params {
+                    self.validate_type_lifetime_bounds_with(parameter, span, relations);
+                }
+                self.validate_type_lifetime_bounds_with(ret, span, relations);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_lifetime_bounds(
+        &mut self,
+        function: &HirFunction,
+        subst: &Subst,
+        param_types: &[Ty],
+        hir_args: &[HirExpr],
+        span: Span,
+    ) {
+        if !function
+            .generics
+            .iter()
+            .any(|generic| !generic.lifetime_bounds.is_empty())
+        {
+            return;
+        }
+        let mut mapping = BTreeMap::new();
+        for (parameter, argument) in param_types.iter().zip(hir_args) {
+            collect_lifetime_mapping(parameter, &argument.ty, &mut mapping);
+        }
+        let relations = lifetime_relations(&self.info.generics);
+        for generic in &function.generics {
+            if generic.lifetime_bounds.is_empty() {
+                continue;
+            }
+            let actual = match generic.kind {
+                GenericKind::Type => subst.types.get(&generic.name).cloned(),
+                _ => None,
+            };
+            let Some(actual) = actual else {
+                continue;
+            };
+            for required in &generic.lifetime_bounds {
+                if required == "static" {
+                    if !type_lifetimes_outlive(&actual, "static", &relations) {
+                        self.error(
+                            "B015",
+                            format!(
+                                "type argument `{}` = `{actual}` does not satisfy lifetime bound `'static`",
+                                generic.name
+                            ),
+                            span,
+                        );
+                    }
+                    continue;
+                }
+                let Some(actual_lifetimes) = mapping.get(required) else {
+                    // An unconstrained callee lifetime can be shortened by the
+                    // caller, so the bound is trivially satisfiable.
+                    continue;
+                };
+                for actual_lifetime in actual_lifetimes {
+                    if !type_lifetimes_outlive(&actual, actual_lifetime, &relations) {
+                        self.error(
+                            "B015",
+                            format!(
+                                "type argument `{}` = `{actual}` does not satisfy lifetime bound `'{required}`",
+                                generic.name
+                            ),
+                            span,
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
@@ -4325,20 +4561,22 @@ impl<'a> FunctionChecker<'a> {
         let struct_id = format!("{module}::{name}");
         if let Some(definition) = self.ctx.hir.structs.get(&struct_id).cloned() {
             let args = self.fresh_type_args(&definition.generics);
+            let lifetimes = fresh_lifetime_args(&definition.generics);
             return Some(Ty::Struct(TypePath {
                 module,
                 name,
-                lifetimes: Vec::new(),
+                lifetimes,
                 args,
             }));
         }
         let enum_id = format!("{module}::{name}");
         if let Some(definition) = self.ctx.hir.enums.get(&enum_id).cloned() {
             let args = self.fresh_type_args(&definition.generics);
+            let lifetimes = fresh_lifetime_args(&definition.generics);
             return Some(Ty::Enum(TypePath {
                 module,
                 name,
-                lifetimes: Vec::new(),
+                lifetimes,
                 args,
             }));
         }
@@ -4352,20 +4590,22 @@ impl<'a> FunctionChecker<'a> {
                 let struct_id = format!("{target}::{}", segments[0]);
                 if let Some(definition) = self.ctx.hir.structs.get(&struct_id).cloned() {
                     let args = self.fresh_type_args(&definition.generics);
+                    let lifetimes = fresh_lifetime_args(&definition.generics);
                     return Some(Ty::Struct(TypePath {
                         module: target,
                         name: segments[0].clone(),
-                        lifetimes: Vec::new(),
+                        lifetimes,
                         args,
                     }));
                 }
                 let enum_id = format!("{target}::{}", segments[0]);
                 if let Some(definition) = self.ctx.hir.enums.get(&enum_id).cloned() {
                     let args = self.fresh_type_args(&definition.generics);
+                    let lifetimes = fresh_lifetime_args(&definition.generics);
                     return Some(Ty::Enum(TypePath {
                         module: target,
                         name: segments[0].clone(),
-                        lifetimes: Vec::new(),
+                        lifetimes,
                         args,
                     }));
                 }
@@ -5159,6 +5399,169 @@ fn runtime_generic_count(generics: &[GenericInfo]) -> usize {
         .count()
 }
 
+fn collect_lifetime_mapping(
+    parameter: &Ty,
+    argument: &Ty,
+    mapping: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match (parameter, argument) {
+        (
+            Ty::Ref {
+                lifetime: parameter_lifetime,
+                inner: parameter_inner,
+                ..
+            },
+            Ty::Ref {
+                lifetime: argument_lifetime,
+                inner: argument_inner,
+                ..
+            },
+        ) => {
+            if let (Some(parameter), Some(argument)) =
+                (parameter_lifetime.name(), argument_lifetime.name())
+            {
+                mapping
+                    .entry(parameter.to_string())
+                    .or_default()
+                    .insert(argument.to_string());
+            }
+            collect_lifetime_mapping(parameter_inner, argument_inner, mapping);
+        }
+        (Ty::Array(a, _), Ty::Array(b, _))
+        | (Ty::Slice(a), Ty::Slice(b))
+        | (Ty::Ptr(a), Ty::Ptr(b))
+        | (Ty::Task(a), Ty::Task(b))
+        | (Ty::Range(a), Ty::Range(b)) => collect_lifetime_mapping(a, b, mapping),
+        (Ty::Struct(a), Ty::Struct(b)) | (Ty::Enum(a), Ty::Enum(b)) => {
+            for (parameter, argument) in a.lifetimes.iter().zip(&b.lifetimes) {
+                if let (Some(parameter), Some(argument)) = (parameter.name(), argument.name()) {
+                    mapping
+                        .entry(parameter.to_string())
+                        .or_default()
+                        .insert(argument.to_string());
+                }
+            }
+            for (parameter, argument) in a.args.iter().zip(&b.args) {
+                collect_lifetime_mapping(parameter, argument, mapping);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lifetime_relations(generics: &[GenericInfo]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for generic in generics {
+        if !matches!(generic.kind, GenericKind::Lifetime) {
+            continue;
+        }
+        let entry = direct.entry(generic.name.clone()).or_default();
+        for bound in &generic.lifetime_bounds {
+            entry.insert(bound.clone());
+        }
+    }
+    let names = direct.keys().cloned().collect::<Vec<_>>();
+    let mut closure = BTreeMap::new();
+    for name in names {
+        let mut seen = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([name.clone()]);
+        while let Some(current) = queue.pop_front() {
+            for bound in direct.get(&current).into_iter().flatten() {
+                if seen.insert(bound.clone()) {
+                    queue.push_back(bound.clone());
+                }
+            }
+        }
+        closure.insert(name, seen);
+    }
+    closure
+}
+
+fn type_lifetimes_outlive(
+    ty: &Ty,
+    required: &str,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    match ty {
+        Ty::Ref {
+            lifetime, inner, ..
+        } => {
+            let satisfies = match lifetime.name() {
+                Some(name) => {
+                    name == "static"
+                        || name == required
+                        || relations
+                            .get(name)
+                            .map(|bounds| bounds.contains(required))
+                            .unwrap_or(false)
+                }
+                None => required != "static",
+            };
+            satisfies && type_lifetimes_outlive(inner, required, relations)
+        }
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => type_lifetimes_outlive(element, required, relations),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            path.lifetimes.iter().all(|lifetime| match lifetime.name() {
+                Some(name) => {
+                    name == "static"
+                        || name == required
+                        || relations
+                            .get(name)
+                            .map(|bounds| bounds.contains(required))
+                            .unwrap_or(false)
+                }
+                None => required != "static",
+            }) && path
+                .args
+                .iter()
+                .all(|argument| type_lifetimes_outlive(argument, required, relations))
+        }
+        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            params
+                .iter()
+                .all(|parameter| type_lifetimes_outlive(parameter, required, relations))
+                && type_lifetimes_outlive(ret, required, relations)
+        }
+        _ => true,
+    }
+}
+
+fn fresh_lifetime_args(generics: &[GenericInfo]) -> Vec<Lifetime> {
+    generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+        .map(|_| Lifetime::default())
+        .collect()
+}
+
+fn type_and_lifetime_args_subst(
+    generics: &[GenericInfo],
+    args: &[Ty],
+    lifetimes: &[Lifetime],
+) -> Subst {
+    let mut subst = type_args_subst(generics, args);
+    let lifetime_generics = generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+        .collect::<Vec<_>>();
+    let lifetimes = if lifetimes.is_empty() {
+        vec![Lifetime::default(); lifetime_generics.len()]
+    } else {
+        lifetimes.to_vec()
+    };
+    for (generic, lifetime) in lifetime_generics.into_iter().zip(lifetimes) {
+        subst.lifetimes.insert(
+            generic.name.clone(),
+            lifetime.name().map(str::to_string).unwrap_or_default(),
+        );
+    }
+    subst
+}
+
 fn type_args_subst(generics: &[GenericInfo], args: &[Ty]) -> Subst {
     let mut subst = Subst::default();
     for (generic, arg) in generics
@@ -5173,8 +5576,8 @@ fn type_args_subst(generics: &[GenericInfo], args: &[Ty]) -> Subst {
     subst
 }
 
-fn struct_args_subst(structure: &HirStruct, args: &[Ty]) -> Subst {
-    type_args_subst(&structure.generics, args)
+fn struct_args_subst(structure: &HirStruct, args: &[Ty], lifetimes: &[Lifetime]) -> Subst {
+    type_and_lifetime_args_subst(&structure.generics, args, lifetimes)
 }
 
 fn enum_id(ty: &Ty) -> EnumId {
