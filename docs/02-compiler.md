@@ -147,7 +147,9 @@ union-find-style table with occurs check.
   so `i - j <= 5` survives `i = i + 1; j = j + 1` and is intersected with
   zero-iteration exits. Difference facts are closed transitively (Floyd-Warshall
   over local pairs), so `i <= j` plus `j <= k` yields `i <= k` for three-local
-  loop invariants. Relational helper predicates use
+  loop invariants. A local whose value is exactly known can serve as a symbolic
+  offset during guard parsing: `offset = 5` plus three `<= offset` edges yields
+  `i - l <= 15` across four updated locals. Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

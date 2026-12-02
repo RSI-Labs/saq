@@ -1176,7 +1176,15 @@ fn loop_relation_holds(
     None
 }
 
-fn loop_linear_side(expr: &HirExpr) -> Option<(LocalId, i128)> {
+fn loop_offset_value(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<i128> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => Some(*value as i128),
+        HirExprKind::Local(slot) => state.and_then(|state| loop_int_value(state, *slot)),
+        _ => None,
+    }
+}
+
+fn loop_linear_side(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<(LocalId, i128)> {
     match &expr.kind {
         HirExprKind::Local(slot) => Some((*slot, 0)),
         HirExprKind::Binary {
@@ -1184,30 +1192,29 @@ fn loop_linear_side(expr: &HirExpr) -> Option<(LocalId, i128)> {
             lhs,
             rhs,
         } => {
-            if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
-                (&lhs.kind, &rhs.kind)
-            {
-                Some((*slot, *value as i128))
-            } else if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
-                (&lhs.kind, &rhs.kind)
-            {
-                Some((*slot, *value as i128))
-            } else {
-                None
+            if let HirExprKind::Local(slot) = &lhs.kind {
+                if let Some(offset) = loop_offset_value(rhs, state) {
+                    return Some((*slot, offset));
+                }
             }
+            if let HirExprKind::Local(slot) = &rhs.kind {
+                if let Some(offset) = loop_offset_value(lhs, state) {
+                    return Some((*slot, offset));
+                }
+            }
+            None
         }
         HirExprKind::Binary {
             op: BinaryOp::Sub,
             lhs,
             rhs,
         } => {
-            if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
-                (&lhs.kind, &rhs.kind)
-            {
-                Some((*slot, -(*value as i128)))
-            } else {
-                None
+            if let HirExprKind::Local(slot) = &lhs.kind {
+                if let Some(offset) = loop_offset_value(rhs, state) {
+                    return Some((*slot, -offset));
+                }
             }
+            None
         }
         _ => None,
     }
@@ -1216,40 +1223,26 @@ fn loop_linear_side(expr: &HirExpr) -> Option<(LocalId, i128)> {
 fn loop_difference_fact(
     lhs: &HirExpr,
     rhs: &HirExpr,
-    op: InferredCompareOp,
+    _op: InferredCompareOp,
+    state: Option<&LoopValueState>,
 ) -> Option<(LocalId, LocalId, i128)> {
     if let (Some((left, left_offset)), Some((right, right_offset))) =
-        (loop_linear_side(lhs), loop_linear_side(rhs))
+        (loop_linear_side(lhs, state), loop_linear_side(rhs, state))
     {
         return Some((left, right, right_offset.checked_sub(left_offset)?));
     }
-    if let (
-        HirExprKind::Binary {
-            op: BinaryOp::Sub,
-            lhs: left,
-            rhs: right,
-        },
-        HirExprKind::Int { value, .. },
-    ) = (&lhs.kind, &rhs.kind)
+    if let HirExprKind::Binary {
+        op: BinaryOp::Sub,
+        lhs: left,
+        rhs: right,
+    } = &lhs.kind
     {
         if let (HirExprKind::Local(left), HirExprKind::Local(right)) = (&left.kind, &right.kind) {
-            return Some((*left, *right, *value as i128));
+            if let Some(offset) = loop_offset_value(rhs, state) {
+                return Some((*left, *right, offset));
+            }
         }
     }
-    if let (
-        HirExprKind::Int { value, .. },
-        HirExprKind::Binary {
-            op: BinaryOp::Sub,
-            lhs: left,
-            rhs: right,
-        },
-    ) = (&lhs.kind, &rhs.kind)
-    {
-        if let (HirExprKind::Local(left), HirExprKind::Local(right)) = (&left.kind, &right.kind) {
-            return Some((*left, *right, *value as i128));
-        }
-    }
-    let _ = op;
     None
 }
 
@@ -1330,7 +1323,9 @@ fn loop_assume(condition: &HirExpr, truth: bool, state: &mut LoopValueState) {
                 } else {
                     negate_compare(relation)
                 };
-                if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, relation) {
+                if let Some((left, right, offset)) =
+                    loop_difference_fact(lhs, rhs, relation, Some(state))
+                {
                     loop_add_difference(state, left, relation, right, offset);
                 }
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
@@ -1392,7 +1387,9 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                     BinaryOp::Ge => InferredCompareOp::Ge,
                     _ => return None,
                 };
-                if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, relation) {
+                if let Some((left, right, offset)) =
+                    loop_difference_fact(lhs, rhs, relation, Some(state))
+                {
                     if let Some(value) = loop_difference_holds(state, left, relation, right, offset)
                     {
                         return Some(value);
@@ -2724,9 +2721,12 @@ impl<'a> BorrowChecker<'a> {
                             BinaryOp::Ge => InferredCompareOp::Ge,
                             _ => return None,
                         };
-                        loop_difference_fact(lhs, rhs, op).map(|(left, right, offset)| {
-                            CallerPredicate::CompareDifference(left, op, right, offset)
-                        })
+                        let symbolic_state = LoopValueState::from_symbolic(&self.symbolic);
+                        loop_difference_fact(lhs, rhs, op, Some(&symbolic_state)).map(
+                            |(left, right, offset)| {
+                                CallerPredicate::CompareDifference(left, op, right, offset)
+                            },
+                        )
                     }
                 }
                 _ => None,
@@ -2980,7 +2980,10 @@ impl<'a> BorrowChecker<'a> {
                         BinaryOp::Ge => InferredCompareOp::Ge,
                         _ => return None,
                     };
-                    if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, op) {
+                    let symbolic_state = LoopValueState::from_symbolic(&self.symbolic);
+                    if let Some((left, right, offset)) =
+                        loop_difference_fact(lhs, rhs, op, Some(&symbolic_state))
+                    {
                         if let Some(value) = self.symbolic.difference_holds(left, op, right, offset)
                         {
                             return Some(value);
