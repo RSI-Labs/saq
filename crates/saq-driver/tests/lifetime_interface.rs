@@ -1,6 +1,7 @@
 use saq_common::CompileOptions;
 use saq_driver::{compile_units, SourceUnit};
 use saq_semantic::interface::{check_cross_module_lifetimes, ModuleInterface};
+use saq_semantic::ty::Ty;
 use std::collections::BTreeMap;
 
 #[test]
@@ -53,6 +54,9 @@ fn main() -> i64 {
         .is_ok());
     assert!(library
         .check_call_lifetimes(&borrow, &[vec!["'a".into()]], &["'b".into()])
+        .is_err());
+    assert!(library
+        .check_call_lifetimes_with_types(&borrow, &[Ty::I64], &Ty::I64)
         .is_err());
     library.functions[borrow_index].return_from_params.clear();
     assert!(!library.verify_lifetime_contracts().is_empty());

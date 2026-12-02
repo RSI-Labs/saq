@@ -72,6 +72,8 @@ pub struct InterfaceFunction {
     pub return_lifetimes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_from_params: Vec<(String, Vec<usize>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub higher_ranked_params: Vec<(usize, usize)>,
     pub contract: bool,
 }
 
@@ -314,6 +316,26 @@ fn ty_lifetimes(ty: &Ty) -> Vec<String> {
     lifetimes.into_iter().collect()
 }
 
+fn ty_contains_reference(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::Slice(_) => true,
+        Ty::Struct(path) | Ty::Enum(path) => path.args.iter().any(ty_contains_reference),
+        Ty::Array(element, _)
+        | Ty::Ptr(element)
+        | Ty::Rc(element)
+        | Ty::Gc(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => ty_contains_reference(element),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            params.iter().any(ty_contains_reference) || ty_contains_reference(ret)
+        }
+        Ty::Assoc { base, args, .. } => {
+            ty_contains_reference(base) || args.iter().any(ty_contains_reference)
+        }
+        _ => false,
+    }
+}
+
 fn function_lifetime_params(generics: &[GenericInfo]) -> Vec<String> {
     generics
         .iter()
@@ -473,6 +495,17 @@ impl ModuleInterface {
                         .map(|param| ty_lifetimes(&param.ty))
                         .collect::<Vec<_>>(),
                 ),
+                higher_ranked_params: function
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, param)| match &param.ty {
+                        Ty::Fn { binders, .. } if !binders.is_empty() => {
+                            Some((index, binders.len()))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
                 contract: !function.contract.is_empty(),
             });
         }
@@ -776,7 +809,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 7,
+            abi_version: 8,
         }
     }
 
@@ -789,6 +822,7 @@ impl ModuleInterface {
                 .iter()
                 .cloned()
                 .chain(std::iter::once("'static".to_string()))
+                .chain(std::iter::once("_".to_string()))
                 .collect::<BTreeSet<_>>();
             let parameter_lifetimes = function
                 .param_lifetimes
@@ -845,6 +879,89 @@ impl ModuleInterface {
             }
         }
         errors
+    }
+
+    /// Validate a call using the actual argument/result types, including
+    /// elided lifetimes and higher-ranked callback binders.
+    pub fn check_call_lifetimes_with_types(
+        &self,
+        function: &InterfaceFunction,
+        argument_types: &[Ty],
+        result_type: &Ty,
+    ) -> Result<(), String> {
+        let result_lifetimes = ty_lifetimes(result_type);
+        for lifetime in &function.return_lifetimes {
+            let Some((_, sources)) = function
+                .return_from_params
+                .iter()
+                .find(|(formal, _)| formal == lifetime)
+            else {
+                return Err(format!(
+                    "callee return lifetime `{lifetime}` has no source entry"
+                ));
+            };
+            if sources.is_empty() {
+                return Err(format!(
+                    "callee return lifetime `{lifetime}` is not tied to a parameter"
+                ));
+            }
+            for source in sources {
+                let Some(argument) = argument_types.get(*source) else {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` refers to missing argument {source}"
+                    ));
+                };
+                let actual = ty_lifetimes(argument);
+                if actual.is_empty() || actual.iter().any(|value| value == "_") {
+                    if !ty_contains_reference(argument) {
+                        return Err(format!(
+                            "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
+                        ));
+                    }
+                    continue;
+                }
+                if !actual.iter().any(|value| {
+                    value == lifetime
+                        || value == "'static"
+                        || value == "_"
+                        || lifetime_outlives(&function.lifetime_bounds, value, lifetime)
+                }) {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` is not carried by argument {source}"
+                    ));
+                }
+            }
+            if !result_lifetimes.is_empty()
+                && !result_lifetimes.iter().any(|value| {
+                    value == lifetime
+                        || value == "_"
+                        || value == "'static"
+                        || lifetime_outlives(&function.lifetime_bounds, value, lifetime)
+                })
+            {
+                return Err(format!(
+                    "callee result does not expose return lifetime `{lifetime}`"
+                ));
+            }
+        }
+        for (index, expected) in &function.higher_ranked_params {
+            let Some(argument) = argument_types.get(*index) else {
+                return Err(format!(
+                    "higher-ranked parameter {index} refers to a missing argument"
+                ));
+            };
+            let actual = match argument {
+                Ty::Fn { binders, .. } => binders.len(),
+                Ty::Closure { .. } => *expected,
+                _ => 0,
+            };
+            if actual != *expected {
+                return Err(format!(
+                    "higher-ranked parameter {index} expects {expected} binder(s), found {actual}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Validate one cross-module call against this callee's stable lifetime
@@ -1008,11 +1125,10 @@ fn walk_lifetime_expr(
                         {
                             let arguments = args
                                 .iter()
-                                .map(|argument| ty_lifetimes(&argument.ty))
+                                .map(|argument| argument.ty.clone())
                                 .collect::<Vec<_>>();
-                            let result = ty_lifetimes(&expr.ty);
-                            if let Err(message) =
-                                interface.check_call_lifetimes(signature, &arguments, &result)
+                            if let Err(message) = interface
+                                .check_call_lifetimes_with_types(signature, &arguments, &expr.ty)
                             {
                                 let mut diagnostic = Diagnostic::error(
                                     "B126",

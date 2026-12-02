@@ -582,6 +582,79 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_elided_and_higher_ranked_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "lifetimeelided"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.elided;
+export fn borrow<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+export fn identity_hr<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+export fn apply_hr(callback: for<'a> fn(&'a i64) -> &'a i64, value: &i64) -> i64 effect pure {
+    return *callback(value);
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.elided;
+fn use_it(value: &i64) -> i64 {
+    let reference = lib.elided.borrow(value);
+    let higher = lib.elided.apply_hr(lib.elided.identity_hr, value);
+    return *reference + higher;
+}
+export fn main() -> i64 {
+    let value: i64 = 21;
+    print(use_it(&value));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("lifetimeelided");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_elided.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let borrow = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "borrow")
+        .expect("borrow interface");
+    assert_eq!(borrow["return_lifetimes"], serde_json::json!(["'a"]));
+    assert_eq!(
+        borrow["return_from_params"],
+        serde_json::json!([["'a", [0]]])
+    );
+    let apply_hr = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "apply_hr")
+        .expect("apply_hr interface");
+    assert_eq!(
+        apply_hr["higher_ranked_params"],
+        serde_json::json!([[0, 1]])
+    );
+}
+
+#[test]
 fn cross_module_const_gat_parameters() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -637,7 +710,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(7)
+        Some(8)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -714,7 +787,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(7)
+        Some(8)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1062,7 +1135,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(7)
+        Some(8)
     );
 }
 
