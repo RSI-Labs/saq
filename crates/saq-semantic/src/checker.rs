@@ -39,6 +39,10 @@ pub fn check_program(ctx: &mut ProgramContext, options: &CompileOptions) {
     // Ownership and borrow checking.
     let borrow_diagnostics = crate::borrow::check_program(&ctx.hir);
     ctx.diagnostics.extend(borrow_diagnostics);
+
+    // Static contract verification (requires/ensures/loop-exit invariants).
+    let contract_diagnostics = crate::borrow::check_contracts(&ctx.hir, options);
+    ctx.diagnostics.extend(contract_diagnostics);
 }
 
 #[derive(Clone, Debug)]

@@ -283,6 +283,15 @@ lifetimes that are not tied to a matching parameter (`B014`).
   reference. A synthetic `__invariant` function is generated and called by the
   backend at construction and after field assignment.
 - Contract mode `off` suppresses runtime checks in codegen.
+- Contract mode `static` runs a small abstract interpreter after borrow
+  analysis. It binds call arguments to callee formals and proves non-constant
+  `requires` (`T124` when a call site cannot establish them), checks every
+  return path against `ensures` with `result`/`old` bindings (`T125` when a
+  postcondition is not proved), and reuses the loop fixed-point solver for
+  loop-exit invariants. Facts include boolean values, integer equalities,
+  interval bounds, and local-local relations. This is intentionally lighter
+  than an SMT solver; unsupported contract expressions are rejected in static
+  mode rather than assumed.
 
 ## Smart pointers and tracing GC
 

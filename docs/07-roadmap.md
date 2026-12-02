@@ -74,7 +74,9 @@ policy, not the local resolution/download/vendor path.
 - Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
   runtime port, x86-64 MSVC ABI lowering and Zig/MinGW PE cross-link are
   implemented and tested).
-- Formal contract verification beyond constant folding/runtime checks.
+- Full SMT/theorem-prover contract verification beyond the built-in static
+  abstract interpreter (nonlinear arithmetic, quantified invariants, heap
+  predicates).
 - Cross-compiler-version binary sharing outside the stable interface boundary.
 
 ## Roadmap

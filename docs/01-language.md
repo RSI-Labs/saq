@@ -511,8 +511,11 @@ fn increment(value: &mut i64) -> i64
 
 - `requires` runs at entry; `ensures` runs before every return.
 - `result` is the return value; `old(expr)` snapshots at entry.
-- Contract mode: `runtime` (default), `off` via `--contracts off`, or `static`
-  (constant checks only; no theorem prover).
+- Contract mode: `runtime` (default), `off` via `--contracts off`, or `static`.
+  Static mode uses a lightweight abstract-interpretation verifier: it checks
+  call-site `requires`, each return against `ensures`, and loop-exit invariants
+  using numeric/bool path facts and the same fixed-point solver as borrow
+  analysis. It is not a general SMT/theorem-prover integration.
 - Struct invariants run at construction and after field assignment.
 
 ## Async and closures

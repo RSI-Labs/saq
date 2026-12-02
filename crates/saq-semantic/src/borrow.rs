@@ -21,6 +21,10 @@ use crate::hir::*;
 use crate::ty::Ty;
 use saq_ast::{BinaryOp, UnaryOp};
 use saq_common::{Diagnostic, Span};
+
+mod contracts;
+
+pub(crate) use contracts::check_program as check_contracts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 pub fn check_program(program: &HirProgram) -> Vec<Diagnostic> {
@@ -591,6 +595,10 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
     let bool_value = loop_eval_bool(value, state);
     let int_value = loop_eval_int(value, state);
     let int_bounds = loop_eval_int_bounds(value, state);
+    let copied_ints = match &value.kind {
+        HirExprKind::Local(source) => state.ints.get(source).cloned(),
+        _ => None,
+    };
     let mut derived = Vec::new();
     match &value.kind {
         HirExprKind::Binary { op, lhs, rhs } => {
@@ -677,6 +685,11 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
                 .insert(slot, vec![(InferredCompareOp::Le, upper)]);
         }
     }
+    if let Some(facts) = copied_ints {
+        for (op, value) in facts {
+            loop_add_int_fact(state, slot, op, value);
+        }
+    }
     for relation in derived {
         loop_add_relation(state, relation.0, relation.1, relation.2);
     }
@@ -749,10 +762,103 @@ fn loop_int_compare(
     op: InferredCompareOp,
     value: i128,
 ) -> Option<bool> {
-    state
-        .ints
-        .get(&slot)
-        .and_then(|facts| int_facts_compare(facts, op, value))
+    let facts = state.ints.get(&slot)?;
+    if facts
+        .iter()
+        .any(|(fact, candidate)| *fact == op && *candidate == value)
+    {
+        return Some(true);
+    }
+    if facts
+        .iter()
+        .any(|(fact, candidate)| *fact == negate_compare(op) && *candidate == value)
+    {
+        return Some(false);
+    }
+    int_facts_compare(facts, op, value)
+}
+
+fn loop_bounds_compare(
+    op: InferredCompareOp,
+    left: (Option<i128>, Option<i128>),
+    right: (Option<i128>, Option<i128>),
+) -> Option<bool> {
+    use InferredCompareOp::*;
+    let (left_lower, left_upper) = left;
+    let (right_lower, right_upper) = right;
+    match op {
+        Eq => {
+            if let (Some(left), Some(right)) = (left_lower, right_lower) {
+                if left == right && left_upper == Some(left) && right_upper == Some(right) {
+                    return Some(true);
+                }
+            }
+            if left_upper.is_some_and(|upper| right_lower.is_some_and(|lower| upper < lower))
+                || right_upper.is_some_and(|upper| left_lower.is_some_and(|lower| upper < lower))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Ne => {
+            if left_upper.is_some_and(|upper| right_lower.is_some_and(|lower| upper < lower))
+                || right_upper.is_some_and(|upper| left_lower.is_some_and(|lower| upper < lower))
+            {
+                Some(true)
+            } else if let (Some(left), Some(right)) = (left_lower, right_lower) {
+                if left == right && left_upper == Some(left) && right_upper == Some(right) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Lt => {
+            if left_upper.is_some_and(|upper| right_lower.is_some_and(|lower| upper < lower)) {
+                Some(true)
+            } else if left_lower
+                .is_some_and(|lower| right_upper.is_some_and(|upper| lower >= upper))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Le => {
+            if left_upper.is_some_and(|upper| right_lower.is_some_and(|lower| upper <= lower)) {
+                Some(true)
+            } else if left_lower.is_some_and(|lower| right_upper.is_some_and(|upper| lower > upper))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Gt => {
+            if left_lower.is_some_and(|lower| right_upper.is_some_and(|upper| lower > upper)) {
+                Some(true)
+            } else if left_upper
+                .is_some_and(|upper| right_lower.is_some_and(|lower| upper <= lower))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Ge => {
+            if left_lower.is_some_and(|lower| right_upper.is_some_and(|upper| lower >= upper)) {
+                Some(true)
+            } else if left_upper.is_some_and(|upper| right_lower.is_some_and(|lower| upper < lower))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn loop_eval_int_bounds(expr: &HirExpr, state: &LoopValueState) -> (Option<i128>, Option<i128>) {
@@ -973,7 +1079,14 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                     (&lhs.kind, &rhs.kind)
                 {
-                    return loop_relation_holds(state, *left, relation, *right);
+                    if let Some(value) = loop_relation_holds(state, *left, relation, *right) {
+                        return Some(value);
+                    }
+                    return loop_bounds_compare(
+                        relation,
+                        loop_eval_int_bounds(lhs, state),
+                        loop_eval_int_bounds(rhs, state),
+                    );
                 }
                 if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
                     (&lhs.kind, &rhs.kind)
@@ -1079,6 +1192,63 @@ fn loop_dedup(states: Vec<LoopValueState>) -> Vec<LoopValueState> {
         }
     }
     result
+}
+
+fn solve_loop_facts(
+    entry: &SymbolicFacts,
+    condition: &HirExpr,
+    body: &HirBlock,
+) -> Option<SymbolicFacts> {
+    let mut heads = vec![LoopValueState::from_symbolic(entry)];
+    let mut exits = Vec::new();
+    for _ in 0..64 {
+        let current = std::mem::take(&mut heads);
+        if current.is_empty() {
+            break;
+        }
+        let current_for_compare = current.clone();
+        let mut next = Vec::new();
+        for state in current {
+            match loop_eval_bool(condition, &state) {
+                Some(false) => {
+                    let mut exit = state;
+                    loop_assume(condition, false, &mut exit);
+                    exits.push(exit);
+                }
+                Some(true) => {
+                    let mut body_state = state;
+                    loop_assume(condition, true, &mut body_state);
+                    let flow = loop_eval_block(body, vec![body_state]);
+                    next.extend(flow.normal);
+                    exits.extend(flow.breaks);
+                }
+                None => {
+                    let mut exit = state.clone();
+                    loop_assume(condition, false, &mut exit);
+                    exits.push(exit);
+                    let mut body_state = state;
+                    loop_assume(condition, true, &mut body_state);
+                    let flow = loop_eval_block(body, vec![body_state]);
+                    next.extend(flow.normal);
+                    exits.extend(flow.breaks);
+                }
+            }
+        }
+        next = loop_dedup(next);
+        if next.is_empty() {
+            break;
+        }
+        if next == current_for_compare {
+            break;
+        }
+        heads = next;
+    }
+    let first = exits.first()?;
+    let mut result = first.clone();
+    for state in exits.iter().skip(1) {
+        result = loop_intersect(&result, state);
+    }
+    Some(result.to_symbolic())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2135,56 +2305,7 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn solve_loop_values(&self, condition: &HirExpr, body: &HirBlock) -> Option<SymbolicFacts> {
-        let mut heads = vec![LoopValueState::from_symbolic(&self.symbolic)];
-        let mut exits = Vec::new();
-        for _ in 0..64 {
-            let current = std::mem::take(&mut heads);
-            if current.is_empty() {
-                break;
-            }
-            let current_for_compare = current.clone();
-            let mut next = Vec::new();
-            for state in current {
-                match loop_eval_bool(condition, &state) {
-                    Some(false) => {
-                        let mut exit = state;
-                        loop_assume(condition, false, &mut exit);
-                        exits.push(exit);
-                    }
-                    Some(true) => {
-                        let mut body_state = state;
-                        loop_assume(condition, true, &mut body_state);
-                        let flow = loop_eval_block(body, vec![body_state]);
-                        next.extend(flow.normal);
-                        exits.extend(flow.breaks);
-                    }
-                    None => {
-                        let mut exit = state.clone();
-                        loop_assume(condition, false, &mut exit);
-                        exits.push(exit);
-                        let mut body_state = state;
-                        loop_assume(condition, true, &mut body_state);
-                        let flow = loop_eval_block(body, vec![body_state]);
-                        next.extend(flow.normal);
-                        exits.extend(flow.breaks);
-                    }
-                }
-            }
-            next = loop_dedup(next);
-            if next.is_empty() {
-                break;
-            }
-            if next == current_for_compare {
-                break;
-            }
-            heads = next;
-        }
-        let first = exits.first()?;
-        let mut result = first.clone();
-        for state in exits.iter().skip(1) {
-            result = loop_intersect(&result, state);
-        }
-        Some(result.to_symbolic())
+        solve_loop_facts(&self.symbolic, condition, body)
     }
 
     fn facts_assuming(
