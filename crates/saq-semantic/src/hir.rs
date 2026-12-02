@@ -715,6 +715,14 @@ pub enum Intrinsic {
     YieldNow,
     AllocBalance,
     TaskPoll,
+    RcNew,
+    RcClone,
+    RcGet,
+    RcCount,
+    GcNew,
+    GcGet,
+    GcCollect,
+    GcLive,
 }
 
 impl Intrinsic {
@@ -733,6 +741,10 @@ impl Intrinsic {
             Intrinsic::YieldNow => &[],
             Intrinsic::AllocBalance => &[],
             Intrinsic::TaskPoll => &[],
+            Intrinsic::RcNew | Intrinsic::RcClone | Intrinsic::GcNew | Intrinsic::GcCollect => {
+                &["alloc"]
+            }
+            Intrinsic::RcGet | Intrinsic::RcCount | Intrinsic::GcGet | Intrinsic::GcLive => &[],
         }
     }
 }

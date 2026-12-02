@@ -62,6 +62,7 @@ struct Backend<'a> {
     pending_erased: Vec<(HirFunction, String)>,
     dictionary_map: HashMap<String, String>,
     closure_drop_map: HashMap<String, String>,
+    smart_drop_map: HashMap<String, String>,
     drop_functions: String,
     drop_counter: usize,
     errors: Vec<Diagnostic>,
@@ -94,6 +95,7 @@ impl<'a> Backend<'a> {
             pending_erased: Vec::new(),
             dictionary_map: HashMap::new(),
             closure_drop_map: HashMap::new(),
+            smart_drop_map: HashMap::new(),
             drop_functions: String::new(),
             drop_counter: 0,
             errors: Vec::new(),
@@ -212,6 +214,16 @@ impl<'a> Backend<'a> {
             ),
             ("saq_str_clone", "declare ptr @saq_str_clone(ptr, i64)"),
             ("saq_str_free", "declare void @saq_str_free(ptr)"),
+            ("saq_rc_new", "declare ptr @saq_rc_new(i64, ptr, ptr)"),
+            ("saq_rc_retain", "declare ptr @saq_rc_retain(ptr)"),
+            ("saq_rc_count", "declare i64 @saq_rc_count(ptr)"),
+            ("saq_rc_release", "declare void @saq_rc_release(ptr)"),
+            ("saq_gc_new", "declare ptr @saq_gc_new(i64, ptr, ptr)"),
+            ("saq_gc_root", "declare void @saq_gc_root(ptr)"),
+            ("saq_gc_mark", "declare i64 @saq_gc_mark()"),
+            ("saq_gc_unroot_to", "declare void @saq_gc_unroot_to(i64)"),
+            ("saq_gc_collect", "declare i64 @saq_gc_collect()"),
+            ("saq_gc_live", "declare i64 @saq_gc_live()"),
             (
                 "llvm.memcpy",
                 "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
@@ -692,6 +704,34 @@ impl<'a> Backend<'a> {
         }
     }
 
+    fn ensure_smart_drop(&mut self, ty: &Ty, subst: &Subst) -> Result<String, String> {
+        let substituted = ty.substitute(subst);
+        if !ty_needs_drop(self.program, &substituted, &Subst::default()) {
+            return Ok("null".into());
+        }
+        let key = substituted.to_string();
+        if let Some(symbol) = self.smart_drop_map.get(&key) {
+            return Ok(symbol.clone());
+        }
+        let symbol = format!("saq_smart_drop_{}", self.drop_counter);
+        self.drop_counter += 1;
+        let mut generator = DropGen::new(
+            self.program,
+            subst.clone(),
+            format!("smart_drop_{}", self.drop_counter),
+        );
+        generator.emit(&substituted, "%value")?;
+        let mut out = String::new();
+        let _ = writeln!(out, "define internal void @{symbol}(ptr %value) {{");
+        let _ = writeln!(out, "entry:");
+        out.push_str(&generator.out);
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}");
+        self.drop_functions.push_str(&out);
+        self.smart_drop_map.insert(key, symbol.clone());
+        Ok(symbol)
+    }
+
     fn ensure_closure_drop(&mut self, captures: &[Ty]) -> Result<String, String> {
         let key = captures
             .iter()
@@ -1004,7 +1044,7 @@ impl Value {
 
 fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
     match ty.substitute(subst) {
-        Ty::String | Ty::Task(_) | Ty::Closure { .. } => true,
+        Ty::String | Ty::Task(_) | Ty::Closure { .. } | Ty::Rc(_) | Ty::Gc(_) => true,
         Ty::Struct(path) => program
             .structs
             .get(&format!("{}::{}", path.module, path.name))
@@ -1032,6 +1072,10 @@ fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
         }
         _ => false,
     }
+}
+
+fn ty_contains_gc(ty: &Ty, subst: &Subst) -> bool {
+    matches!(ty.substitute(subst), Ty::Gc(_))
 }
 
 struct DropGen<'a> {
@@ -1078,6 +1122,14 @@ impl<'a> DropGen<'a> {
                 let value = self.temp();
                 self.line(&format!("{value} = load ptr, ptr {addr}"));
                 self.conditional_free(&value, addr, "saq_str_free");
+            }
+            Ty::Rc(_) => {
+                let value = self.temp();
+                self.line(&format!("{value} = load ptr, ptr {addr}"));
+                self.conditional_free(&value, addr, "saq_rc_release");
+            }
+            Ty::Gc(_) => {
+                self.line(&format!("store ptr null, ptr {addr}"));
             }
             Ty::Task(_) => {
                 let value = self.temp();
@@ -1734,6 +1786,8 @@ struct FunctionGen<'a, 'b> {
     async_frame_ptr: String,
     await_labels: BTreeMap<usize, String>,
     await_counter: usize,
+    gc_mark: Option<String>,
+    gc_rooted_slots: BTreeSet<LocalId>,
 }
 
 impl<'a, 'b> FunctionGen<'a, 'b> {
@@ -1787,6 +1841,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             async_frame_ptr: "%frame".into(),
             await_labels: BTreeMap::new(),
             await_counter: 0,
+            gc_mark: None,
+            gc_rooted_slots: BTreeSet::new(),
         }
     }
 
@@ -1842,6 +1898,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             params.join(", ")
         );
         let _ = writeln!(out, "entry:");
+        let gc_mark = self.temp();
+        let _ = writeln!(self.entry_allocas, "  {gc_mark} = call i64 @saq_gc_mark()");
+        self.gc_mark = Some(gc_mark);
         // Allocate parameter and closure-capture locals.
         if self.function.is_closure {
             let env_ty = layout::closure_env_ty(
@@ -1869,7 +1928,11 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     self.entry_allocas,
                     "  store {llvm_ty} %ec{index}, ptr {slot}"
                 );
-                self.locals.insert(capture.slot, slot);
+                self.locals.insert(capture.slot, slot.clone());
+                if ty_contains_gc(&capture.ty, &subst) {
+                    self.gc_rooted_slots.insert(capture.slot);
+                    let _ = writeln!(self.entry_allocas, "  call void @saq_gc_root(ptr {slot})");
+                }
             }
         }
         for param in self.function.params.clone() {
@@ -1880,7 +1943,11 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 "  store {llvm_ty} %a{}, ptr {slot}",
                 param.slot
             );
-            self.locals.insert(param.slot, slot);
+            self.locals.insert(param.slot, slot.clone());
+            if ty_contains_gc(&param.ty, &subst) {
+                self.gc_rooted_slots.insert(param.slot);
+                let _ = writeln!(self.entry_allocas, "  call void @saq_gc_root(ptr {slot})");
+            }
         }
         if !matches!(self.function.ret, Ty::Void) {
             let slot = self.alloca(&ret_ty);
@@ -1960,6 +2027,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.call_panic_runtime("saq_contract_fail", &message)?;
                 self.label(&ok);
             }
+        }
+        if let Some(mark) = self.gc_mark.clone() {
+            self.emit(&format!("call void @saq_gc_unroot_to(i64 {mark})"));
         }
         self.drop_all_locals()?;
         if let Some(ret_slot) = &self.ret_slot {
@@ -2531,6 +2601,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 if let Some(init) = init {
                     let value = self.gen_expr(init)?;
                     self.emit(&format!("store {llvm_ty} {}, ptr {addr}", value.repr));
+                }
+                if ty_contains_gc(ty, &self.subst) && self.gc_rooted_slots.insert(*slot) {
+                    self.emit(&format!("call void @saq_gc_root(ptr {addr})"));
                 }
                 Ok(())
             }
@@ -5161,6 +5234,81 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.emit(&format!("{task} = load ptr, ptr {}", reference.repr));
                 self.emit(&format!("call void @saq_task_cancel(ptr {task})"));
                 Ok(Value::void())
+            }
+            Intrinsic::RcNew | Intrinsic::GcNew => {
+                let value = self.gen_expr(&args[0])?;
+                let inner = match result_ty {
+                    Ty::Rc(inner) | Ty::Gc(inner) => (**inner).clone(),
+                    _ => return Err("smart pointer result type mismatch".into()),
+                };
+                let llvm_ty = layout::llvm_ty(self.backend.program, &inner, &self.subst)?;
+                let slot = self.alloca(&llvm_ty);
+                self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
+                let size = layout::layout(self.backend.program, &inner, &self.subst, 0)?.size;
+                let drop = self.backend.ensure_smart_drop(&inner, &self.subst)?;
+                let drop_ref = if drop == "null" {
+                    "null".to_string()
+                } else {
+                    format!("@{drop}")
+                };
+                let result = self.temp();
+                let function = if intrinsic == Intrinsic::RcNew {
+                    "saq_rc_new"
+                } else {
+                    "saq_gc_new"
+                };
+                self.emit(&format!(
+                    "{result} = call ptr @{function}(i64 {size}, ptr {drop_ref}, ptr {slot})"
+                ));
+                if ty_needs_drop(self.backend.program, &inner, &self.subst) {
+                    self.emit(&format!("store {llvm_ty} zeroinitializer, ptr {slot}"));
+                }
+                Ok(Value {
+                    repr: result,
+                    ty: result_ty.clone(),
+                })
+            }
+            Intrinsic::RcClone | Intrinsic::RcGet | Intrinsic::RcCount | Intrinsic::GcGet => {
+                let reference = self.gen_expr(&args[0])?;
+                let payload = self.temp();
+                self.emit(&format!("{payload} = load ptr, ptr {}", reference.repr));
+                match intrinsic {
+                    Intrinsic::RcClone => {
+                        let result = self.temp();
+                        self.emit(&format!(
+                            "{result} = call ptr @saq_rc_retain(ptr {payload})"
+                        ));
+                        Ok(Value {
+                            repr: result,
+                            ty: result_ty.clone(),
+                        })
+                    }
+                    Intrinsic::RcCount => {
+                        let result = self.temp();
+                        self.emit(&format!("{result} = call i64 @saq_rc_count(ptr {payload})"));
+                        Ok(Value {
+                            repr: result,
+                            ty: Ty::I64,
+                        })
+                    }
+                    _ => Ok(Value {
+                        repr: payload,
+                        ty: result_ty.clone(),
+                    }),
+                }
+            }
+            Intrinsic::GcCollect | Intrinsic::GcLive => {
+                let result = self.temp();
+                let function = if intrinsic == Intrinsic::GcCollect {
+                    "saq_gc_collect"
+                } else {
+                    "saq_gc_live"
+                };
+                self.emit(&format!("{result} = call i64 @{function}()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
             }
             Intrinsic::Min | Intrinsic::Max => {
                 let left = self.gen_expr(&args[0])?;

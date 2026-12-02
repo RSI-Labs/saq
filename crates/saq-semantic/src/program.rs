@@ -1428,6 +1428,22 @@ impl ProgramContext {
                     }
                     return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
                 }
+                if path.segments.len() == 1 && matches!(path.last(), "Rc" | "Gc") {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::error(
+                            "S056",
+                            format!("`{}` expects exactly one type argument", path.last()),
+                        )
+                        .at(path.span));
+                    }
+                    let inner =
+                        self.resolve_type(module, &args[0], generics, self_ty, depth + 1)?;
+                    return Ok(if path.last() == "Rc" {
+                        Ty::Rc(Box::new(inner))
+                    } else {
+                        Ty::Gc(Box::new(inner))
+                    });
+                }
                 if path.segments.len() == 1 {
                     let name = path.last();
                     if name == "Self" {

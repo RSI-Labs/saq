@@ -46,7 +46,9 @@ pub fn layout(
         Ty::I16 | Ty::U16 => Layout::new(2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 | Ty::Char => Layout::new(4, 4),
         Ty::I64 | Ty::U64 | Ty::Usize | Ty::F64 => Layout::new(8, 8),
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::Fn { .. } | Ty::Task(_) => Layout::new(8, 8),
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::Rc(_) | Ty::Gc(_) | Ty::Fn { .. } | Ty::Task(_) => {
+            Layout::new(8, 8)
+        }
         Ty::String | Ty::Slice(_) | Ty::Closure { .. } | Ty::Dyn(_) => Layout::new(16, 8),
         Ty::Void | Ty::Never => Layout::new(0, 1),
         Ty::Array(element, size) => {
@@ -178,7 +180,9 @@ pub fn llvm_ty(program: &HirProgram, ty: &Ty, subst: &Subst) -> Result<String, S
         Ty::I64 | Ty::U64 | Ty::Usize => "i64".into(),
         Ty::F64 => "double".into(),
         Ty::Void | Ty::Never => "void".into(),
-        Ty::Ref { .. } | Ty::Ptr(_) | Ty::Fn { .. } | Ty::Task(_) => "ptr".into(),
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::Rc(_) | Ty::Gc(_) | Ty::Fn { .. } | Ty::Task(_) => {
+            "ptr".into()
+        }
         Ty::String | Ty::Slice(_) => "{ ptr, i64 }".into(),
         Ty::Closure { .. } | Ty::Dyn(_) => "{ ptr, ptr }".into(),
         Ty::Array(element, size) => {

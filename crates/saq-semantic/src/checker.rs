@@ -3109,6 +3109,14 @@ impl<'a> FunctionChecker<'a> {
             "yield_now" => Intrinsic::YieldNow,
             "alloc_balance" => Intrinsic::AllocBalance,
             "task_poll" => Intrinsic::TaskPoll,
+            "rc_new" => Intrinsic::RcNew,
+            "rc_clone" => Intrinsic::RcClone,
+            "rc_get" => Intrinsic::RcGet,
+            "rc_count" => Intrinsic::RcCount,
+            "gc_new" => Intrinsic::GcNew,
+            "gc_get" => Intrinsic::GcGet,
+            "gc_collect" => Intrinsic::GcCollect,
+            "gc_live" => Intrinsic::GcLive,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -3365,6 +3373,98 @@ impl<'a> FunctionChecker<'a> {
                     HirExprKind::Call {
                         target: CallTarget::Intrinsic(Intrinsic::TaskPoll),
                         args: vec![value],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::RcNew | Intrinsic::GcNew => {
+                if args.len() != 1 || type_args.len() > 1 {
+                    self.error(
+                        "T128",
+                        "`rc_new`/`gc_new` expects one value and at most one type argument",
+                        span,
+                    );
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                }
+                let explicit = type_args.first().map(|ty| self.resolve_type_ast(ty));
+                let value = if let Some(expected) = &explicit {
+                    self.check_expr(&args[0], Some(expected))
+                } else {
+                    self.check_expr(&args[0], None)
+                };
+                let inner = explicit.unwrap_or_else(|| self.resolve_ty(&value.ty));
+                let ty = if intrinsic == Intrinsic::RcNew {
+                    Ty::Rc(Box::new(inner))
+                } else {
+                    Ty::Gc(Box::new(inner))
+                };
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            Intrinsic::RcClone | Intrinsic::RcGet | Intrinsic::RcCount | Intrinsic::GcGet => {
+                if args.len() != 1 || type_args.len() > 1 {
+                    self.error(
+                        "T128",
+                        "smart-pointer intrinsic expects one smart-pointer reference",
+                        span,
+                    );
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                }
+                let value = self.check_expr(&args[0], None);
+                let value_ty = self.resolve_ty(&value.ty);
+                let inner_ty = match &value_ty {
+                    Ty::Ref { inner, .. } => match inner.as_ref() {
+                        Ty::Rc(inner) if intrinsic != Intrinsic::GcGet => Some((**inner).clone()),
+                        Ty::Gc(inner) if intrinsic == Intrinsic::GcGet => Some((**inner).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(inner) = inner_ty else {
+                    self.error(
+                        "T128",
+                        "smart-pointer intrinsic expects a matching `&Rc<T>` or `&Gc<T>`",
+                        span,
+                    );
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                };
+                let explicit = type_args.first().map(|ty| self.resolve_type_ast(ty));
+                if let Some(expected) = &explicit {
+                    self.unify(&inner, expected, span);
+                }
+                let result = match intrinsic {
+                    Intrinsic::RcClone => Ty::Rc(Box::new(inner)),
+                    Intrinsic::RcGet | Intrinsic::GcGet => Ty::Ref {
+                        mutable: false,
+                        lifetime: crate::ty::Lifetime::default(),
+                        inner: Box::new(inner),
+                    },
+                    _ => Ty::I64,
+                };
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    result,
+                    span,
+                ));
+            }
+            Intrinsic::GcCollect | Intrinsic::GcLive => {
+                if !args.is_empty() {
+                    self.error("T128", "GC intrinsic takes no arguments", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: Vec::new(),
                     },
                     Ty::I64,
                     span,

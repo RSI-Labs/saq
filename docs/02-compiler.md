@@ -164,6 +164,22 @@ lifetimes that are not tied to a matching parameter (`B014`).
   backend at construction and after field assignment.
 - Contract mode `off` suppresses runtime checks in codegen.
 
+## Smart pointers and tracing GC
+
+- `Rc<T>`/`Gc<T>` are compiler-built-in types lowered to `ptr`.
+- `rc_new` stores the payload after an `SaqRcHeader { strong, drop_fn }`.
+  `rc_clone` increments the strong count; drop glue calls `saq_rc_release`, which
+  invokes the generated payload drop function at zero and frees the block.
+- `gc_new` stores a payload after an `SaqGcHeader { next, size, drop_fn, marked }`.
+  `gc_collect()` marks objects reachable from registered root slots, scans payload
+  words conservatively for nested `Gc` pointers, then drops/frees unmarked objects.
+- In synchronous functions the backend emits `saq_gc_mark()` on entry,
+  `saq_gc_root(&local_slot)` for direct `Gc<T>` parameters/locals, and
+  `saq_gc_unroot_to(mark)` at the single exit block. Async frames and deeply
+  nested aggregate roots remain a conservative limitation.
+- `rc_count`, `rc_get`, `gc_get`, `gc_live` expose counts/borrowed payloads;
+  `rc_new`/`gc_new` transfer ownership of the value into the runtime container.
+
 ## Drop glue
 
 The backend emits deterministic drops for owned values:

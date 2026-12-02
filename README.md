@@ -17,12 +17,12 @@ cargo build --workspace
 | 领域 | 实现 |
 |---|---|
 | 模块 | `module a.b;`、显式 `import`、`as` 别名、跨模块类型/函数/trait/常量、循环导入检测 |
-| 类型 | `bool`、`i8..i64`、`u8..u64`、`usize`、`f32/f64`、`char`、`string`、`void`、数组、切片、引用、原始指针、函数类型、泛型、`dyn Trait` |
+| 类型 | `bool`、`i8..i64`、`u8..u64`、`usize`、`f32/f64`、`char`、`string`、`void`、数组、切片、引用、原始指针、函数类型、泛型、`dyn Trait`、`Rc<T>`、`Gc<T>` |
 | 数据结构 | struct、tagged-union enum（unit/tuple/struct payload）、const、type alias、struct invariant |
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、supertrait upcasting、concrete-over-blanket specialization、trait bounds、supertrait 继承、associated types/associated-type bounds、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
-| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` tracing GC、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
@@ -181,8 +181,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 48 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
-- 84 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
+- 50 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 87 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
@@ -197,8 +197,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 102 passed, 1 ignored
-./target/debug/saq test .                    # 48 passed
+cargo test --workspace -- --test-threads=1   # 103 passed, 1 ignored
+./target/debug/saq test .                    # 50 passed
 ```
 
 ## 7. 目录
@@ -233,7 +233,7 @@ draft/                  原始设计稿
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承、generic bound 上的 `T.Item` projection、concrete-over-blanket specialization，以及 supertrait trait-object upcasting；通用 specialization coherence 和更复杂的 projection 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
-- `string`、closure env、Task handle 和 struct/enum/array 聚合值支持确定性 drop glue；没有 tracing GC/智能指针，`alloc/free` 仍是显式 raw 内存 API。
+- `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用带保守 root slot 的 mark-sweep tracing GC。同步函数中的直接 `Gc<T>` locals/params 由编译器自动 root，async frame/深层聚合中的自动 root 仍有限；`alloc/free` 仍是显式 raw 内存 API。
 
 详细路线见 [`docs/07-roadmap.md`](docs/07-roadmap.md)。
 

@@ -1,0 +1,22 @@
+// expect: 42
+// expect: 1
+// expect: 2
+// expect: 0
+module test.rc_smart_pointer;
+
+fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let handle: Rc<i64> = rc_new(42i64);
+        print(*rc_get(&handle));
+        print("\n");
+        print(rc_count(&handle));
+        print("\n");
+        let clone: Rc<i64> = rc_clone(&handle);
+        print(rc_count(&clone));
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

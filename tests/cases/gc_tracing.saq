@@ -1,0 +1,39 @@
+// expect: 2
+// expect: 0
+// expect: 2
+// expect: 2
+// expect: 0
+// expect: 0
+module test.gc_tracing;
+
+struct Holder {
+    child: Gc<string>;
+    value: i64;
+}
+
+fn make() -> Gc<Holder> effect [alloc] {
+    let child: Gc<string> = gc_new("child");
+    return gc_new(Holder { child: child, value: 42 });
+}
+
+fn use_parent() -> void effect [alloc, io] {
+    let parent: Gc<Holder> = make();
+    print(gc_live());
+    print("\n");
+    print(gc_collect());
+    print("\n");
+    print(gc_live());
+    print("\n");
+}
+
+fn main() -> i64 {
+    let baseline = alloc_balance();
+    use_parent();
+    print(gc_collect());
+    print("\n");
+    print(gc_live());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

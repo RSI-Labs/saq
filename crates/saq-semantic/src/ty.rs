@@ -169,6 +169,8 @@ pub enum Ty {
         inner: Box<Ty>,
     },
     Ptr(Box<Ty>),
+    Rc(Box<Ty>),
+    Gc(Box<Ty>),
     Fn {
         binders: Vec<Lifetime>,
         params: Vec<Ty>,
@@ -268,6 +270,8 @@ impl Ty {
             | Self::Slice(_)
             | Self::Void
             | Self::Closure { .. }
+            | Self::Rc(_)
+            | Self::Gc(_)
             | Self::Task(_)
             | Self::Infer(_)
             | Self::Param(_) => false,
@@ -289,6 +293,8 @@ impl Ty {
             Self::Array(element, _)
             | Self::Slice(element)
             | Self::Ptr(element)
+            | Self::Rc(element)
+            | Self::Gc(element)
             | Self::Task(element)
             | Self::Range(element) => element.contains_infer(),
             Self::Ref { inner, .. } => inner.contains_infer(),
@@ -308,6 +314,8 @@ impl Ty {
             }
             Self::Slice(element)
             | Self::Ptr(element)
+            | Self::Rc(element)
+            | Self::Gc(element)
             | Self::Task(element)
             | Self::Range(element) => element.contains_param(),
             Self::Ref { inner, .. } => inner.contains_param(),
@@ -355,6 +363,8 @@ impl Ty {
                 inner: Box::new(inner.substitute(subst)),
             },
             Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(subst))),
+            Self::Rc(element) => Self::Rc(Box::new(element.substitute(subst))),
+            Self::Gc(element) => Self::Gc(Box::new(element.substitute(subst))),
             Self::Fn {
                 binders,
                 params,
@@ -398,6 +408,8 @@ impl Ty {
             }
             Self::Slice(element)
             | Self::Ptr(element)
+            | Self::Rc(element)
+            | Self::Gc(element)
             | Self::Task(element)
             | Self::Range(element) => element.collect_params(out),
             Self::Ref { inner, .. } => inner.collect_params(out),
@@ -458,6 +470,8 @@ impl fmt::Display for Ty {
                 write!(f, "{inner}")
             }
             Self::Ptr(inner) => write!(f, "*{inner}"),
+            Self::Rc(inner) => write!(f, "Rc<{inner}>"),
+            Self::Gc(inner) => write!(f, "Gc<{inner}>"),
             Self::Fn {
                 binders,
                 params,
@@ -586,6 +600,8 @@ impl Inference {
                 inner: Box::new(self.resolve(inner)),
             },
             Ty::Ptr(element) => Ty::Ptr(Box::new(self.resolve(element))),
+            Ty::Rc(element) => Ty::Rc(Box::new(self.resolve(element))),
+            Ty::Gc(element) => Ty::Gc(Box::new(self.resolve(element))),
             Ty::Fn {
                 binders,
                 params,
@@ -647,7 +663,9 @@ impl Inference {
                     ..
                 },
             ) if a_mut == b_mut => self.unify(a_inner, b_inner),
-            (Ty::Ptr(a_inner), Ty::Ptr(b_inner)) => self.unify(a_inner, b_inner),
+            (Ty::Ptr(a_inner), Ty::Ptr(b_inner))
+            | (Ty::Rc(a_inner), Ty::Rc(b_inner))
+            | (Ty::Gc(a_inner), Ty::Gc(b_inner)) => self.unify(a_inner, b_inner),
             (
                 Ty::Fn {
                     binders: a_binders,
@@ -713,6 +731,8 @@ impl Inference {
             Ty::Array(element, _)
             | Ty::Slice(element)
             | Ty::Ptr(element)
+            | Ty::Rc(element)
+            | Ty::Gc(element)
             | Ty::Task(element)
             | Ty::Range(element) => self.occurs(id, element),
             Ty::Ref { inner, .. } => self.occurs(id, inner),

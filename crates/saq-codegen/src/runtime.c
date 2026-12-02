@@ -1,6 +1,7 @@
 // Saq runtime. This file is compiled with the host C compiler and linked into
-// every native Saq program. It deliberately contains no GC: ownership handles
-// deallocation and async task handles are opaque to the ABI.
+// every native Saq program. Rc<T> uses reference counting; Gc<T> uses a small
+// conservative mark-sweep collector with compiler-registered root slots. Async
+// task handles remain opaque to the ABI.
 
 #include <stdint.h>
 #include <stdio.h>
@@ -123,6 +124,169 @@ void saq_free(void *pointer) {
 }
 
 long long saq_live_allocations(void) { return saq_live_alloc_count; }
+
+/* ---------------------------------------------------------------- Rc<T> */
+
+typedef void (*SaqDropFn)(void *);
+
+typedef struct {
+    unsigned long long strong;
+    SaqDropFn drop;
+} SaqRcHeader;
+
+void *saq_rc_new(unsigned long long size, void *drop, const void *value) {
+    if (size == 0) {
+        size = 1;
+    }
+    unsigned long long total = sizeof(SaqRcHeader) + size;
+    SaqRcHeader *header = (SaqRcHeader *)saq_alloc(total);
+    header->strong = 1;
+    header->drop = (SaqDropFn)drop;
+    void *payload = (char *)header + sizeof(SaqRcHeader);
+    if (value != NULL) {
+        memcpy(payload, value, (size_t)size);
+    }
+    return payload;
+}
+
+void *saq_rc_retain(void *payload) {
+    if (payload == NULL) {
+        return NULL;
+    }
+    SaqRcHeader *header = (SaqRcHeader *)((char *)payload - sizeof(SaqRcHeader));
+    header->strong += 1;
+    return payload;
+}
+
+unsigned long long saq_rc_count(void *payload) {
+    if (payload == NULL) {
+        return 0;
+    }
+    SaqRcHeader *header = (SaqRcHeader *)((char *)payload - sizeof(SaqRcHeader));
+    return header->strong;
+}
+
+void saq_rc_release(void *payload) {
+    if (payload == NULL) {
+        return;
+    }
+    SaqRcHeader *header = (SaqRcHeader *)((char *)payload - sizeof(SaqRcHeader));
+    if (header->strong > 1) {
+        header->strong -= 1;
+        return;
+    }
+    if (header->drop != NULL) {
+        header->drop(payload);
+    }
+    saq_free(header);
+}
+
+/* ---------------------------------------------------------------- Gc<T> */
+
+typedef struct SaqGcHeader {
+    struct SaqGcHeader *next;
+    unsigned long long size;
+    SaqDropFn drop;
+    int marked;
+} SaqGcHeader;
+
+static SaqGcHeader *saq_gc_head = NULL;
+static unsigned long long saq_gc_object_count = 0;
+#define SAQ_GC_MAX_ROOTS 4096
+static void **saq_gc_roots[SAQ_GC_MAX_ROOTS];
+static unsigned long long saq_gc_root_count = 0;
+
+void *saq_gc_new(unsigned long long size, void *drop, const void *value) {
+    if (size == 0) {
+        size = 1;
+    }
+    SaqGcHeader *header = (SaqGcHeader *)saq_alloc(sizeof(SaqGcHeader) + size);
+    header->next = saq_gc_head;
+    header->size = size;
+    header->drop = (SaqDropFn)drop;
+    header->marked = 0;
+    saq_gc_head = header;
+    saq_gc_object_count += 1;
+    void *payload = (char *)header + sizeof(SaqGcHeader);
+    if (value != NULL) {
+        memcpy(payload, value, (size_t)size);
+    }
+    return payload;
+}
+
+unsigned long long saq_gc_mark(void) { return saq_gc_root_count; }
+
+void saq_gc_root(void **slot) {
+    if (saq_gc_root_count >= SAQ_GC_MAX_ROOTS) {
+        fputs("saq GC root overflow\n", stderr);
+        abort();
+    }
+    saq_gc_roots[saq_gc_root_count++] = slot;
+}
+
+void saq_gc_unroot_to(unsigned long long mark) {
+    if (mark < saq_gc_root_count) {
+        saq_gc_root_count = mark;
+    }
+}
+
+static SaqGcHeader *saq_gc_find(void *payload) {
+    for (SaqGcHeader *header = saq_gc_head; header != NULL; header = header->next) {
+        if ((char *)header + sizeof(SaqGcHeader) == (char *)payload) {
+            return header;
+        }
+    }
+    return NULL;
+}
+
+static void saq_gc_mark_pointer(void *payload) {
+    SaqGcHeader *header = saq_gc_find(payload);
+    if (header == NULL || header->marked) {
+        return;
+    }
+    header->marked = 1;
+    unsigned char *start = (unsigned char *)payload;
+    for (unsigned long long offset = 0; offset + sizeof(uintptr_t) <= header->size;
+         offset += sizeof(uintptr_t)) {
+        uintptr_t word = 0;
+        memcpy(&word, start + offset, sizeof(word));
+        if (word != 0) {
+            saq_gc_mark_pointer((void *)word);
+        }
+    }
+}
+
+unsigned long long saq_gc_collect(void) {
+    for (SaqGcHeader *header = saq_gc_head; header != NULL; header = header->next) {
+        header->marked = 0;
+    }
+    for (unsigned long long index = 0; index < saq_gc_root_count; index++) {
+        void **slot = saq_gc_roots[index];
+        if (slot != NULL && *slot != NULL) {
+            saq_gc_mark_pointer(*slot);
+        }
+    }
+    unsigned long long collected = 0;
+    SaqGcHeader **cursor = &saq_gc_head;
+    while (*cursor != NULL) {
+        SaqGcHeader *header = *cursor;
+        if (header->marked) {
+            cursor = &header->next;
+            continue;
+        }
+        *cursor = header->next;
+        void *payload = (char *)header + sizeof(SaqGcHeader);
+        if (header->drop != NULL) {
+            header->drop(payload);
+        }
+        saq_free(header);
+        saq_gc_object_count -= 1;
+        collected += 1;
+    }
+    return collected;
+}
+
+unsigned long long saq_gc_live(void) { return saq_gc_object_count; }
 
 char *saq_str_clone(const char *data, unsigned long long length) {
     char *copy = (char *)saq_alloc(length);

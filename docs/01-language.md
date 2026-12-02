@@ -259,7 +259,22 @@ match status {
 - `string`, closure environments, `Task` handles and struct/enum/array
   aggregates have deterministic drop glue at block/function exit. Moved values
   are zeroed at the source so drops are idempotent.
-- `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs; there is no tracing GC
+- Built-in smart pointers:
+  ```saq
+  let shared: Rc<i64> = rc_new(42i64);
+  let copy = rc_clone(&shared);
+  print(*rc_get(&shared));
+  print(rc_count(&copy));
+
+  let tracked: Gc<string> = gc_new("tracked");
+  gc_collect();
+  print(gc_live());
+  ```
+  `Rc<T>` is reference-counted and releases its payload when the last handle
+  drops. `Gc<T>` allocates from a mark-sweep heap; `gc_collect()` returns the
+  number of collected objects and conservative roots keep live payloads and
+  nested `Gc` fields alive.
+- `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs
   or smart-pointer layer yet.
 
 ## Effects

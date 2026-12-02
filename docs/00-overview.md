@@ -95,5 +95,8 @@ input/output boundary and can be cached independently.
    trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.
    A public hosted registry, mirror discovery and publishing policy remain
    future work.
-5. **Explicit raw memory.** `alloc<T>()/free(ptr)` and `*T` are unsafe; no
-   hidden GC or destructor glue yet.
+5. **Deterministic drops plus opt-in smart pointers.** Strings, closures,
+   tasks, aggregates and `Rc<T>` have deterministic drop glue. `Rc<T>` uses a
+   reference-counted header; `Gc<T>` uses a conservative mark-sweep collector
+   with compiler-registered root slots. Raw `alloc<T>()/free(ptr)` and `*T`
+   remain explicit unsafe APIs.
