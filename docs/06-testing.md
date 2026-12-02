@@ -346,7 +346,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 176 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 181 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -368,20 +368,20 @@ This verifies the full pipeline instead of stopping at IR generation.
 
 | Suite | Tests |
 |---|---|
-| common | 6 |
+| common | 7 |
 | lexer | 12 + 2 fuzz |
 | ast | 2 |
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 23 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 23 lifetime-interface cross-module tests + 3 Windows MSVC ABI IR tests + drop-specialization HIR/interface test |
 | build | 3 unit + 46 integration |
 | server | 12 integration |
 | fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
 | lsp | 7 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols) |
 | doc | 3 (render, empty/malformed, all-case render) |
-| cli | 3 (fmt, lsp and doc process tests) |
-| **Total test functions** | 177 Rust test functions (176 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| cli | 4 (fmt, lsp, doc and cross-target IR process tests) |
+| **Total test functions** | 182 Rust test functions (181 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
@@ -392,7 +392,12 @@ and hover for local and imported symbols, local/cross-module rename edits, and
 workspace symbol search; its tests drive the JSON-RPC framing through both the
 library and the `saq lsp` process. The `saq doc` generator renders per-module
 Markdown from doc comments and item signatures, and the doc tests render every
-conformance case.
+conformance case. Windows ABI coverage (`crates/saq-driver/tests/windows_abi.rs`
+and the CLI cross-target test) compiles extern `"C"` plus trait/async programs
+for `x86_64-pc-windows-msvc`, asserts `win64cc` C declarations/calls, raw COFF
+symbols, `dso_local win64cc main`, MSVC data layout/`uwtable`/module flags, and
+feeds the generated IR to `clang -target x86_64-pc-windows-msvc -c` to verify
+COFF object emission.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

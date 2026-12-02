@@ -29,6 +29,9 @@ enum Command {
         opt: String,
         #[arg(long)]
         emit_ir: bool,
+        /// Target triple for --emit-ir (for example x86_64-pc-windows-msvc).
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value = "runtime")]
         contracts: String,
         #[arg(long)]
@@ -234,12 +237,17 @@ fn main() {
             output,
             opt,
             emit_ir,
+            target,
             contracts,
             server,
             remote,
             token,
             ca_cert,
         } => {
+            if target.is_some() && !emit_ir {
+                eprintln!("--target is supported with --emit-ir");
+                std::process::exit(1);
+            }
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
                     Ok(project) => project,
@@ -271,7 +279,10 @@ fn main() {
                 }
                 return;
             }
-            let options = options(&opt, &contracts);
+            let mut options = options(&opt, &contracts);
+            if let Some(target) = target {
+                options.target = Target::new(target);
+            }
             let output = output.unwrap_or_else(|| {
                 file.with_file_name(
                     file.file_stem()

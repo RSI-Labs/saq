@@ -268,26 +268,41 @@ pub struct Target {
 
 impl Target {
     pub fn host() -> Self {
-        let triple = host_triple();
-        let (arch, rest) = triple.split_once('-').unwrap_or((&triple, ""));
-        let os = rest.split('-').next().unwrap_or("unknown");
-        Self {
-            arch: arch.to_string(),
-            os: os.to_string(),
-            triple,
-        }
+        Self::new(host_triple())
     }
 
     pub fn new(triple: impl Into<String>) -> Self {
         let triple = triple.into();
-        let (arch, rest) = triple.split_once('-').unwrap_or((&triple, ""));
-        let os = rest.split('-').next().unwrap_or("unknown");
-        Self {
-            arch: arch.to_string(),
-            os: os.to_string(),
-            triple,
-        }
+        let arch = triple.split('-').next().unwrap_or(&triple).to_string();
+        let os = triple_os(&triple).to_string();
+        Self { arch, os, triple }
     }
+}
+
+fn triple_os(triple: &str) -> &str {
+    const OS_COMPONENTS: &[&str] = &[
+        "windows",
+        "darwin",
+        "macos",
+        "linux",
+        "android",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "dragonfly",
+        "ios",
+        "tvos",
+        "watchos",
+        "wasi",
+        "fuchsia",
+        "haiku",
+        "none",
+    ];
+    triple
+        .split('-')
+        .skip(1)
+        .find(|component| OS_COMPONENTS.contains(component))
+        .unwrap_or("unknown")
 }
 
 fn host_triple() -> String {
@@ -482,5 +497,13 @@ mod tests {
         let target = Target::host();
         assert!(!target.triple.is_empty());
         assert!(!target.arch.is_empty());
+    }
+
+    #[test]
+    fn target_parses_windows_msvc_os() {
+        let target = Target::new("x86_64-pc-windows-msvc");
+        assert_eq!(target.arch, "x86_64");
+        assert_eq!(target.os, "windows");
+        assert_eq!(target.triple, "x86_64-pc-windows-msvc");
     }
 }

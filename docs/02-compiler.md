@@ -362,7 +362,14 @@ HIR is name-resolved and fully typed:
 
 The backend emits a textual LLVM module:
 
-- target triple from the host target;
+- target triple from `[build] target`, `--target` (with `--emit-ir`), or the
+  host target;
+- target ABI policy: known targets can emit an explicit `target datalayout`,
+  C calling convention, C symbol spelling and unwind/module metadata;
+- `x86_64-pc-windows-msvc` emits the COFF data layout, `win64cc` on extern
+  `"C"` declarations/calls and runtime declarations, `dso_local win64cc` `main`,
+  `uwtable` function attributes, and `wchar_size`/`PIC Level`/`uwtable` module
+  flags;
 - one private constant per string literal;
 - opaque pointers (`ptr`), literal struct/array types;
 - struct layouts: fields in declaration order, natural alignment;

@@ -4,6 +4,7 @@
 //! compiler independent of the installed LLVM library version while still
 //! producing optimized native code.
 
+use crate::abi::TargetAbi;
 use crate::layout::{self, align_up};
 use crate::subst::substitute_function;
 use saq_ast::UnaryOp;
@@ -47,6 +48,7 @@ struct StringConst {
 struct Backend<'a> {
     program: &'a HirProgram,
     options: &'a CompileOptions,
+    abi: TargetAbi,
     strings: Vec<StringConst>,
     string_map: HashMap<String, String>,
     globals: String,
@@ -82,6 +84,7 @@ impl<'a> Backend<'a> {
         let mut backend = Self {
             program,
             options,
+            abi: TargetAbi::for_target(&options.target),
             strings: Vec::new(),
             string_map: HashMap::new(),
             globals: String::new(),
@@ -123,7 +126,7 @@ impl<'a> Backend<'a> {
                 continue;
             };
             let symbol = if function.abi.is_some() {
-                function.name.clone()
+                self.abi.c_symbol(&function.name)
             } else {
                 format!("saq_f_{}", &saq_common::hash_bytes(id.as_bytes())[..16])
             };
@@ -258,7 +261,8 @@ impl<'a> Backend<'a> {
             ),
             ("exit", "declare void @exit(i32)"),
         ] {
-            self.declarations.insert(signature.to_string());
+            self.declarations
+                .insert(self.abi.c_declaration(name, signature));
             let _ = name;
         }
     }
@@ -284,7 +288,8 @@ impl<'a> Backend<'a> {
             }
         }
         let declaration = format!(
-            "declare {} @{}({})",
+            "declare {}{} @{}({})",
+            self.abi.c_calling_convention,
             ret,
             sanitize_symbol(&symbol),
             params.join(", ")
@@ -386,6 +391,9 @@ impl<'a> Backend<'a> {
         let mut output = String::new();
         let target = &self.options.target.triple;
         let _ = writeln!(output, "; Saq LLVM IR (generated)");
+        if let Some(layout) = self.abi.data_layout {
+            let _ = writeln!(output, "target datalayout = \"{layout}\"");
+        }
         if !target.is_empty() && target != "unknown-unknown" {
             let _ = writeln!(output, "target triple = \"{}\"", target);
         }
@@ -413,6 +421,14 @@ impl<'a> Backend<'a> {
             let _ = writeln!(output);
         }
         output.push_str(&self.definitions);
+        if let Some(attributes) = self.abi.attributes_group() {
+            let _ = writeln!(output);
+            let _ = writeln!(output, "{attributes}");
+        }
+        if let Some(flags) = self.abi.module_flags_ir() {
+            let _ = writeln!(output);
+            output.push_str(flags);
+        }
         CodegenOutput {
             ir: output,
             diagnostics: self.errors,
@@ -529,6 +545,7 @@ impl<'a> Backend<'a> {
         linkonce: bool,
     ) -> Result<(), String> {
         let subst = Subst::default();
+        let attrs = self.abi.attribute_suffix();
         let frame = build_async_frame(self.program, function, &subst)?;
         let frame_gc_offsets = async_frame_gc_offsets(self.program, &frame, &subst)?;
         self.drop_counter += 1;
@@ -555,7 +572,7 @@ impl<'a> Backend<'a> {
         let mut frame_drop_ir = String::new();
         let _ = writeln!(
             frame_drop_ir,
-            "define internal void @{frame_drop_symbol}(ptr %frame) {{\nentry:"
+            "define internal void @{frame_drop_symbol}(ptr %frame){attrs} {{\nentry:"
         );
         frame_drop_ir.push_str(&frame_drop.out);
         frame_drop_ir.push_str("  ret void\n}\n");
@@ -572,7 +589,7 @@ impl<'a> Backend<'a> {
             let mut result_drop_ir = String::new();
             let _ = writeln!(
                 result_drop_ir,
-                "define internal void @{symbol_drop}(ptr %ret) {{\nentry:"
+                "define internal void @{symbol_drop}(ptr %ret){attrs} {{\nentry:"
             );
             result_drop_ir.push_str(&result_drop.out);
             result_drop_ir.push_str("  ret void\n}\n");
@@ -601,7 +618,7 @@ impl<'a> Backend<'a> {
         let mut wrapper = String::new();
         let _ = writeln!(
             wrapper,
-            "define {}ptr @{symbol}({}) {{",
+            "define {}ptr @{symbol}({}){attrs} {{",
             prefix,
             params.join(", ")
         );
@@ -702,7 +719,13 @@ impl<'a> Backend<'a> {
             }
         };
         let mut out = String::new();
-        let _ = writeln!(out, "define i32 @main() {{");
+        let _ = writeln!(
+            out,
+            "define {}{}i32 @main(){} {{",
+            self.abi.entry_linkage(),
+            self.abi.c_calling_convention,
+            self.abi.attribute_suffix()
+        );
         let _ = writeln!(out, "entry:");
         if entry.is_async {
             let _ = writeln!(out, "  %task = call ptr @{entry_symbol}()");
@@ -791,9 +814,10 @@ impl<'a> Backend<'a> {
         );
         generator.emit_root(&ty, "%value")?;
         let mut out = String::new();
+        let attrs = self.abi.attribute_suffix();
         let _ = writeln!(
             out,
-            "define linkonce_odr void @{symbol}(ptr %value) {{\nentry:"
+            "define linkonce_odr void @{symbol}(ptr %value){attrs} {{\nentry:"
         );
         out.push_str(&generator.out);
         let _ = writeln!(out, "  ret void");
@@ -921,9 +945,10 @@ impl<'a> Backend<'a> {
             ));
             generator.emit(ty, &field)?;
         }
+        let attrs = self.abi.attribute_suffix();
         let _ = writeln!(
             self.drop_functions,
-            "define internal void @{symbol}(ptr %env) {{\nentry:"
+            "define internal void @{symbol}(ptr %env){attrs} {{\nentry:"
         );
         self.drop_functions.push_str(&generator.out);
         self.drop_functions.push_str("  ret void\n}\n");
@@ -2239,9 +2264,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         }
         let mut out = String::new();
         let linkage = if self.linkonce { "linkonce_odr " } else { "" };
+        let attrs = self.backend.abi.attribute_suffix();
         let _ = writeln!(
             out,
-            "define {}{} @{}({}) {{",
+            "define {}{} @{}({}){attrs} {{",
             linkage,
             ret_ty,
             self.symbol,
@@ -2400,9 +2426,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             params.push(format!("ptr %a{}", param.slot));
         }
         let mut out = String::new();
+        let attrs = self.backend.abi.attribute_suffix();
         let _ = writeln!(
             out,
-            "define {}void @{}({}) {{",
+            "define {}void @{}({}){attrs} {{",
             linkage,
             self.symbol,
             params.join(", ")
@@ -2714,7 +2741,12 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let _ = writeln!(entry, "  ret i32 0");
 
         let mut out = String::new();
-        let _ = writeln!(out, "define {}i32 @{}(ptr %task) {{", linkage, self.symbol);
+        let attrs = self.backend.abi.attribute_suffix();
+        let _ = writeln!(
+            out,
+            "define {}i32 @{}(ptr %task){attrs} {{",
+            linkage, self.symbol
+        );
         out.push_str(&entry);
         out.push_str(&self.body);
         let _ = writeln!(out, "}}");
@@ -5359,6 +5391,17 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     }
                 }
                 let symbol = self.backend.ensure_function(id, type_args, const_args)?;
+                let extern_cc = if self
+                    .backend
+                    .program
+                    .functions
+                    .get(id)
+                    .is_some_and(|function| function.abi.is_some())
+                {
+                    self.backend.abi.c_calling_convention
+                } else {
+                    ""
+                };
                 let mut values = Vec::new();
                 for arg in args {
                     values.push(self.gen_expr(arg)?);
@@ -5394,11 +5437,13 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 if llvm_ret == "void" {
-                    self.emit(&format!("call void @{symbol}({call_args})"));
+                    self.emit(&format!("call {extern_cc}void @{symbol}({call_args})"));
                     Ok(Value::void())
                 } else {
                     let name = self.temp();
-                    self.emit(&format!("{name} = call {llvm_ret} @{symbol}({call_args})"));
+                    self.emit(&format!(
+                        "{name} = call {extern_cc}{llvm_ret} @{symbol}({call_args})"
+                    ));
                     Ok(Value {
                         repr: name,
                         ty: result_ty.clone(),

@@ -67,6 +67,28 @@ every dependent module.
 Symbols are deterministic for a given source/function ID and independent of
 optimization and target, so objects can be reused across build profiles.
 
+## Target ABI
+
+The target policy is selected from the triple and is independent of the stable
+module interface:
+
+- `x86_64-pc-windows-msvc` uses the COFF data layout
+  `e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128`;
+- `extern "C"` declarations, FFI calls and runtime declarations use
+  `win64cc`; x86-64 COFF C symbols keep their raw spelling (`labs`, not
+  `_labs`);
+- the process entry is `dso_local win64cc i32 @main()` and carries `#0`
+  (`uwtable`), so MSVC SEH unwind data can be emitted;
+- the module records `wchar_size = 2`, `PIC Level = 2` and `uwtable = 2`
+  flags, matching the Win64 ABI used by clang;
+- 32-bit Windows COFF symbol decoration is represented by the ABI policy's
+  symbol prefix hook, while the tested target is x86-64.
+
+The ABI tests compile the emitted module with
+`clang -target x86_64-pc-windows-msvc -c`, including extern FFI and
+trait/async programs. Linking a Windows executable still depends on the host
+runtime port and is not part of this ABI-only milestone.
+
 ## Type layout
 
 The stable boundary records types by structural spelling. Current native layout:

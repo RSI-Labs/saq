@@ -71,7 +71,8 @@ policy, not the local resolution/download/vendor path.
 - Relational fixed points for additional guarded assignment forms and
   symbolic step invariants beyond guard-constant narrowing.
 - Richer formatter options and LSP document symbols.
-- Windows/MSVC ABI conformance.
+- Windows runtime port, linked executable conformance and MSVC CRT integration
+  (x86-64 MSVC ABI/IR lowering is implemented and cross-target object-tested).
 - Formal contract verification beyond constant folding/runtime checks.
 - Cross-compiler-version binary sharing outside the stable interface boundary.
 
@@ -80,9 +81,10 @@ policy, not the local resolution/download/vendor path.
 1. **Language completeness**: tuple-free surfaces are intentional; add
    associated constants, richer const eval, `match` on references, and `?`-free
    error combinators.
-2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
+2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication, Windows
+   runtime port.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
-   public multi-region registry deployment, Windows.
+   public multi-region registry deployment, Windows linking.
 4. **Tooling**: richer formatter options, LSP document symbols, and coverage of
    @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface
