@@ -87,8 +87,9 @@ input/output boundary and can be cached independently.
    `dyn Trait<'a>` stores lifetime arguments in `DynTrait`, keeps vtable slot
    selection by trait id, and substitutes trait lifetimes in dynamic methods.
    Disjoint field/index places and function-reference summaries are supported;
-   trait-object upcasting/specialization and whole-program propagation across
-   external crates remain conservative.
+   concrete-over-blanket impl specialization and contiguous supertrait-object
+   upcasting are implemented. General coherence/negative reasoning and
+   whole-program propagation across external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
    trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.

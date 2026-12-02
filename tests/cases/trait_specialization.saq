@@ -1,0 +1,33 @@
+// expect: 42
+// expect: 1
+// expect: 42
+module test.trait_specialization;
+
+trait Describe {
+    fn describe(self: &Self) -> i64;
+}
+
+impl<T> Describe for T {
+    fn describe(self: &T) -> i64 effect pure {
+        return 1;
+    }
+}
+
+impl Describe for i64 {
+    fn describe(self: &i64) -> i64 effect pure {
+        return 42;
+    }
+}
+
+fn main() -> i64 {
+    let number: i64 = 0;
+    let flag: bool = true;
+    print(number.describe());
+    print("\n");
+    print(flag.describe());
+    print("\n");
+    let object: dyn Describe = cast<dyn Describe>(&number);
+    print(object.describe());
+    print("\n");
+    return 0;
+}

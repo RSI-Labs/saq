@@ -136,7 +136,12 @@ with the correct lifetime relationships. Interface metadata records normal
 Vtable layout/slot lookup still uses the trait-id sequence, while dynamic method
 calls substitute the corresponding `DynTrait::lifetimes` into trait method
 signatures before type/NLL checking. Casting `&T` to `dyn Trait<'a>` preserves
-the underlying loan, so dynamic method results participate in NLL. Repeat/arity mismatches are rejected
+the underlying loan, so dynamic method results participate in NLL. Impl lookup
+uses `impl_specificity` so concrete impls win over blanket `impl<T> ... for T`;
+method lookup reports `T094` for equal-specificity matches. Supertrait
+trait-object upcasts re-use a contiguous vtables sub-slice: the data pointer is
+unchanged and the target vtable pointer is a GEP into the source vtable at the
+target trait's slot offset. Non-contiguous/downcast operations are rejected. Repeat/arity mismatches are rejected
 during unification and at ABI metadata boundaries. The borrow checker uses the binder names to map a
 higher-ranked call's returned reference to the correct argument loan, rather than
 conservatively retaining every argument loan. Type compatibility intentionally

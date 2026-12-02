@@ -2234,7 +2234,12 @@ impl<'a> FunctionChecker<'a> {
             || matches!((&source, &target), (Ty::Ptr(_), Ty::Ptr(_)))
             || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Slice(_)) if matches!(inner.as_ref(), Ty::Array(..)))
             || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Ref { inner: t_inner, .. }) if matches!(inner.as_ref(), Ty::Array(..)) && matches!(t_inner.as_ref(), Ty::Slice(_)))
-            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Dyn(_)) if !matches!(inner.as_ref(), Ty::Dyn(_)));
+            || matches!((&source, &target), (Ty::Ref { inner, .. }, Ty::Dyn(_)) if !matches!(inner.as_ref(), Ty::Dyn(_)))
+            || matches!(
+                (&source, &target),
+                (Ty::Dyn(source_traits), Ty::Dyn(target_traits))
+                    if dyn_upcast_start(&self.ctx.hir, source_traits, target_traits).is_some()
+            );
         if !allowed {
             self.error(
                 "T065",
@@ -3814,6 +3819,7 @@ impl<'a> FunctionChecker<'a> {
             }
         }
         if found.is_none() {
+            let mut best_score: Option<usize> = None;
             for implementation in &self.ctx.hir.impls {
                 if implementation.trait_id.is_none() {
                     continue;
@@ -3822,15 +3828,22 @@ impl<'a> FunctionChecker<'a> {
                     continue;
                 }
                 if let Some(subst) = crate::hir::match_type(&implementation.self_ty, &base_ty) {
-                    if found.is_some() {
-                        self.error(
-                            "T094",
-                            format!("ambiguous method `{method_name}` for `{base_ty}`"),
-                            span,
-                        );
-                        break;
+                    let score = crate::hir::impl_specificity(&implementation.self_ty);
+                    match best_score {
+                        Some(best) if score == best => {
+                            self.error(
+                                "T094",
+                                format!("ambiguous method `{method_name}` for `{base_ty}`"),
+                                span,
+                            );
+                            break;
+                        }
+                        Some(best) if score < best => {}
+                        _ => {
+                            best_score = Some(score);
+                            found = Some((implementation.methods[method_name].clone(), subst));
+                        }
                     }
-                    found = Some((implementation.methods[method_name].clone(), subst));
                 }
             }
         }
@@ -5622,6 +5635,34 @@ fn type_lifetimes_outlive(
         }
         _ => true,
     }
+}
+
+fn dyn_upcast_start(
+    program: &HirProgram,
+    source: &[crate::ty::DynTrait],
+    target: &[crate::ty::DynTrait],
+) -> Option<usize> {
+    if target.is_empty() || target.len() > source.len() {
+        return None;
+    }
+    for start in 0..=source.len() - target.len() {
+        let matches = target
+            .iter()
+            .zip(&source[start..])
+            .all(|(target, source)| target.trait_id == source.trait_id);
+        if matches {
+            let target_is_reachable = target.iter().any(|target| {
+                source.iter().any(|source| {
+                    source.trait_id == target.trait_id
+                        || crate::hir::trait_extends(program, &source.trait_id, &target.trait_id)
+                })
+            });
+            if target_is_reachable {
+                return Some(start);
+            }
+        }
+    }
+    None
 }
 
 fn fresh_lifetime_args(generics: &[GenericInfo]) -> Vec<Lifetime> {

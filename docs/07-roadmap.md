@@ -68,8 +68,9 @@ distribution, not the local resolution/download/vendor path.
 - Smart pointers, tracing GC and cross-module drop specialization.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Trait specialization, trait-object upcasting and higher-order associated-type projections.
-- Trait-object upcasting, specialization, higher-kinded/associated-type trait parameters, and whole-program loan/lifetime propagation across external crate boundaries.
+- General specialization coherence/negative reasoning, non-contiguous trait-set
+  upcasting, higher-kinded/associated-type trait parameters, and whole-program
+  loan/lifetime propagation across external crate boundaries.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

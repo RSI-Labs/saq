@@ -1,0 +1,36 @@
+// expect: 41
+// expect: 40
+// expect: 40
+module test.trait_upcast;
+
+trait Base {
+    fn base(self: &Self) -> i64;
+}
+
+trait Child: Base {
+    fn child(self: &Self) -> i64;
+}
+
+struct Sample { value: i64; }
+
+impl Base for Sample {
+    fn base(self: &Sample) -> i64 effect pure { return self.value; }
+}
+
+impl Child for Sample {
+    fn child(self: &Sample) -> i64 effect pure { return self.value + 1; }
+}
+
+fn main() -> i64 {
+    let sample = Sample { value: 40 };
+    let child: dyn Child = cast<dyn Child>(&sample);
+    print(child.child());
+    print("\n");
+    let base: dyn Base = cast<dyn Base>(child);
+    print(base.base());
+    print("\n");
+    let moved = sample;
+    print(moved.value);
+    print("\n");
+    return 0;
+}

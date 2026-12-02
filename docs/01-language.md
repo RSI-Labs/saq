@@ -231,6 +231,20 @@ match status {
   ```
   The vtable is selected by trait id while dynamic method signatures use the
   trait-object lifetime arguments.
+- Concrete-over-blanket specialization is supported:
+  ```saq
+  impl<T> Describe for T { fn describe(self: &T) -> i64 { return 1; } }
+  impl Describe for i64 { fn describe(self: &i64) -> i64 { return 42; } }
+  ```
+  Static method lookup and vtable construction choose the most specific
+  matching impl. Equal-specificity overlapping impls report `T094`.
+- Supertrait trait objects can be upcast when the target trait slice is
+  contiguous in the source vtable:
+  ```saq
+  let child: dyn Child = cast<dyn Child>(&value);
+  let base: dyn Base = cast<dyn Base>(child);
+  ```
+  Downcasts and non-contiguous trait-set upcasts are rejected with `T065`.
 - Rules enforced:
   - use after move;
   - move while borrowed;

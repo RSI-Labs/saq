@@ -96,26 +96,42 @@ impl HirProgram {
     /// Find an impl of `trait_id` for `self_ty`, returning the impl and the
     /// substitution required to make the impl's self type equal to `self_ty`.
     pub fn find_impl(&self, trait_id: &str, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
+        let mut best: Option<(&HirImpl, Subst, usize)> = None;
         for implementation in &self.impls {
             if implementation.trait_id.as_deref() != Some(trait_id) {
                 continue;
             }
             if let Some(subst) = match_type(&implementation.self_ty, self_ty) {
-                return Some((implementation, subst));
-            }
-        }
-        None
-    }
-
-    pub fn find_inherent_impl(&self, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
-        for implementation in &self.impls {
-            if implementation.trait_id.is_none() {
-                if let Some(subst) = match_type(&implementation.self_ty, self_ty) {
-                    return Some((implementation, subst));
+                let score = impl_specificity(&implementation.self_ty);
+                if best
+                    .as_ref()
+                    .map(|(_, _, best_score)| score > *best_score)
+                    .unwrap_or(true)
+                {
+                    best = Some((implementation, subst, score));
                 }
             }
         }
-        None
+        best.map(|(implementation, subst, _)| (implementation, subst))
+    }
+
+    pub fn find_inherent_impl(&self, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
+        let mut best: Option<(&HirImpl, Subst, usize)> = None;
+        for implementation in &self.impls {
+            if implementation.trait_id.is_none() {
+                if let Some(subst) = match_type(&implementation.self_ty, self_ty) {
+                    let score = impl_specificity(&implementation.self_ty);
+                    if best
+                        .as_ref()
+                        .map(|(_, _, best_score)| score > *best_score)
+                        .unwrap_or(true)
+                    {
+                        best = Some((implementation, subst, score));
+                    }
+                }
+            }
+        }
+        best.map(|(implementation, subst, _)| (implementation, subst))
     }
 
     pub fn resolve_method(&self, self_ty: &Ty, name: &str) -> Option<(FunctionId, Subst, bool)> {
@@ -162,6 +178,33 @@ fn known_traits(self_ty: &Ty, program: &HirProgram) -> Vec<String> {
             .filter_map(|implementation| implementation.trait_id.clone())
             .filter(|trait_id| program.find_impl(trait_id, self_ty).is_some())
             .collect(),
+    }
+}
+
+/// A coarse specificity score used to prefer concrete impls over blanket
+/// generic impls (`impl Trait for i64` beats `impl<T> Trait for T`).
+pub fn impl_specificity(ty: &Ty) -> usize {
+    match ty {
+        Ty::Param(_) | Ty::Infer(_) => 0,
+        Ty::Error => 1,
+        Ty::Array(element, size) => {
+            1 + impl_specificity(element)
+                + match size {
+                    ArraySize::Const(_) => 10,
+                    ArraySize::Param(_) => 0,
+                }
+        }
+        Ty::Slice(element) | Ty::Ptr(element) | Ty::Task(element) | Ty::Range(element) => {
+            1 + impl_specificity(element)
+        }
+        Ty::Ref { inner, .. } => 1 + impl_specificity(inner),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            100 + path.args.iter().map(impl_specificity).sum::<usize>()
+        }
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            1 + params.iter().map(impl_specificity).sum::<usize>() + impl_specificity(ret)
+        }
+        _ => 100,
     }
 }
 

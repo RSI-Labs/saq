@@ -4416,6 +4416,41 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     ty: target.clone(),
                 })
             }
+            (Ty::Dyn(source_traits), Ty::Dyn(target_traits)) => {
+                let (offset, total_slots) =
+                    dyn_upcast_vtable_offset(self.backend.program, source_traits, target_traits)?;
+                let data = self.temp();
+                let source_vtable = self.temp();
+                self.emit(&format!(
+                    "{data} = extractvalue {{ ptr, ptr }} {}, 0",
+                    value.repr
+                ));
+                self.emit(&format!(
+                    "{source_vtable} = extractvalue {{ ptr, ptr }} {}, 1",
+                    value.repr
+                ));
+                let target_vtable = if offset == 0 {
+                    source_vtable
+                } else {
+                    let adjusted = self.temp();
+                    self.emit(&format!(
+                        "{adjusted} = getelementptr inbounds [{total_slots} x ptr], ptr {source_vtable}, i64 0, i64 {offset}"
+                    ));
+                    adjusted
+                };
+                let first = self.temp();
+                let second = self.temp();
+                self.emit(&format!(
+                    "{first} = insertvalue {{ ptr, ptr }} undef, ptr {data}, 0"
+                ));
+                self.emit(&format!(
+                    "{second} = insertvalue {{ ptr, ptr }} {first}, ptr {target_vtable}, 1"
+                ));
+                Ok(Value {
+                    repr: second,
+                    ty: target.clone(),
+                })
+            }
             (
                 Ty::Ref {
                     inner: source_inner,
@@ -5280,6 +5315,48 @@ fn patterns_bind(pattern: &HirPattern) -> bool {
         HirPatternKind::Or(alternatives) => alternatives.iter().any(patterns_bind),
         _ => false,
     }
+}
+
+fn dyn_upcast_vtable_offset(
+    program: &HirProgram,
+    source: &[saq_semantic::ty::DynTrait],
+    target: &[saq_semantic::ty::DynTrait],
+) -> Result<(usize, usize), String> {
+    if target.is_empty() || target.len() > source.len() {
+        return Err("invalid trait-object upcast".into());
+    }
+    let mut start_slot = 0usize;
+    let mut start_index = None;
+    for start in 0..=source.len() - target.len() {
+        if target
+            .iter()
+            .zip(&source[start..])
+            .all(|(target, source)| target.trait_id == source.trait_id)
+        {
+            start_index = Some(start);
+            break;
+        }
+        let methods = program
+            .traits
+            .get(&source[start].trait_id)
+            .ok_or_else(|| format!("unknown trait `{}`", source[start].trait_id))?
+            .methods
+            .len();
+        start_slot += methods;
+    }
+    let Some(start) = start_index else {
+        return Err("target traits are not a contiguous part of the source vtable".into());
+    };
+    let mut total_slots = start_slot.max(1);
+    for dynamic_trait in &source[start..] {
+        total_slots += program
+            .traits
+            .get(&dynamic_trait.trait_id)
+            .ok_or_else(|| format!("unknown trait `{}`", dynamic_trait.trait_id))?
+            .methods
+            .len();
+    }
+    Ok((start_slot, total_slots.max(1)))
 }
 
 fn vtable_size(program: &HirProgram, traits: &[String]) -> Result<usize, String> {
