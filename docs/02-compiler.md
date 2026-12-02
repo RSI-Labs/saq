@@ -124,8 +124,12 @@ union-find-style table with occurs check.
   entry/body exits are intersected. Every `break` path snapshot is intersected
   at the exit, while `continue` paths remain part of the loop back edge.
   Assignments to bool/integer locals record constant facts for these
-  intersections. Dynamic indices and assignments through dereferences fall back
-  to conservative root-origin unions.
+  intersections. A value-dependent loop solver iterates numeric/boolean states
+  (`i = i + 1`, comparisons, branch-local assignments, break/continue paths)
+  to a bounded fixed point and supplies the resulting exit facts; loops whose
+  bounds remain symbolic fall back to the conservative entry/body intersection.
+  Dynamic indices and assignments through dereferences fall back to
+  conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

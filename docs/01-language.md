@@ -266,6 +266,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `continue` paths still lead to the condition check. A loop whose `break` paths
   all establish `current = false` therefore proves `current == false` after the
   loop.
+
+  Numeric loop state is solved to a fixed point: assignments such as
+  `i = i + 1`, comparisons such as `i < 3` / `count == 4`, and branch-local
+  assignments are iterated until the exit condition is known. A loop that
+  increments `i` from 0 to 3 proves `i == 3` and any flag set at that point
+  after the loop.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

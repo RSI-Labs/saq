@@ -1278,6 +1278,77 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_numeric_loop_fixed_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "numericloop"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.numericloop;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.numericloop;
+fn use_it() -> i64 {
+    let mut i: i64 = 0;
+    let mut ready = false;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < 3 {
+        i = i + 1;
+        if i == 3 {
+            ready = true;
+        }
+    }
+    let selected = lib.numericloop.choose(ready, &mut first, &mut second);
+    *selected = 60;
+    second = 61;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    let mut count: i64 = 0;
+    while count < 4 {
+        count = count + 1;
+    }
+    let selected2 = lib.numericloop.choose(count == 4, &mut first, &mut second);
+    *selected2 = 62;
+    second = 63;
+    print(second);
+    print("\n");
+    print(*selected2);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_it());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("numericloop");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "61\n60\n63\n62\n0\n");
+}
+
+#[test]
 fn cross_module_generic_trait_and_iteration_predicates() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

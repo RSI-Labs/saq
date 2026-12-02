@@ -2589,3 +2589,128 @@ fn main() -> i64 { return use_it(); }
         result.diagnostics
     );
 }
+
+#[test]
+fn numeric_loop_fixed_point_reasoning() {
+    let library = r#"module lib.numericloop;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.numericloop;
+fn use_it() -> i64 {
+    let mut i: i64 = 0;
+    let mut ready = false;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < 3 {
+        i = i + 1;
+        if i == 3 {
+            ready = true;
+        }
+    }
+    let selected = lib.numericloop.choose(ready, &mut first, &mut second);
+    *selected = 60;
+    second = 61;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    let mut count: i64 = 0;
+    while count < 4 {
+        count = count + 1;
+    }
+    let selected2 = lib.numericloop.choose(count == 4, &mut first, &mut second);
+    *selected2 = 62;
+    second = 63;
+    print(second);
+    print("\n");
+    print(*selected2);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 { return use_it(); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad_ready = r#"module app.bad;
+import lib.numericloop;
+fn use_it() -> i64 {
+    let mut i: i64 = 0;
+    let mut ready = false;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < 3 {
+        i = i + 1;
+        if i == 3 {
+            ready = true;
+        }
+    }
+    let selected = lib.numericloop.choose(ready, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_ready),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "numeric loop did not prove ready=true: {:?}",
+        result.diagnostics
+    );
+
+    let bad_count = r#"module app.bad;
+import lib.numericloop;
+fn use_it() -> i64 {
+    let mut count: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while count < 4 {
+        count = count + 1;
+    }
+    let selected = lib.numericloop.choose(count == 4, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_count),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "numeric loop did not prove count==4: {:?}",
+        result.diagnostics
+    );
+}

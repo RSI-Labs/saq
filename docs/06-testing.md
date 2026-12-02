@@ -192,7 +192,11 @@ iteration coverage (`cross_module_generic_trait_and_iteration_predicates` and
 `generic_trait_and_iteration_predicate_reasoning`) uses `T: Check` generic
 dispatch and a three-iteration loop (`iterations` reaching 3) to prove
 `ready == true` after the loop; static/generic and loop-selected wrong-source
-mutations report `B004`. Nested aggregate coverage
+mutations report `B004`. Numeric fixed-point coverage
+(`cross_module_numeric_loop_fixed_point` and
+`numeric_loop_fixed_point_reasoning`) iterates `i = i + 1` until `i == 3` and
+`count = count + 1` until `count == 4`, proving `ready == true` and `count == 4`
+after the loops; wrong-source mutations report `B004`. Nested aggregate coverage
 (`cross_module_nested_aggregate_lifetimes` and
 `nested_elided_lifetime_sources_are_tracked_and_enforced`) hides `&i64` inside
 `Inner`/`Outer` and `Holder<'a>`/`Envelope<'a>`, recursively collects field
@@ -340,10 +344,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 16 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 39 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 17 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 40 integration |
 | server | 12 integration |
-| **Total test functions** | 147 Rust test functions (146 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 149 Rust test functions (148 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

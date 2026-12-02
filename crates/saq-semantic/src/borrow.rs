@@ -296,10 +296,316 @@ impl SymbolicFacts {
         });
     }
 
+    fn merge_proven(&mut self, other: &Self) {
+        for (slot, value) in &other.bools {
+            match self.bools.get(slot) {
+                Some(existing) if existing != value => {
+                    self.bools.remove(slot);
+                }
+                None => {
+                    self.bools.insert(*slot, *value);
+                }
+                _ => {}
+            }
+        }
+        for (slot, facts) in &other.ints {
+            let entry = self.ints.entry(*slot).or_default();
+            for fact in facts {
+                if fact.0 == InferredCompareOp::Eq
+                    && entry
+                        .iter()
+                        .any(|(op, value)| *op == InferredCompareOp::Eq && value != &fact.1)
+                {
+                    entry.clear();
+                    break;
+                }
+                if !entry.contains(fact) {
+                    entry.push(*fact);
+                }
+            }
+        }
+    }
+
     fn clear_local(&mut self, slot: LocalId) {
         self.bools.remove(&slot);
         self.ints.remove(&slot);
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LoopValueState {
+    bools: BTreeMap<LocalId, bool>,
+    ints: BTreeMap<LocalId, i128>,
+}
+
+impl LoopValueState {
+    fn from_symbolic(facts: &SymbolicFacts) -> Self {
+        Self {
+            bools: facts.bools.clone(),
+            ints: facts
+                .ints
+                .iter()
+                .filter_map(|(slot, facts)| {
+                    facts
+                        .iter()
+                        .find(|(op, _)| *op == InferredCompareOp::Eq)
+                        .map(|(_, value)| (*slot, *value))
+                })
+                .collect(),
+        }
+    }
+
+    fn to_symbolic(&self) -> SymbolicFacts {
+        SymbolicFacts {
+            bools: self.bools.clone(),
+            ints: self
+                .ints
+                .iter()
+                .map(|(slot, value)| (*slot, vec![(InferredCompareOp::Eq, *value)]))
+                .collect(),
+        }
+    }
+
+    fn clear(&mut self, slot: LocalId) {
+        self.bools.remove(&slot);
+        self.ints.remove(&slot);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LoopFlow {
+    normal: Vec<LoopValueState>,
+    breaks: Vec<LoopValueState>,
+}
+
+fn loop_eval_block(block: &HirBlock, mut states: Vec<LoopValueState>) -> LoopFlow {
+    let mut breaks = Vec::new();
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { slot, init, .. } => {
+                for state in &mut states {
+                    state.clear(*slot);
+                    if let Some(init) = init {
+                        loop_assign_state(state, *slot, init);
+                    }
+                }
+            }
+            HirStmtKind::Expr(expr) => {
+                let flow = loop_eval_expr(expr, states);
+                states = flow.normal;
+                breaks.extend(flow.breaks);
+            }
+            HirStmtKind::Return(_) => {
+                states.clear();
+            }
+            HirStmtKind::Break => {
+                breaks.append(&mut states);
+            }
+            HirStmtKind::Continue
+            | HirStmtKind::While { .. }
+            | HirStmtKind::For { .. }
+            | HirStmtKind::Loop { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        let flow = loop_eval_expr(tail, states);
+        states = flow.normal;
+        breaks.extend(flow.breaks);
+    }
+    LoopFlow {
+        normal: states,
+        breaks,
+    }
+}
+
+fn loop_eval_expr(expr: &HirExpr, states: Vec<LoopValueState>) -> LoopFlow {
+    match &expr.kind {
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            let mut then_states = Vec::new();
+            let mut else_states = Vec::new();
+            for state in states {
+                match loop_eval_bool(condition, &state) {
+                    Some(true) => then_states.push(state),
+                    Some(false) => else_states.push(state),
+                    None => {
+                        then_states.push(state.clone());
+                        else_states.push(state);
+                    }
+                }
+            }
+            let mut then_flow = loop_eval_block(then_block, then_states);
+            let else_flow = if let Some(branch) = else_branch {
+                loop_eval_expr(branch, else_states)
+            } else {
+                LoopFlow {
+                    normal: else_states,
+                    breaks: Vec::new(),
+                }
+            };
+            then_flow.normal.extend(else_flow.normal);
+            then_flow.breaks.extend(else_flow.breaks);
+            then_flow
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => loop_eval_block(block, states),
+        HirExprKind::Assign { target, value, .. } => {
+            let mut states = states;
+            if let HirPlace::Local(slot) = target {
+                for state in &mut states {
+                    loop_assign_state(state, *slot, value);
+                }
+            } else {
+                for state in &mut states {
+                    if let HirPlace::Deref(inner) = target {
+                        if let HirExprKind::Local(slot) = &inner.kind {
+                            state.clear(*slot);
+                        }
+                    }
+                }
+            }
+            LoopFlow {
+                normal: states,
+                breaks: Vec::new(),
+            }
+        }
+        HirExprKind::Match { .. } => {
+            let mut states = states;
+            for state in &mut states {
+                state.bools.clear();
+                state.ints.clear();
+            }
+            LoopFlow {
+                normal: states,
+                breaks: Vec::new(),
+            }
+        }
+        HirExprKind::Call { args, .. } => {
+            let mut states = states;
+            for state in &mut states {
+                for arg in args {
+                    if let HirExprKind::Borrow {
+                        mutable: true,
+                        expr,
+                    } = &arg.kind
+                    {
+                        if let HirExprKind::Local(slot) = &expr.kind {
+                            state.clear(*slot);
+                        }
+                    }
+                }
+            }
+            LoopFlow {
+                normal: states,
+                breaks: Vec::new(),
+            }
+        }
+        _ => LoopFlow {
+            normal: states,
+            breaks: Vec::new(),
+        },
+    }
+}
+
+fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr) {
+    let bool_value = loop_eval_bool(value, state);
+    let int_value = loop_eval_int(value, state);
+    state.clear(slot);
+    if let Some(value) = bool_value {
+        state.bools.insert(slot, value);
+    } else if let Some(value) = int_value {
+        state.ints.insert(slot, value);
+    }
+}
+
+fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
+    match &expr.kind {
+        HirExprKind::Bool(value) => Some(*value),
+        HirExprKind::Local(slot) => state.bools.get(slot).copied(),
+        HirExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => Some(!loop_eval_bool(expr, state)?),
+        HirExprKind::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And => Some(loop_eval_bool(lhs, state)? && loop_eval_bool(rhs, state)?),
+            BinaryOp::Or => Some(loop_eval_bool(lhs, state)? || loop_eval_bool(rhs, state)?),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let left = loop_eval_int(lhs, state)?;
+                let right = loop_eval_int(rhs, state)?;
+                Some(match op {
+                    BinaryOp::Eq => left == right,
+                    BinaryOp::Ne => left != right,
+                    BinaryOp::Lt => left < right,
+                    BinaryOp::Le => left <= right,
+                    BinaryOp::Gt => left > right,
+                    BinaryOp::Ge => left >= right,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn loop_eval_int(expr: &HirExpr, state: &LoopValueState) -> Option<i128> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => Some(*value as i128),
+        HirExprKind::Local(slot) => state.ints.get(slot).copied(),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-loop_eval_int(expr, state)?),
+        HirExprKind::Binary { op, lhs, rhs } => {
+            let left = loop_eval_int(lhs, state)?;
+            let right = loop_eval_int(rhs, state)?;
+            match op {
+                BinaryOp::Add => Some(left + right),
+                BinaryOp::Sub => Some(left - right),
+                BinaryOp::Mul => Some(left * right),
+                BinaryOp::Div if right != 0 => Some(left / right),
+                BinaryOp::Rem if right != 0 => Some(left % right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn loop_intersect(left: &LoopValueState, right: &LoopValueState) -> LoopValueState {
+    LoopValueState {
+        bools: left
+            .bools
+            .iter()
+            .filter_map(|(slot, value)| {
+                (right.bools.get(slot) == Some(value)).then_some((*slot, *value))
+            })
+            .collect(),
+        ints: left
+            .ints
+            .iter()
+            .filter_map(|(slot, value)| {
+                (right.ints.get(slot) == Some(value)).then_some((*slot, *value))
+            })
+            .collect(),
+    }
+}
+
+fn loop_dedup(states: Vec<LoopValueState>) -> Vec<LoopValueState> {
+    let mut result = Vec::new();
+    for state in states {
+        if !result.contains(&state) {
+            result.push(state);
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -795,6 +1101,7 @@ impl<'a> BorrowChecker<'a> {
                 self.link(condition_end, body_start);
                 self.link(condition_end, exit);
                 self.current = Some(body_start);
+                let solved_exit = self.solve_loop_values(condition, body);
                 self.assume(condition, true);
                 self.break_facts.push(Vec::new());
                 self.loop_stack.push(LoopTargets {
@@ -825,6 +1132,9 @@ impl<'a> BorrowChecker<'a> {
                 };
                 for break_facts in breaks {
                     exit_facts.intersect(&break_facts);
+                }
+                if let Some(solved) = solved_exit {
+                    exit_facts.merge_proven(&solved);
                 }
                 self.symbolic = exit_facts;
                 self.current = Some(exit);
@@ -1348,6 +1658,49 @@ impl<'a> BorrowChecker<'a> {
                 .ints
                 .insert(slot, vec![(InferredCompareOp::Eq, value)]);
         }
+    }
+
+    fn solve_loop_values(&self, condition: &HirExpr, body: &HirBlock) -> Option<SymbolicFacts> {
+        let mut heads = vec![LoopValueState::from_symbolic(&self.symbolic)];
+        let mut exits = Vec::new();
+        for _ in 0..64 {
+            let current = std::mem::take(&mut heads);
+            if current.is_empty() {
+                break;
+            }
+            let current_for_compare = current.clone();
+            let mut next = Vec::new();
+            for state in current {
+                match loop_eval_bool(condition, &state) {
+                    Some(false) => exits.push(state),
+                    Some(true) => {
+                        let flow = loop_eval_block(body, vec![state]);
+                        next.extend(flow.normal);
+                        exits.extend(flow.breaks);
+                    }
+                    None => {
+                        exits.push(state.clone());
+                        let flow = loop_eval_block(body, vec![state]);
+                        next.extend(flow.normal);
+                        exits.extend(flow.breaks);
+                    }
+                }
+            }
+            next = loop_dedup(next);
+            if next.is_empty() {
+                break;
+            }
+            if next == current_for_compare {
+                break;
+            }
+            heads = next;
+        }
+        let first = exits.first()?;
+        let mut result = first.clone();
+        for state in exits.iter().skip(1) {
+            result = loop_intersect(&result, state);
+        }
+        Some(result.to_symbolic())
     }
 
     fn facts_assuming(
