@@ -815,6 +815,8 @@ pub enum TypeKind {
         element: Box<Type>,
         length: ArrayLength,
     },
+    /// A const argument in a type/associated projection, e.g. `T.Item<3>`.
+    ConstArg(u64),
     Slice(Box<Type>),
     Ref {
         mutable: bool,
@@ -872,6 +874,7 @@ impl fmt::Display for Type {
                 ArrayLength::Const(n) => write!(f, "[{element}; {n}]"),
                 ArrayLength::Param(name) => write!(f, "[{element}; {name}]"),
             },
+            TypeKind::ConstArg(value) => write!(f, "{value}"),
             TypeKind::Slice(element) => write!(f, "[]{element}"),
             TypeKind::Ref {
                 mutable,

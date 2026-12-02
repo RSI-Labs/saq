@@ -151,8 +151,13 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   ```
   Projections with arguments are represented separately from plain type
   parameters and are instantiated from impl-provided templates (`Item<T>`).
-  GAT parameters support type and lifetime parameters (for example
-  `type Item<'a> = &'a i64`); const GAT parameters are rejected. Function-level
+  GAT parameters support type, lifetime and const parameters:
+  ```saq
+  trait Buffer { type Array<const N: usize>; fn make3(self: &Self) -> Self.Array<3>; }
+  impl Buffer for Buf { type Array<const N: usize> = [i64; N]; }
+  ```
+  Projections with const arguments (`Self.Array<3>`, `T.Array<N>`) are
+  instantiated from the impl template and lowered to arrays. Function-level
   higher-kinded constructor parameters are supported separately below.
 - Function generics may declare higher-kinded type constructors:
   ```saq

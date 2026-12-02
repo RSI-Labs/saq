@@ -65,11 +65,12 @@ union-find-style table with occurs check.
 - GAT projections `T.Item<U>` / `T.Item<'a>` use
   `Ty::Assoc { base, name, args, lifetimes }`. Impl values retain their own type
   and lifetime generics; `Subst.assoc` stores parameterized templates and
-  applies `Item<U> = Pair<U>` / `Item<'a> = &'a i64` during substitution.
-  Trait interface metadata exposes `associated_type_params` and
-  `associated_type_lifetimes`.
-- Associated-type generic arity (type + lifetime) is checked against the trait
-  declaration (`S058`); const GAT parameters report `S059`.
+  applies `Item<U> = Pair<U>` / `Item<'a> = &'a i64` / `Item<3> = [i64; 3]`
+  during substitution. Trait interface metadata exposes
+  `associated_type_params`, `associated_type_lifetimes` and
+  `associated_type_consts`.
+- Associated-type generic arity (type + lifetime + const) is checked against
+  the trait declaration (`S058`).
 - Module interfaces expose stable lifetime summaries: `lifetime_params`,
   `param_lifetimes`, `return_lifetimes`, `return_from_params`, plus
   `field_lifetimes`/`variant_lifetimes`. `saq build` validates those summaries

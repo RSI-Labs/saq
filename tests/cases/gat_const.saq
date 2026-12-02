@@ -1,0 +1,31 @@
+// expect: 8
+// expect: 9
+module test.gat_const;
+
+trait Buffer {
+    type Array<const N: usize>;
+    fn make3(self: &Self) -> Self.Array<3>;
+}
+
+struct Buf {}
+
+impl Buffer for Buf {
+    type Array<const N: usize> = [i64; N];
+    fn make3(self: &Buf) -> [i64; 3] effect pure {
+        return [7i64, 8i64, 9i64];
+    }
+}
+
+fn get<T: Buffer>(value: &T) -> T.Array<3> {
+    return value.make3();
+}
+
+fn main() -> i64 {
+    let buf = Buf {};
+    let values = get(&buf);
+    print(values[1]);
+    print("\n");
+    print(values[2]);
+    print("\n");
+    return 0;
+}

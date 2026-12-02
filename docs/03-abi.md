@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 6
+  "abi_version": 7
 }
 ```
 
@@ -119,9 +119,9 @@ These fields form the stable lifetime/outlives ABI used by cross-module
 build-time validation.
 
 Trait interface entries include associated type names/bounds and a separate
-`associated_type_params` / `associated_type_lifetimes` lists for generic
-associated types (GATs), for example `[["Item", ["T"]]]` and
-`[["Item", ["'a"]]]`. Default methods occupy ordinary trait method slots; the
+`associated_type_params` / `associated_type_lifetimes` /
+`associated_type_consts` lists for generic associated types (GATs), for example
+`[["Item", ["T"]]]`, `[["Item", ["'a"]]]`, and `[["Array", ["N"]]]`. Default methods occupy ordinary trait method slots; the
 vtable points at the impl-specialized default body just like an explicit
 method.
 
@@ -157,7 +157,7 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 6` in every interface (drop specialization metadata,
+- `abi_version = 7` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, and lifetime
   contracts).
 - `compiler_version` records the producing compiler.

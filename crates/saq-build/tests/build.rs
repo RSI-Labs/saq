@@ -577,6 +577,77 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_const_gat_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "constgat"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.const_gat;
+export trait Buffer {
+    type Array<const N: usize>;
+    fn make3(self: &Self) -> Self.Array<3>;
+}
+export struct Buf {}
+impl Buffer for Buf {
+    type Array<const N: usize> = [i64; N];
+    fn make3(self: &Buf) -> [i64; 3] effect pure {
+        return [7i64, 8i64, 9i64];
+    }
+}
+export fn get<T: Buffer>(value: &T) -> T.Array<3> {
+    return value.make3();
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.const_gat;
+export fn main() -> i64 {
+    let buf = lib.const_gat.Buf {};
+    let values = lib.const_gat.get(&buf);
+    print(values[2]);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("constgat");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "9\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_const_gat.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    assert_eq!(
+        interface
+            .get("abi_version")
+            .and_then(|value| value.as_u64()),
+        Some(7)
+    );
+    let buffer = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Buffer")
+        .expect("Buffer interface");
+    assert_eq!(
+        buffer["associated_type_consts"],
+        serde_json::json!([["Array", ["N"]]])
+    );
+    assert!(buffer.get("associated_type_params").is_none());
+}
+
+#[test]
 fn cross_module_lifetime_propagation_and_interface_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -638,7 +709,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(6)
+        Some(7)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -986,7 +1057,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(6)
+        Some(7)
     );
 }
 

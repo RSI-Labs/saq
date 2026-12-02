@@ -1662,6 +1662,19 @@ impl Parser {
             if let TokenKind::Lifetime(name) = self.peek().kind.clone() {
                 self.bump();
                 lifetimes.push(name);
+            } else if let TokenKind::Int { value, suffix } = self.peek().kind.clone() {
+                if suffix.is_some() {
+                    return self.error("P016", "const type argument must not have a suffix");
+                }
+                if value > u64::MAX as u128 {
+                    return self.error("P017", "const type argument is too large");
+                }
+                let start = self.pos;
+                self.bump();
+                args.push(Type::new(
+                    TypeKind::ConstArg(value as u64),
+                    self.span_since(start),
+                ));
             } else {
                 args.push(self.parse_type()?);
             }

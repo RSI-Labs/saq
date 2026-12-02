@@ -513,19 +513,6 @@ impl ProgramContext {
             let mut associated_types = BTreeMap::new();
             for associated in &decl.associated_types {
                 let generics = self.resolve_generics(&module, &associated.generics, None);
-                if generics
-                    .iter()
-                    .any(|generic| matches!(generic.kind, GenericKind::Const(_)))
-                {
-                    self.error(
-                        "S059",
-                        format!(
-                            "associated type `{}` currently supports type and lifetime parameters only",
-                            associated.name
-                        ),
-                        associated.span,
-                    );
-                }
                 let mut bounds = Vec::new();
                 for path in &associated.bounds {
                     match self.resolve_trait_id(&module, path) {
@@ -883,19 +870,6 @@ impl ProgramContext {
                 continue;
             };
             let generics = self.resolve_generics(module, &associated.generics, Some(&self_ty));
-            if generics
-                .iter()
-                .any(|generic| matches!(generic.kind, GenericKind::Const(_)))
-            {
-                self.error(
-                    "S059",
-                    format!(
-                        "associated type `{}` currently supports type and lifetime parameters only",
-                        associated.name
-                    ),
-                    associated.span,
-                );
-            }
             let mut assoc_names = generic_names.clone();
             assoc_names.extend(
                 generics
@@ -1219,7 +1193,13 @@ impl ProgramContext {
                     .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>();
-                if params.is_empty() && lifetimes.is_empty() {
+                let const_params = value
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>();
+                if params.is_empty() && lifetimes.is_empty() && const_params.is_empty() {
                     assoc_subst
                         .types
                         .insert(format!("Self.{name}"), value.ty.clone());
@@ -1229,6 +1209,7 @@ impl ProgramContext {
                         crate::ty::AssocTemplate {
                             params,
                             lifetimes,
+                            const_params,
                             value: value.ty.clone(),
                         },
                     );
@@ -1490,6 +1471,11 @@ impl ProgramContext {
         }
         match &ty.kind {
             TypeKind::Primitive(primitive) => Ok(Ty::primitive(*primitive)),
+            TypeKind::ConstArg(_) => Err(Diagnostic::error(
+                "T129",
+                "a const argument is only valid in a const generic/associated projection",
+            )
+            .at(ty.span)),
             TypeKind::Infer => Ok(Ty::Error),
             TypeKind::Array { element, length } => {
                 let element = self.resolve_type(module, element, generics, self_ty, depth + 1)?;
@@ -1645,12 +1631,13 @@ impl ProgramContext {
                 args,
             } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
-                    let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                    let (args, const_args) =
+                        self.resolve_assoc_args(module, args, generics, self_ty, depth)?;
                     let lifetime_args = lifetimes
                         .iter()
                         .map(crate::ty::Lifetime::named)
                         .collect::<Vec<_>>();
-                    if args.is_empty() && lifetime_args.is_empty() {
+                    if args.is_empty() && lifetime_args.is_empty() && const_args.is_empty() {
                         return Ok(Ty::Param(format!(
                             "{}.{}",
                             path.segments[0], path.segments[1]
@@ -1661,6 +1648,7 @@ impl ProgramContext {
                         name: path.segments[1].clone(),
                         args,
                         lifetimes: lifetime_args,
+                        const_args,
                     });
                 }
                 if path.segments.len() == 2 && path.segments[0] == "Self" {
@@ -1671,12 +1659,13 @@ impl ProgramContext {
                         )
                         .at(path.span));
                     }
-                    let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                    let (args, const_args) =
+                        self.resolve_assoc_args(module, args, generics, self_ty, depth)?;
                     let lifetime_args = lifetimes
                         .iter()
                         .map(crate::ty::Lifetime::named)
                         .collect::<Vec<_>>();
-                    if args.is_empty() && lifetime_args.is_empty() {
+                    if args.is_empty() && lifetime_args.is_empty() && const_args.is_empty() {
                         return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
                     }
                     return Ok(Ty::Assoc {
@@ -1684,6 +1673,7 @@ impl ProgramContext {
                         name: path.segments[1].clone(),
                         args,
                         lifetimes: lifetime_args,
+                        const_args,
                     });
                 }
                 if path.segments.len() == 1 && matches!(path.last(), "Rc" | "Gc") {
@@ -2069,6 +2059,26 @@ impl ProgramContext {
                 Ty::Error
             }
         }
+    }
+
+    fn resolve_assoc_args(
+        &mut self,
+        module: &str,
+        args: &[Type],
+        generics: &[String],
+        self_ty: Option<&Ty>,
+        depth: usize,
+    ) -> Result<(Vec<Ty>, Vec<u64>), Diagnostic> {
+        let mut types = Vec::new();
+        let mut consts = Vec::new();
+        for arg in args {
+            if let TypeKind::ConstArg(value) = arg.kind {
+                consts.push(value);
+            } else {
+                types.push(self.resolve_type(module, arg, generics, self_ty, depth + 1)?);
+            }
+        }
+        Ok((types, consts))
     }
 
     fn resolve_args(

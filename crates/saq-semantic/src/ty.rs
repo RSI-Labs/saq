@@ -202,6 +202,7 @@ pub enum Ty {
         name: String,
         args: Vec<Ty>,
         lifetimes: Vec<Lifetime>,
+        const_args: Vec<u64>,
     },
     /// A fresh inference variable.
     Infer(u32),
@@ -444,6 +445,7 @@ impl Ty {
                 name,
                 args,
                 lifetimes,
+                const_args,
             } => {
                 let args = args
                     .iter()
@@ -453,6 +455,7 @@ impl Ty {
                     .iter()
                     .map(|lifetime| lifetime.substitute(subst))
                     .collect::<Vec<_>>();
+                let const_args = const_args.clone();
                 let key = match base.as_ref() {
                     Self::Param(base_name) => format!("{base_name}.{name}"),
                     other => format!("{other}.{name}"),
@@ -468,9 +471,12 @@ impl Ty {
                             lifetime.name().map(str::to_string).unwrap_or_default(),
                         );
                     }
+                    for (param, value) in template.const_params.iter().zip(&const_args) {
+                        local.consts.insert(param.clone(), *value);
+                    }
                     return template.value.substitute(&local);
                 }
-                if args.is_empty() && lifetimes.is_empty() {
+                if args.is_empty() && lifetimes.is_empty() && const_args.is_empty() {
                     if let Some(ty) = subst.types.get(&key) {
                         return ty.clone();
                     }
@@ -480,6 +486,7 @@ impl Ty {
                     name: name.clone(),
                     args,
                     lifetimes,
+                    const_args,
                 }
             }
             Self::Param(name) => subst
@@ -649,9 +656,10 @@ impl fmt::Display for Ty {
                 name,
                 args,
                 lifetimes,
+                const_args,
             } => {
                 write!(f, "{base}.{name}")?;
-                if !lifetimes.is_empty() || !args.is_empty() {
+                if !lifetimes.is_empty() || !args.is_empty() || !const_args.is_empty() {
                     write!(f, "<")?;
                     let mut first = true;
                     for lifetime in lifetimes {
@@ -668,6 +676,13 @@ impl fmt::Display for Ty {
                         first = false;
                         write!(f, "{arg}")?;
                     }
+                    for value in const_args {
+                        if !first {
+                            write!(f, ", ")?;
+                        }
+                        first = false;
+                        write!(f, "{value}")?;
+                    }
                     write!(f, ">")?;
                 }
                 Ok(())
@@ -683,6 +698,7 @@ impl fmt::Display for Ty {
 pub struct AssocTemplate {
     pub params: Vec<String>,
     pub lifetimes: Vec<String>,
+    pub const_params: Vec<String>,
     pub value: Ty,
 }
 
@@ -724,6 +740,7 @@ impl Subst {
                 AssocTemplate {
                     params: template.params.clone(),
                     lifetimes: template.lifetimes.clone(),
+                    const_params: template.const_params.clone(),
                     value: template.value.substitute(self),
                 },
             );
