@@ -181,7 +181,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 40 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type、dyn、contract、async state machine/yield/cancel/control flow/nested await、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 41 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type、dyn、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 37 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
@@ -198,7 +198,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 ```bash
 cargo test --workspace -- --test-threads=1   # 100 passed, 1 ignored
-./target/debug/saq test .                    # 37 passed
+./target/debug/saq test .                    # 41 passed
 ```
 
 ## 7. 目录
@@ -229,7 +229,7 @@ draft/                  原始设计稿
 - `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
 - package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、mirror fallback、`saq.lock` 和 `saq vendor`，但还没有公共 hosted registry 服务或 mirror 自动发现。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
-- trait 支持 default methods 和 associated types；generic bound 上的 `T.Item` projection、trait inheritance 与 specialization 仍不支持。
+- trait 支持 default methods、associated types，以及 generic bound 上的简单 `T.Item` projection；trait inheritance、specialization 和复杂 associated-type bounds 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
 - `string`、closure env、Task handle 和 struct/enum/array 聚合值支持确定性 drop glue；没有 tracing GC/智能指针，`alloc/free` 仍是显式 raw 内存 API。

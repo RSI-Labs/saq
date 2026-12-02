@@ -656,6 +656,7 @@ pub enum Intrinsic {
     TaskCancel,
     YieldNow,
     AllocBalance,
+    TaskPoll,
 }
 
 impl Intrinsic {
@@ -673,6 +674,7 @@ impl Intrinsic {
             Intrinsic::TaskCancel => &["process"],
             Intrinsic::YieldNow => &[],
             Intrinsic::AllocBalance => &[],
+            Intrinsic::TaskPoll => &[],
         }
     }
 }
@@ -795,6 +797,40 @@ pub fn type_path(module: &str, name: &str, args: Vec<Ty>) -> TypePath {
 }
 
 /// Stable symbol for the type-erased generic entry point of a function.
+/// Add concrete associated-type projections for a generic instantiation.
+///
+/// A generic function signature may contain `T.Item` (represented as
+/// `Param("T.Item")`). At a call site with `T = Concrete`, the bound trait's
+/// impl supplies the projection value used by substitution and codegen.
+pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, subst: &mut Subst) {
+    for generic in function
+        .generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+    {
+        let Some(concrete) = subst.types.get(&generic.name).cloned() else {
+            continue;
+        };
+        for bound in &generic.bounds {
+            let Some(trait_def) = program.traits.get(bound) else {
+                continue;
+            };
+            let Some((implementation, impl_subst)) = program.find_impl(bound, &concrete) else {
+                continue;
+            };
+            for associated in trait_def.associated_types.keys() {
+                if let Some(ty) = implementation.associated_types.get(associated) {
+                    let ty = ty.substitute(&impl_subst);
+                    subst
+                        .types
+                        .entry(format!("{}.{}", generic.name, associated))
+                        .or_insert(ty);
+                }
+            }
+        }
+    }
+}
+
 pub fn erased_symbol(id: &str) -> String {
     format!(
         "saq_erased_{}",
@@ -905,11 +941,13 @@ pub fn erased_compatible(program: &HirProgram, function: &HirFunction) -> bool {
         return false;
     }
     for param in &function.params {
-        if !erased_abi_type_ok(&param.ty, &type_params) {
+        if ty_has_associated_projection(&param.ty) || !erased_abi_type_ok(&param.ty, &type_params) {
             return false;
         }
     }
-    if !erased_abi_type_ok(&function.ret, &type_params) {
+    if ty_has_associated_projection(&function.ret)
+        || !erased_abi_type_ok(&function.ret, &type_params)
+    {
         return false;
     }
     let Some(body) = &function.body else {
@@ -922,6 +960,23 @@ fn bare_type_param(ty: &Ty) -> Option<&str> {
     match ty {
         Ty::Param(name) => Some(name),
         _ => None,
+    }
+}
+
+fn ty_has_associated_projection(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(name) => name.contains('.'),
+        Ty::Struct(path) | Ty::Enum(path) => path.args.iter().any(ty_has_associated_projection),
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ref { inner: element, .. }
+        | Ty::Ptr(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => ty_has_associated_projection(element),
+        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            params.iter().any(ty_has_associated_projection) || ty_has_associated_projection(ret)
+        }
+        _ => false,
     }
 }
 

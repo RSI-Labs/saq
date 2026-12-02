@@ -189,7 +189,10 @@ impl<'a> Backend<'a> {
                 "saq_str_cmp",
                 "declare i32 @saq_str_cmp(ptr, i64, ptr, i64)",
             ),
-            ("saq_task_new", "declare ptr @saq_task_new(ptr, ptr, i64)"),
+            (
+                "saq_task_new",
+                "declare ptr @saq_task_new(ptr, ptr, i64, ptr, ptr)",
+            ),
             ("saq_task_frame", "declare ptr @saq_task_frame(ptr)"),
             ("saq_task_cancelled", "declare i1 @saq_task_cancelled(ptr)"),
             (
@@ -448,6 +451,7 @@ impl<'a> Backend<'a> {
         for (name, value) in const_generics.iter().zip(const_args) {
             subst.consts.insert(name.clone(), *value);
         }
+        add_associated_type_subst(self.program, &function, &mut subst);
         let instantiated = substitute_function(&function, &subst);
         let symbol = format!("saq_f_{}", &saq_common::hash_bytes(key.as_bytes())[..16]);
         self.symbols.insert(key, symbol.clone());
@@ -485,6 +489,56 @@ impl<'a> Backend<'a> {
     ) -> Result<(), String> {
         let subst = Subst::default();
         let frame = build_async_frame(self.program, function, &subst)?;
+        self.drop_counter += 1;
+        let frame_drop_symbol = format!("{symbol}.drop_frame");
+        let mut frame_drop = DropGen::new(
+            self.program,
+            Subst::default(),
+            format!("frame_drop_{}", self.drop_counter),
+        );
+        for (slot, ty) in &frame.local_types {
+            if !ty_needs_drop(self.program, ty, &Subst::default()) {
+                continue;
+            }
+            let Some(index) = frame.local_indices.get(slot).copied() else {
+                continue;
+            };
+            let addr = frame_drop.temp();
+            frame_drop.line(&format!(
+                "{addr} = getelementptr inbounds {}, ptr %frame, i32 0, i32 {index}",
+                frame.frame_ty
+            ));
+            frame_drop.emit(ty, &addr)?;
+        }
+        let mut frame_drop_ir = String::new();
+        let _ = writeln!(
+            frame_drop_ir,
+            "define internal void @{frame_drop_symbol}(ptr %frame) {{\nentry:"
+        );
+        frame_drop_ir.push_str(&frame_drop.out);
+        frame_drop_ir.push_str("  ret void\n}\n");
+        self.definitions.push_str(&frame_drop_ir);
+        let result_drop_symbol = if ty_needs_drop(self.program, &function.ret, &Subst::default()) {
+            self.drop_counter += 1;
+            let symbol_drop = format!("{symbol}.drop_result");
+            let mut result_drop = DropGen::new(
+                self.program,
+                Subst::default(),
+                format!("result_drop_{}", self.drop_counter),
+            );
+            result_drop.emit(&function.ret, "%ret")?;
+            let mut result_drop_ir = String::new();
+            let _ = writeln!(
+                result_drop_ir,
+                "define internal void @{symbol_drop}(ptr %ret) {{\nentry:"
+            );
+            result_drop_ir.push_str(&result_drop.out);
+            result_drop_ir.push_str("  ret void\n}\n");
+            self.definitions.push_str(&result_drop_ir);
+            Some(symbol_drop)
+        } else {
+            None
+        };
         let poll_symbol = format!("{symbol}.poll");
         let mut generator = FunctionGen::new(
             self,
@@ -537,9 +591,13 @@ impl<'a> Backend<'a> {
                 param.slot, param.slot
             );
         }
+        let result_drop = result_drop_symbol
+            .as_deref()
+            .map(|symbol| format!("ptr @{symbol}"))
+            .unwrap_or_else(|| "ptr null".into());
         let _ = writeln!(
             wrapper,
-            "  %task = call ptr @saq_task_new(ptr @{poll_symbol}, ptr %frame, i64 {})",
+            "  %task = call ptr @saq_task_new(ptr @{poll_symbol}, ptr %frame, i64 {}, ptr @{frame_drop_symbol}, {result_drop})",
             frame.result_size
         );
         let _ = writeln!(wrapper, "  ret ptr %task");
@@ -5032,6 +5090,25 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.emit(&format!("{value} = call i64 @saq_live_allocations()"));
                 Ok(Value {
                     repr: value,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TaskPoll => {
+                let value = self.gen_expr_no_move(&args[0])?;
+                let task = match &value.ty {
+                    Ty::Ref { .. } => {
+                        let task = self.temp();
+                        self.emit(&format!("{task} = load ptr, ptr {}", value.repr));
+                        task
+                    }
+                    _ => value.repr,
+                };
+                let status = self.temp();
+                self.emit(&format!("{status} = call i32 @saq_task_poll(ptr {task})"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = sext i32 {status} to i64"));
+                Ok(Value {
+                    repr: extended,
                     ty: Ty::I64,
                 })
             }

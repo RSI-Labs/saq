@@ -3008,6 +3008,7 @@ impl<'a> FunctionChecker<'a> {
             "size_of" => Intrinsic::SizeOf,
             "yield_now" => Intrinsic::YieldNow,
             "alloc_balance" => Intrinsic::AllocBalance,
+            "task_poll" => Intrinsic::TaskPoll,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -3244,6 +3245,31 @@ impl<'a> FunctionChecker<'a> {
                     span,
                 ));
             }
+            Intrinsic::TaskPoll => {
+                if args.len() != 1 {
+                    self.error("T128", "`task_poll` takes exactly one argument", span);
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                }
+                let value = self.check_expr(&args[0], None);
+                let ty = self.resolve_ty(&value.ty);
+                let valid = matches!(ty, Ty::Task(_))
+                    || matches!(&ty, Ty::Ref { inner, .. } if matches!(inner.as_ref(), Ty::Task(_)));
+                if !valid {
+                    self.error(
+                        "T128",
+                        "`task_poll` expects a `Task<T>` or `&Task<T>`",
+                        span,
+                    );
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::TaskPoll),
+                        args: vec![value],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
             Intrinsic::Min | Intrinsic::Max => {
                 let left = args
                     .first()
@@ -3400,12 +3426,21 @@ impl<'a> FunctionChecker<'a> {
     ) -> HirExpr {
         let receiver_ty = self.resolve_ty(&receiver.ty);
         let is_dyn = matches!(receiver_ty, Ty::Dyn(_));
+        let mut subst = subst.clone();
+        if let Some(Ty::Param(base)) = subst.types.get("Self").cloned() {
+            for associated in trait_def.associated_types.keys() {
+                subst
+                    .types
+                    .entry(format!("Self.{associated}"))
+                    .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+            }
+        }
         let params = method
             .params
             .iter()
-            .map(|ty| ty.substitute(subst))
+            .map(|ty| ty.substitute(&subst))
             .collect::<Vec<_>>();
-        let ret = method.ret.substitute(subst);
+        let ret = method.ret.substitute(&subst);
         if ret.contains_param() || (is_dyn && params.iter().skip(1).any(Ty::contains_param)) {
             self.error(
                 "T093",
@@ -3537,6 +3572,14 @@ impl<'a> FunctionChecker<'a> {
                 {
                     let mut subst = Subst::default();
                     subst.types.insert("Self".into(), base_ty.clone());
+                    if let Ty::Param(base) = &base_ty {
+                        for associated in trait_def.associated_types.keys() {
+                            subst
+                                .types
+                                .entry(format!("Self.{associated}"))
+                                .or_insert_with(|| Ty::Param(format!("{base}.{associated}")));
+                        }
+                    }
                     let params = method
                         .params
                         .iter()
@@ -3924,6 +3967,12 @@ impl<'a> FunctionChecker<'a> {
         for (arg, expected_param) in hir_args.iter().zip(&param_types) {
             self.unify_template(expected_param, &arg.ty, &mut subst.consts, arg.span);
         }
+        subst.types = subst
+            .types
+            .iter()
+            .map(|(name, ty)| (name.clone(), self.inference.resolve(ty)))
+            .collect();
+        crate::hir::add_associated_type_subst(&self.ctx.hir, &function, &mut subst);
         let mut ret = function.ret.substitute(&subst);
         if let Some(expected) = expected {
             self.unify_template(expected, &ret, &mut subst.consts, span);

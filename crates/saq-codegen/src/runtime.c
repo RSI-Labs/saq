@@ -159,17 +159,28 @@ int saq_str_cmp(const char *a, unsigned long long a_len, const char *b, unsigned
     return 0;
 }
 
+typedef void (*SaqDropFn)(void *value);
+
 typedef struct SaqTask {
     int (*poll)(void *frame);
     void *frame;
+    SaqDropFn drop_frame;
     void *result;
     unsigned long long result_size;
+    SaqDropFn drop_result;
+    int result_taken;
     int done;
     int cancelled;
     struct SaqTask *waiting;
 } SaqTask;
 
-SaqTask *saq_task_new(void *poll, void *frame, unsigned long long result_size) {
+SaqTask *saq_task_new(
+    void *poll,
+    void *frame,
+    unsigned long long result_size,
+    void *drop_frame,
+    void *drop_result
+) {
     SaqTask *task = (SaqTask *)saq_alloc_zeroed(sizeof(SaqTask));
     if (task == NULL) {
         fputs("saq task allocation failed\n", stderr);
@@ -177,6 +188,8 @@ SaqTask *saq_task_new(void *poll, void *frame, unsigned long long result_size) {
     }
     task->poll = (int (*)(void *))poll;
     task->frame = frame;
+    task->drop_frame = (SaqDropFn)drop_frame;
+    task->drop_result = (SaqDropFn)drop_result;
     task->result_size = result_size == 0 ? 1 : result_size;
     task->result = saq_alloc_zeroed(task->result_size);
     if (task->result == NULL) {
@@ -226,14 +239,29 @@ void saq_task_wait(SaqTask *parent, SaqTask *child) {
     }
 }
 
-void *saq_task_result(SaqTask *task) { return task == NULL ? NULL : task->result; }
+void *saq_task_result(SaqTask *task) {
+    if (task == NULL) {
+        return NULL;
+    }
+    task->result_taken = 1;
+    return task->result;
+}
 
 void saq_task_destroy(SaqTask *task) {
     if (task == NULL) {
         return;
     }
     task->waiting = NULL;
-    saq_free(task->frame);
+    if (task->frame != NULL) {
+        if (task->drop_frame != NULL) {
+            task->drop_frame(task->frame);
+        }
+        saq_free(task->frame);
+        task->frame = NULL;
+    }
+    if (!task->result_taken && task->result != NULL && task->drop_result != NULL) {
+        task->drop_result(task->result);
+    }
     saq_free(task->result);
     saq_free(task);
 }
@@ -250,8 +278,13 @@ void saq_task_cancel(SaqTask *task) {
         saq_task_cancel(child);
         saq_task_destroy(child);
     }
-    saq_free(task->frame);
-    task->frame = NULL;
+    if (task->frame != NULL) {
+        if (task->drop_frame != NULL) {
+            task->drop_frame(task->frame);
+        }
+        saq_free(task->frame);
+        task->frame = NULL;
+    }
 }
 
 static int saq_yield_poll(void *task_ptr) {
@@ -270,7 +303,7 @@ SaqTask *saq_task_yield(void) {
         fputs("saq yield allocation failed\n", stderr);
         abort();
     }
-    return saq_task_new((void *)saq_yield_poll, polls, 1);
+    return saq_task_new((void *)saq_yield_poll, polls, 1, NULL, NULL);
 }
 
 void *saq_task_block_on(SaqTask *task) {

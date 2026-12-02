@@ -1,0 +1,33 @@
+// expect: 2
+// expect: 0
+// expect: 0
+// expect: 0
+module test.async_drop;
+async fn waiting() -> i64 effect pure {
+    let owned = "frame-owned";
+    await yield_now();
+    return cast<i64>(len(owned));
+}
+async fn immediate_string() -> string effect pure {
+    let owned = "result-owned";
+    return owned;
+}
+async fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let task = waiting();
+        print(task_poll(&task));
+        print("\n");
+        task.cancel();
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let task = immediate_string();
+        print(task_poll(&task));
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

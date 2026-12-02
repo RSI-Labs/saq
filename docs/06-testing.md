@@ -45,9 +45,9 @@ struct/array/short-circuit expressions, multiple awaits in one expression,
 await in `if`/`match`/`while` conditions, for-loop header/body suspension for
 range/array/slice/string loops, and async contract/`old(...)` awaits. Trait
 cases cover default methods calling overridden/default methods, default methods
-in generic impls, associated types in static/default calls, and `dyn` dispatch
+in generic impls, associated types in static/default calls, simple `T.Item` generic projections, and `dyn` dispatch
 of a default method that does not depend on an unresolved associated type. There
-are 39 `.saq` cases plus an `@test`-function file; `saq test .` reports 40
+are 40 `.saq` cases plus an `@test`-function file; `saq test .` reports 41
 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
@@ -92,6 +92,9 @@ zero net allocations.
   vendors for offline builds after stopping the server;
 - registry failure modes: no matching version (`B115`) and bad Ed25519
   signature (`B116`);
+- async cancellation/unawaited drop: `task_poll` starts a task with an owned
+  frame string, cancellation drops frame locals, and an unawaited completed task
+  drops its owned string result; `alloc_balance()` returns to baseline;
 - remote worker execution: start a real worker thread against the server,
   build two modules with `--remote` (`remote_executions=2`, `compiled=0`), run
   the linked executable, verify both actions are `completed`, objects were
@@ -163,10 +166,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (39 programs + @test file, via `saq test`) + errors (37 cases) + 4 stress/codegen |
+| driver | native conformance (40 programs + @test file, via `saq test`) + errors (37 cases) + 4 stress/codegen |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 40 native conformance programs + 37 diagnostic cases + fuzz |
+| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 41 native conformance programs + 37 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

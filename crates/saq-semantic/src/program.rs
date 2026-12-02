@@ -1151,6 +1151,12 @@ impl ProgramContext {
                 Ok(Ty::Dyn(ids))
             }
             TypeKind::Named { path, args } => {
+                if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
+                    return Ok(Ty::Param(format!(
+                        "{}.{}",
+                        path.segments[0], path.segments[1]
+                    )));
+                }
                 if path.segments.len() == 2 && path.segments[0] == "Self" {
                     if self_ty.is_none() {
                         return Err(Diagnostic::error(

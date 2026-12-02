@@ -58,6 +58,8 @@ union-find-style table with occurs check.
   effect checking use one code path.
 - `Self.Item` is represented as `Param("Self.Item")` in trait signatures and
   substituted from the impl associated-type map before body checking/codegen.
+- Generic projections `T.Item` are represented as `Param("T.Item")` and mapped
+  at instantiation by consulting the bound trait's concrete impl (`add_associated_type_subst`).
 - Generic calls create fresh variables for type params, unify argument/return
   types, and require `find_impl` for each bound.
 - Dynamic dispatch creates a vtable in the backend; the method slot order is the
@@ -109,6 +111,9 @@ The backend emits deterministic drops for owned values:
 - `string` values own a heap copy created from the static literal bytes;
 - closure values own a refcount-free env with a hidden drop-fn header; dropping a
   closure recursively drops captures and frees the env;
+- `Task` handles carry frame-drop and result-drop callbacks; cancellation drops
+  partially initialized frame locals, and unawaited destruction drops a
+  completed result. Await transfers result ownership before task destruction;
 - `Task` handles are destroyed if still live;
 - structs/enums/arrays recursively drop active fields/elements.
 
