@@ -1,0 +1,32 @@
+// expect: 42
+// expect: 43
+module test.trait_gat_lifetime;
+
+trait View<'a> {
+    type Item<'b>;
+    fn view(self: &'a Self) -> Self.Item<'a>;
+}
+
+struct Holder { value: i64; }
+
+impl<'a> View<'a> for Holder {
+    type Item<'b> = &'b i64;
+    fn view(self: &'a Holder) -> &'a i64 effect pure {
+        return &self.value;
+    }
+}
+
+fn read<'a, V: View<'a>>(value: &'a V) -> V.Item<'a> {
+    return value.view();
+}
+
+fn main() -> i64 {
+    let first = Holder { value: 42 };
+    let reference = first.view();
+    print(*reference);
+    print("\n");
+    let second = Holder { value: 43 };
+    print(*read(&second));
+    print("\n");
+    return 0;
+}

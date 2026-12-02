@@ -523,6 +523,10 @@ export trait Maker {
     type Item<T>;
     fn make_i64(self: &Self, value: i64) -> Self.Item<i64>;
 }
+export trait View<'a> {
+    type Item<'b>;
+    fn view(self: &'a Self) -> Self.Item<'a>;
+}
 export struct Box2 {}
 export struct Pair<T> { value: T; }
 impl Maker for Box2 {
@@ -568,6 +572,16 @@ export fn main() -> i64 {
         serde_json::json!([["Item", ["T"]]])
     );
     assert_eq!(maker["associated_types"], serde_json::json!([["Item", []]]));
+    let view = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "View")
+        .expect("View interface");
+    assert_eq!(
+        view["associated_type_lifetimes"],
+        serde_json::json!([["Item", ["'b"]]])
+    );
 }
 
 #[test]

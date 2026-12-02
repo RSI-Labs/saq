@@ -1299,7 +1299,13 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
                             .filter(|generic| matches!(generic.kind, GenericKind::Type))
                             .map(|generic| generic.name.clone())
                             .collect::<Vec<_>>();
-                        if params.is_empty() {
+                        let lifetimes = value
+                            .generics
+                            .iter()
+                            .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                            .map(|generic| generic.name.clone())
+                            .collect::<Vec<_>>();
+                        if params.is_empty() && lifetimes.is_empty() {
                             subst
                                 .types
                                 .entry(format!("{}.{}", generic.name, associated))
@@ -1308,7 +1314,11 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
                             subst
                                 .assoc
                                 .entry(format!("{}.{}", generic.name, associated))
-                                .or_insert(crate::ty::AssocTemplate { params, value: ty });
+                                .or_insert(crate::ty::AssocTemplate {
+                                    params,
+                                    lifetimes,
+                                    value: ty,
+                                });
                         }
                     }
                 }

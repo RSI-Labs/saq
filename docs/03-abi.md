@@ -112,8 +112,9 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 ```
 
 Trait interface entries include associated type names/bounds and a separate
-`associated_type_params` list for generic associated types (GATs), for example
-`[["Item", ["T"]]]`. Default methods occupy ordinary trait method slots; the
+`associated_type_params` / `associated_type_lifetimes` lists for generic
+associated types (GATs), for example `[["Item", ["T"]]]` and
+`[["Item", ["'a"]]]`. Default methods occupy ordinary trait method slots; the
 vtable points at the impl-specialized default body just like an explicit
 method.
 

@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 56 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 57 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 57 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 58 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -94,7 +94,10 @@ GAT coverage (`trait_gat.saq` and the build integration
 `generic_associated_types_cross_modules_and_interface_metadata`) declares
 `type Item<T>`, implements it as `Pair<T>`, calls a generic projection
 `M.Item<i64>` from another module, and checks `associated_type_params` in the
-module interface. An arity mismatch reports `S058`.
+module interface. Lifetime GAT coverage (`trait_gat_lifetime.saq`) uses
+`type Item<'a> = &'a i64`, a trait lifetime and `V.Item<'a>` from a generic
+function; interface `associated_type_lifetimes` is checked. An arity mismatch
+reports `S058`.
 
 Erased generic root-map coverage (`erased_generic_root_maps_keep_gc_values_alive`)
 builds a cross-module `identity_after_collect<T>` and
@@ -233,10 +236,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (56 programs + @test file, via `saq test`) + errors (91 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
+| driver | native conformance (57 programs + @test file, via `saq test`) + errors (91 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
 | build | 3 unit + 20 integration |
 | server | 12 integration |
-| **Total test functions** | 112 Rust test functions (111 passed, 1 native-conformance runner ignored) + 57 native conformance programs + 91 diagnostic cases + fuzz |
+| **Total test functions** | 112 Rust test functions (111 passed, 1 native-conformance runner ignored) + 58 native conformance programs + 91 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

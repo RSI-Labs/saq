@@ -151,8 +151,9 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   ```
   Projections with arguments are represented separately from plain type
   parameters and are instantiated from impl-provided templates (`Item<T>`).
-  GAT parameters currently support type parameters only; lifetime/const GAT
-  parameters and higher-kinded type constructors are rejected.
+  GAT parameters support type and lifetime parameters (for example
+  `type Item<'a> = &'a i64`); const GAT parameters and higher-kinded type
+  constructors are rejected.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

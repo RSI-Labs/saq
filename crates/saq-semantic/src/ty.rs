@@ -190,6 +190,7 @@ pub enum Ty {
         base: Box<Ty>,
         name: String,
         args: Vec<Ty>,
+        lifetimes: Vec<Lifetime>,
     },
     /// A fresh inference variable.
     Infer(u32),
@@ -393,10 +394,19 @@ impl Ty {
             },
             Self::Task(element) => Self::Task(Box::new(element.substitute(subst))),
             Self::Range(element) => Self::Range(Box::new(element.substitute(subst))),
-            Self::Assoc { base, name, args } => {
+            Self::Assoc {
+                base,
+                name,
+                args,
+                lifetimes,
+            } => {
                 let args = args
                     .iter()
                     .map(|arg| arg.substitute(subst))
+                    .collect::<Vec<_>>();
+                let lifetimes = lifetimes
+                    .iter()
+                    .map(|lifetime| lifetime.substitute(subst))
                     .collect::<Vec<_>>();
                 let key = match base.as_ref() {
                     Self::Param(base_name) => format!("{base_name}.{name}"),
@@ -407,9 +417,15 @@ impl Ty {
                     for (param, arg) in template.params.iter().zip(&args) {
                         local.types.insert(param.clone(), arg.clone());
                     }
+                    for (param, lifetime) in template.lifetimes.iter().zip(&lifetimes) {
+                        local.lifetimes.insert(
+                            param.clone(),
+                            lifetime.name().map(str::to_string).unwrap_or_default(),
+                        );
+                    }
                     return template.value.substitute(&local);
                 }
-                if args.is_empty() {
+                if args.is_empty() && lifetimes.is_empty() {
                     if let Some(ty) = subst.types.get(&key) {
                         return ty.clone();
                     }
@@ -418,6 +434,7 @@ impl Ty {
                     base: Box::new(base.substitute(subst)),
                     name: name.clone(),
                     args,
+                    lifetimes,
                 }
             }
             Self::Param(name) => subst
@@ -564,14 +581,28 @@ impl fmt::Display for Ty {
             Self::Task(inner) => write!(f, "Task<{inner}>"),
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::Param(name) => f.write_str(name),
-            Self::Assoc { base, name, args } => {
+            Self::Assoc {
+                base,
+                name,
+                args,
+                lifetimes,
+            } => {
                 write!(f, "{base}.{name}")?;
-                if !args.is_empty() {
+                if !lifetimes.is_empty() || !args.is_empty() {
                     write!(f, "<")?;
-                    for (index, arg) in args.iter().enumerate() {
-                        if index > 0 {
+                    let mut first = true;
+                    for lifetime in lifetimes {
+                        if !first {
                             write!(f, ", ")?;
                         }
+                        first = false;
+                        write!(f, "{lifetime}")?;
+                    }
+                    for arg in args {
+                        if !first {
+                            write!(f, ", ")?;
+                        }
+                        first = false;
                         write!(f, "{arg}")?;
                     }
                     write!(f, ">")?;
@@ -588,6 +619,7 @@ impl fmt::Display for Ty {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssocTemplate {
     pub params: Vec<String>,
+    pub lifetimes: Vec<String>,
     pub value: Ty,
 }
 
@@ -628,6 +660,7 @@ impl Subst {
                 name.clone(),
                 AssocTemplate {
                     params: template.params.clone(),
+                    lifetimes: template.lifetimes.clone(),
                     value: template.value.substitute(self),
                 },
             );
@@ -731,11 +764,13 @@ impl Inference {
                     base: a_base,
                     name: a_name,
                     args: a_args,
+                    ..
                 },
                 Ty::Assoc {
                     base: b_base,
                     name: b_name,
                     args: b_args,
+                    ..
                 },
             ) if a_name == b_name && a_args.len() == b_args.len() => {
                 if let UnifyResult::Error(message) = self.unify(a_base, b_base) {

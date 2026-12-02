@@ -102,6 +102,8 @@ pub struct InterfaceTrait {
     pub associated_types: Vec<(String, Vec<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associated_type_params: Vec<(String, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated_type_lifetimes: Vec<(String, Vec<String>)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
 }
 
@@ -419,6 +421,19 @@ impl ModuleInterface {
                             .map(|generic| generic.name.clone())
                             .collect::<Vec<_>>();
                         (!params.is_empty()).then(|| (name.clone(), params))
+                    })
+                    .collect(),
+                associated_type_lifetimes: trait_def
+                    .associated_types
+                    .iter()
+                    .filter_map(|(name, associated)| {
+                        let lifetimes = associated
+                            .generics
+                            .iter()
+                            .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                            .map(|generic| format!("'{}", generic.name))
+                            .collect::<Vec<_>>();
+                        (!lifetimes.is_empty()).then(|| (name.clone(), lifetimes))
                     })
                     .collect(),
                 methods: trait_def

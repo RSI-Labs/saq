@@ -5269,7 +5269,13 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
                     .filter(|generic| matches!(generic.kind, GenericKind::Type))
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>();
-                if params.is_empty() {
+                let lifetimes = value
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>();
+                if params.is_empty() && lifetimes.is_empty() {
                     subst
                         .types
                         .insert(format!("Self.{name}"), value.ty.substitute(&subst));
@@ -5278,6 +5284,7 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
                         format!("Self.{name}"),
                         crate::ty::AssocTemplate {
                             params,
+                            lifetimes,
                             value: value.ty.substitute(&subst),
                         },
                     );

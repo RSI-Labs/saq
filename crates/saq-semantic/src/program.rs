@@ -515,12 +515,12 @@ impl ProgramContext {
                 let generics = self.resolve_generics(&module, &associated.generics, None);
                 if generics
                     .iter()
-                    .any(|generic| !matches!(generic.kind, GenericKind::Type))
+                    .any(|generic| matches!(generic.kind, GenericKind::Const(_)))
                 {
                     self.error(
                         "S059",
                         format!(
-                            "associated type `{}` currently supports type parameters only",
+                            "associated type `{}` currently supports type and lifetime parameters only",
                             associated.name
                         ),
                         associated.span,
@@ -885,12 +885,12 @@ impl ProgramContext {
             let generics = self.resolve_generics(module, &associated.generics, Some(&self_ty));
             if generics
                 .iter()
-                .any(|generic| !matches!(generic.kind, GenericKind::Type))
+                .any(|generic| matches!(generic.kind, GenericKind::Const(_)))
             {
                 self.error(
                     "S059",
                     format!(
-                        "associated type `{}` currently supports type parameters only",
+                        "associated type `{}` currently supports type and lifetime parameters only",
                         associated.name
                     ),
                     associated.span,
@@ -910,16 +910,8 @@ impl ProgramContext {
             if let Some(trait_decl) = self.traits.get(trait_id).cloned() {
                 for associated in &trait_decl.associated_types {
                     if let Some(value) = associated_types.get(&associated.name) {
-                        let declared = associated
-                            .generics
-                            .iter()
-                            .filter(|generic| matches!(generic.kind, GenericParamKind::Type))
-                            .count();
-                        let supplied = value
-                            .generics
-                            .iter()
-                            .filter(|generic| matches!(generic.kind, GenericKind::Type))
-                            .count();
+                        let declared = associated.generics.len();
+                        let supplied = value.generics.len();
                         if declared != supplied {
                             self.error(
                                 "S058",
@@ -1154,7 +1146,13 @@ impl ProgramContext {
                     .filter(|generic| matches!(generic.kind, GenericKind::Type))
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>();
-                if params.is_empty() {
+                let lifetimes = value
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>();
+                if params.is_empty() && lifetimes.is_empty() {
                     assoc_subst
                         .types
                         .insert(format!("Self.{name}"), value.ty.clone());
@@ -1163,6 +1161,7 @@ impl ProgramContext {
                         format!("Self.{name}"),
                         crate::ty::AssocTemplate {
                             params,
+                            lifetimes,
                             value: value.ty.clone(),
                         },
                     );
@@ -1579,7 +1578,11 @@ impl ProgramContext {
             } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
                     let args = self.resolve_args(module, args, generics, self_ty, depth)?;
-                    if args.is_empty() {
+                    let lifetime_args = lifetimes
+                        .iter()
+                        .map(crate::ty::Lifetime::named)
+                        .collect::<Vec<_>>();
+                    if args.is_empty() && lifetime_args.is_empty() {
                         return Ok(Ty::Param(format!(
                             "{}.{}",
                             path.segments[0], path.segments[1]
@@ -1589,6 +1592,7 @@ impl ProgramContext {
                         base: Box::new(Ty::Param(path.segments[0].clone())),
                         name: path.segments[1].clone(),
                         args,
+                        lifetimes: lifetime_args,
                     });
                 }
                 if path.segments.len() == 2 && path.segments[0] == "Self" {
@@ -1600,13 +1604,18 @@ impl ProgramContext {
                         .at(path.span));
                     }
                     let args = self.resolve_args(module, args, generics, self_ty, depth)?;
-                    if args.is_empty() {
+                    let lifetime_args = lifetimes
+                        .iter()
+                        .map(crate::ty::Lifetime::named)
+                        .collect::<Vec<_>>();
+                    if args.is_empty() && lifetime_args.is_empty() {
                         return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
                     }
                     return Ok(Ty::Assoc {
                         base: Box::new(Ty::Param("Self".into())),
                         name: path.segments[1].clone(),
                         args,
+                        lifetimes: lifetime_args,
                     });
                 }
                 if path.segments.len() == 1 && matches!(path.last(), "Rc" | "Gc") {
