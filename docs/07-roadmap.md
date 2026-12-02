@@ -61,7 +61,7 @@ distribution, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
-- Automatic drop glue, smart pointers and general GC.
+- Smart pointers, tracing GC and cross-module drop specialization.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - Trait inheritance, specialization, and generic projections through bound

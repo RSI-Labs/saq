@@ -37,6 +37,7 @@ input/output boundary and can be cached independently.
 | Hybrid generics + const generics | in-module monomorphization; cross-module type-erased dictionary ABI |
 | Effect set propagation and policy | `effects.rs` fixed point |
 | Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |
+| Deterministic drop glue | strings/closures/tasks/structs/enums/arrays, idempotent move-zeroing |
 | Contracts (`requires`, `ensures`, `old`, `result`, invariant) | checker + LLVM runtime checks |
 | Async/await as opaque handle | heap-frame poll state machine + cooperative Task runtime |
 | Exhaustive matching with bindings/guards | checker coverage + codegen |

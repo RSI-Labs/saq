@@ -69,7 +69,7 @@ The stable boundary records types by structural spelling. Current native layout:
 | `i16/u16` | `i16` |
 | `i32/u32/f32/char` | `i32`/`float` (char `i32`) |
 | `i64/u64/usize/f64` | `i64`/`double` |
-| `string` | `{ ptr, i64 }` |
+| `string` | `{ ptr, i64 }` (owned heap bytes; static literals are copied) |
 | `[]T` | `{ ptr, i64 }` |
 | `&T`, `&mut T`, `*T`, `fn` | `ptr` |
 | `[T; N]` | `[N x T]` |

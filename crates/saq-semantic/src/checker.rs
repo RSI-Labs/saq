@@ -3007,6 +3007,7 @@ impl<'a> FunctionChecker<'a> {
             "len" => Intrinsic::Len,
             "size_of" => Intrinsic::SizeOf,
             "yield_now" => Intrinsic::YieldNow,
+            "alloc_balance" => Intrinsic::AllocBalance,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -3227,6 +3228,19 @@ impl<'a> FunctionChecker<'a> {
                         args: vec![left, right],
                     },
                     Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::AllocBalance => {
+                if !args.is_empty() {
+                    self.error("T128", "`alloc_balance()` takes no arguments", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::AllocBalance),
+                        args: Vec::new(),
+                    },
+                    Ty::I64,
                     span,
                 ));
             }

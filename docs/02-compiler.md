@@ -102,6 +102,22 @@ local reference returns, write through `&`, and move-out-of-reference.
   backend at construction and after field assignment.
 - Contract mode `off` suppresses runtime checks in codegen.
 
+## Drop glue
+
+The backend emits deterministic drops for owned values:
+
+- `string` values own a heap copy created from the static literal bytes;
+- closure values own a refcount-free env with a hidden drop-fn header; dropping a
+  closure recursively drops captures and frees the env;
+- `Task` handles are destroyed if still live;
+- structs/enums/arrays recursively drop active fields/elements.
+
+Moves zero the source storage, so a later scope/function drop is idempotent (a
+null pointer or zeroinitializer is a no-op). Locals are zero-initialized at
+entry; block exits drop declarations in reverse order and function exits drop
+remaining locals/parameters. `alloc_balance()` exposes the runtime allocation
+ledger for leak checks.
+
 ## HIR and lowering
 
 HIR is name-resolved and fully typed:

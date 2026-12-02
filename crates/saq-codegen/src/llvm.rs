@@ -61,6 +61,9 @@ struct Backend<'a> {
     pending: Vec<(HirFunction, String, bool)>,
     pending_erased: Vec<(HirFunction, String)>,
     dictionary_map: HashMap<String, String>,
+    closure_drop_map: HashMap<String, String>,
+    drop_functions: String,
+    drop_counter: usize,
     errors: Vec<Diagnostic>,
     entry_symbol: Option<String>,
     invariant_map: HashMap<String, String>,
@@ -90,6 +93,9 @@ impl<'a> Backend<'a> {
             pending: Vec::new(),
             pending_erased: Vec::new(),
             dictionary_map: HashMap::new(),
+            closure_drop_map: HashMap::new(),
+            drop_functions: String::new(),
+            drop_counter: 0,
             errors: Vec::new(),
             entry_symbol: None,
             invariant_map: HashMap::new(),
@@ -197,6 +203,12 @@ impl<'a> Backend<'a> {
             ("saq_task_block_on", "declare ptr @saq_task_block_on(ptr)"),
             ("saq_task_cancel", "declare void @saq_task_cancel(ptr)"),
             ("saq_task_yield", "declare ptr @saq_task_yield()"),
+            (
+                "saq_live_allocations",
+                "declare i64 @saq_live_allocations()",
+            ),
+            ("saq_str_clone", "declare ptr @saq_str_clone(ptr, i64)"),
+            ("saq_str_free", "declare void @saq_str_free(ptr)"),
             (
                 "llvm.memcpy",
                 "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
@@ -347,6 +359,7 @@ impl<'a> Backend<'a> {
         }
         output.push_str(&self.vtables);
         output.push_str(&self.globals);
+        output.push_str(&self.drop_functions);
         for declaration in &self.declarations {
             let _ = writeln!(output, "{declaration}");
         }
@@ -628,6 +641,44 @@ impl<'a> Backend<'a> {
         }
     }
 
+    fn ensure_closure_drop(&mut self, captures: &[Ty]) -> Result<String, String> {
+        let key = captures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Some(symbol) = self.closure_drop_map.get(&key) {
+            return Ok(symbol.clone());
+        }
+        let symbol = format!("saq_closure_drop_{}", self.drop_counter);
+        self.drop_counter += 1;
+        let env_ty = layout::closure_env_ty(self.program, captures)?;
+        let mut generator = DropGen::new(
+            self.program,
+            Subst::default(),
+            format!("closure_drop_{}", self.drop_counter),
+        );
+        for (index, ty) in captures.iter().enumerate() {
+            if !ty_needs_drop(self.program, ty, &Subst::default()) {
+                continue;
+            }
+            let field = generator.temp();
+            generator.line(&format!(
+                "{field} = getelementptr inbounds {env_ty}, ptr %env, i32 0, i32 {}",
+                index + 1
+            ));
+            generator.emit(ty, &field)?;
+        }
+        let _ = writeln!(
+            self.drop_functions,
+            "define internal void @{symbol}(ptr %env) {{\nentry:"
+        );
+        self.drop_functions.push_str(&generator.out);
+        self.drop_functions.push_str("  ret void\n}\n");
+        self.closure_drop_map.insert(key, symbol.clone());
+        Ok(symbol)
+    }
+
     fn ensure_vtable(&mut self, traits: &[String], self_ty: &Ty) -> Result<String, String> {
         let key = format!("{}|{}", traits.join("+"), self_ty);
         if let Some(symbol) = self.vtable_map.get(&key) {
@@ -890,6 +941,223 @@ impl Value {
             repr: String::new(),
             ty: Ty::Void,
         }
+    }
+}
+
+fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
+    match ty.substitute(subst) {
+        Ty::String | Ty::Task(_) | Ty::Closure { .. } => true,
+        Ty::Struct(path) => program
+            .structs
+            .get(&format!("{}::{}", path.module, path.name))
+            .map(|structure| {
+                let inner = layout::type_subst(&structure.generics, &path.args);
+                structure.fields.iter().any(|field| {
+                    ty_needs_drop(program, &field.ty.substitute(&inner), &Subst::default())
+                })
+            })
+            .unwrap_or(false),
+        Ty::Enum(path) => program
+            .enums
+            .get(&format!("{}::{}", path.module, path.name))
+            .map(|enumeration| {
+                let inner = layout::type_subst(&enumeration.generics, &path.args);
+                enumeration.variants.iter().any(|variant| {
+                    variant.fields.iter().any(|field| {
+                        ty_needs_drop(program, &field.ty.substitute(&inner), &Subst::default())
+                    })
+                })
+            })
+            .unwrap_or(false),
+        Ty::Array(element, ArraySize::Const(_)) => {
+            ty_needs_drop(program, &element, &Subst::default())
+        }
+        _ => false,
+    }
+}
+
+struct DropGen<'a> {
+    program: &'a HirProgram,
+    subst: Subst,
+    prefix: String,
+    temp_counter: usize,
+    label_counter: usize,
+    out: String,
+}
+
+impl<'a> DropGen<'a> {
+    fn new(program: &'a HirProgram, subst: Subst, prefix: String) -> Self {
+        Self {
+            program,
+            subst,
+            prefix,
+            temp_counter: 0,
+            label_counter: 0,
+            out: String::new(),
+        }
+    }
+
+    fn temp(&mut self) -> String {
+        let name = format!("%{}.t{}", self.prefix, self.temp_counter);
+        self.temp_counter += 1;
+        name
+    }
+
+    fn label(&mut self, prefix: &str) -> String {
+        let name = format!("{}.{}.{}", self.prefix, prefix, self.label_counter);
+        self.label_counter += 1;
+        name
+    }
+
+    fn line(&mut self, line: &str) {
+        let _ = writeln!(self.out, "  {line}");
+    }
+
+    fn emit(&mut self, ty: &Ty, addr: &str) -> Result<(), String> {
+        let ty = ty.substitute(&self.subst);
+        match &ty {
+            Ty::String => {
+                let value = self.temp();
+                self.line(&format!("{value} = load ptr, ptr {addr}"));
+                self.conditional_free(&value, addr, "saq_str_free");
+            }
+            Ty::Task(_) => {
+                let value = self.temp();
+                self.line(&format!("{value} = load ptr, ptr {addr}"));
+                self.conditional_free(&value, addr, "saq_task_destroy");
+            }
+            Ty::Closure { .. } => {
+                let env_slot = self.temp();
+                self.line(&format!(
+                    "{env_slot} = getelementptr inbounds {{ ptr, ptr }}, ptr {addr}, i32 0, i32 1"
+                ));
+                let env = self.temp();
+                self.line(&format!("{env} = load ptr, ptr {env_slot}"));
+                let done = self.label("closure.done");
+                let drop = self.label("closure.drop");
+                let present = self.temp();
+                self.line(&format!("{present} = icmp ne ptr {env}, null"));
+                self.line(&format!("br i1 {present}, label %{drop}, label %{done}"));
+                let _ = writeln!(self.out, "{drop}:");
+                let function = self.temp();
+                self.line(&format!("{function} = load ptr, ptr {env}"));
+                self.line(&format!("call void {function}(ptr {env})"));
+                self.line(&format!("call void @saq_free(ptr {env})"));
+                self.line(&format!("store ptr null, ptr {env_slot}"));
+                self.line(&format!("br label %{done}"));
+                let _ = writeln!(self.out, "{done}:");
+            }
+            Ty::Struct(path) => {
+                let Some(structure) = self
+                    .program
+                    .structs
+                    .get(&format!("{}::{}", path.module, path.name))
+                else {
+                    return Ok(());
+                };
+                let inner = layout::type_subst(&structure.generics, &path.args);
+                let struct_ty = layout::struct_llvm_ty(self.program, structure, &path.args)?;
+                for (index, field) in structure.fields.iter().enumerate() {
+                    let field_ty = field.ty.substitute(&inner);
+                    if !ty_needs_drop(self.program, &field_ty, &Subst::default()) {
+                        continue;
+                    }
+                    let field_addr = self.temp();
+                    self.line(&format!(
+                        "{field_addr} = getelementptr inbounds {struct_ty}, ptr {addr}, i32 0, i32 {index}"
+                    ));
+                    self.emit(&field_ty, &field_addr)?;
+                }
+            }
+            Ty::Enum(path) => {
+                let Some(enumeration) = self
+                    .program
+                    .enums
+                    .get(&format!("{}::{}", path.module, path.name))
+                else {
+                    return Ok(());
+                };
+                let (enum_layout, _) =
+                    layout::enum_layout(self.program, enumeration, &path.args, 0)?;
+                let enum_ty = layout::enum_llvm_ty(self.program, enumeration, &path.args)?;
+                let tag_ptr = self.temp();
+                self.line(&format!(
+                    "{tag_ptr} = getelementptr inbounds {enum_ty}, ptr {addr}, i32 0, i32 0"
+                ));
+                let tag = self.temp();
+                self.line(&format!("{tag} = load i32, ptr {tag_ptr}"));
+                let done = self.label("enum.done");
+                let mut labels = Vec::new();
+                for (index, _) in enumeration.variants.iter().enumerate() {
+                    labels.push((index, self.label("enum.arm")));
+                }
+                let cases = labels
+                    .iter()
+                    .map(|(index, label)| format!("i32 {index}, label %{label}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.line(&format!("switch i32 {tag}, label %{done} [ {cases} ]"));
+                let inner = layout::type_subst(&enumeration.generics, &path.args);
+                for (variant_index, variant) in enumeration.variants.iter().enumerate() {
+                    let label = labels[variant_index].1.clone();
+                    let _ = writeln!(self.out, "{label}:");
+                    if !variant.fields.is_empty() {
+                        let payload = self.temp();
+                        self.line(&format!(
+                            "{payload} = getelementptr inbounds i8, ptr {addr}, i64 {}",
+                            enum_layout.payload_offset
+                        ));
+                        let variant_ty = layout::variant_llvm_ty(
+                            self.program,
+                            enumeration,
+                            variant_index,
+                            &path.args,
+                        )?;
+                        for (field_index, field) in variant.fields.iter().enumerate() {
+                            let field_ty = field.ty.substitute(&inner);
+                            if !ty_needs_drop(self.program, &field_ty, &Subst::default()) {
+                                continue;
+                            }
+                            let field_addr = self.temp();
+                            self.line(&format!(
+                                "{field_addr} = getelementptr inbounds {variant_ty}, ptr {payload}, i32 0, i32 {field_index}"
+                            ));
+                            self.emit(&field_ty, &field_addr)?;
+                        }
+                    }
+                    self.line(&format!("br label %{done}"));
+                }
+                let _ = writeln!(self.out, "{done}:");
+            }
+            Ty::Array(element, ArraySize::Const(length)) => {
+                if !ty_needs_drop(self.program, element, &Subst::default()) {
+                    return Ok(());
+                }
+                let array_ty = layout::llvm_ty(self.program, &ty, &Subst::default())?;
+                for index in 0..*length {
+                    let element_addr = self.temp();
+                    self.line(&format!(
+                        "{element_addr} = getelementptr inbounds {array_ty}, ptr {addr}, i64 0, i64 {index}"
+                    ));
+                    self.emit(element, &element_addr)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn conditional_free(&mut self, value: &str, addr: &str, function: &str) {
+        let done = self.label("free.done");
+        let free = self.label("free");
+        let present = self.temp();
+        self.line(&format!("{present} = icmp ne ptr {value}, null"));
+        self.line(&format!("br i1 {present}, label %{free}, label %{done}"));
+        let _ = writeln!(self.out, "{free}:");
+        self.line(&format!("call void @{function}(ptr {value})"));
+        self.line(&format!("store ptr null, ptr {addr}"));
+        self.line(&format!("br label %{done}"));
+        let _ = writeln!(self.out, "{done}:");
     }
 }
 
@@ -1400,6 +1668,7 @@ struct FunctionGen<'a, 'b> {
     local_types: HashMap<LocalId, Ty>,
     loop_stack: Vec<(String, String)>,
     old_values: HashMap<usize, String>,
+    old_types: HashMap<usize, Ty>,
     current_span: Span,
     linkonce: bool,
     async_frame: Option<AsyncFrameInfo>,
@@ -1452,6 +1721,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             local_types,
             loop_stack: Vec::new(),
             old_values: HashMap::new(),
+            old_types: HashMap::new(),
             current_span: function.span,
             linkonce,
             async_frame,
@@ -1530,7 +1800,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let slot = self.alloca(&llvm_ty);
                 let _ = writeln!(
                     self.entry_allocas,
-                    "  %ep{index} = getelementptr inbounds {env_ty}, ptr %env, i32 0, i32 {index}"
+                    "  %ep{index} = getelementptr inbounds {env_ty}, ptr %env, i32 0, i32 {}",
+                    index + 1
                 );
                 let _ = writeln!(
                     self.entry_allocas,
@@ -1632,6 +1903,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.label(&ok);
             }
         }
+        self.drop_all_locals()?;
         if let Some(ret_slot) = &self.ret_slot {
             let _ = writeln!(self.body, "  %retval = load {ret_ty}, ptr {ret_slot}");
             let _ = writeln!(self.body, "  ret {ret_ty} %retval");
@@ -1866,6 +2138,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.label(&ok);
             }
         }
+        self.drop_all_locals()?;
         let _ = writeln!(
             self.body,
             "  call void @saq_task_complete(ptr %task, ptr {ret_slot}, i64 {})",
@@ -1953,7 +2226,14 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             } else {
                 layout::llvm_ty(self.backend.program, ty, &self.subst)?
             };
-            Ok(self.alloca(&llvm_ty))
+            let slot = self.alloca(&llvm_ty);
+            if ty_needs_drop(self.backend.program, ty, &self.subst) {
+                let _ = writeln!(
+                    self.entry_allocas,
+                    "  store {llvm_ty} zeroinitializer, ptr {slot}"
+                );
+            }
+            Ok(slot)
         }
     }
 
@@ -2037,10 +2317,12 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
 
     fn string_value(&mut self, content: &str) -> Result<(String, String), String> {
         let symbol = self.backend.intern_string(content);
+        let data = self.temp();
         let first = self.temp();
         let second = self.temp();
         let setup = format!(
-            "  {first} = insertvalue {{ ptr, i64 }} undef, ptr {symbol}, 0\n  {second} = insertvalue {{ ptr, i64 }} {first}, i64 {}, 1\n",
+            "  {data} = call ptr @saq_str_clone(ptr {symbol}, i64 {})\n  {first} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n  {second} = insertvalue {{ ptr, i64 }} {first}, i64 {}, 1\n",
+            content.len(),
             content.len()
         );
         Ok((setup, second))
@@ -2072,6 +2354,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 };
                 self.emit(&format!("store {llvm_ty} {}, ptr {slot}", value.repr));
                 self.old_values.insert(key, slot);
+                self.old_types.insert(key, value.ty.clone());
                 Ok(())
             }
             HirExprKind::Unary { expr, .. }
@@ -2153,16 +2436,30 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
     // statements
 
     fn gen_block(&mut self, block: &HirBlock) -> Result<Option<Value>, String> {
+        let mut owned = Vec::new();
         for statement in &block.statements {
+            if let HirStmtKind::Let { slot, ty, .. } = &statement.kind {
+                if self.needs_drop(ty) {
+                    owned.push((*slot, ty.clone()));
+                }
+            }
             self.gen_stmt(statement)?;
             if self.terminated {
                 return Ok(None);
             }
         }
-        match &block.tail {
-            Some(tail) => Ok(Some(self.gen_expr(tail)?)),
-            None => Ok(None),
+        let tail = match &block.tail {
+            Some(tail) => Some(self.gen_expr(tail)?),
+            None => None,
+        };
+        if !self.terminated {
+            for (slot, ty) in owned.into_iter().rev() {
+                if let Some(addr) = self.locals.get(&slot).cloned() {
+                    self.drop_value(&ty, &addr)?;
+                }
+            }
         }
+        Ok(tail)
     }
 
     fn gen_stmt(&mut self, statement: &HirStmt) -> Result<(), String> {
@@ -2443,7 +2740,15 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     self.emit(&format!("{extended} = zext i8 {loaded} to i32"));
                     self.emit(&format!("store i32 {extended}, ptr {var_slot}"));
                 } else {
+                    if kind == ForKind::Array && self.needs_drop(&element) {
+                        self.drop_value(&element, &var_slot)?;
+                    }
                     self.emit(&format!("store {element_llvm} {loaded}, ptr {var_slot}"));
+                    if kind == ForKind::Array && self.needs_drop(&element) {
+                        self.emit(&format!(
+                            "store {element_llvm} zeroinitializer, ptr {element_ptr}"
+                        ));
+                    }
                 }
                 self.loop_stack.push((exit.clone(), step.clone()));
                 let _ = self.gen_block(body)?;
@@ -2519,12 +2824,22 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     .get(slot)
                     .cloned()
                     .ok_or_else(|| format!("unknown local {slot}"))?;
-                self.load_value(&expr.ty, &addr)
+                let value = self.load_value(&expr.ty, &addr)?;
+                if self.needs_drop(&expr.ty) {
+                    let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
+                    self.emit(&format!("store {llvm_ty} zeroinitializer, ptr {addr}"));
+                }
+                Ok(value)
             }
             HirExprKind::Const(id) => self.gen_const(id, &expr.ty),
             HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
                 let addr = self.gen_place_addr(expr)?;
-                self.load_value(&expr.ty, &addr)
+                let value = self.load_value(&expr.ty, &addr)?;
+                if self.needs_drop(&expr.ty) {
+                    let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
+                    self.emit(&format!("store {llvm_ty} zeroinitializer, ptr {addr}"));
+                }
+                Ok(value)
             }
             HirExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
@@ -2679,6 +2994,83 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     ty: expr.ty.clone(),
                 })
             }
+        }
+    }
+
+    fn needs_drop(&self, ty: &Ty) -> bool {
+        ty_needs_drop(self.backend.program, ty, &self.subst)
+    }
+
+    fn drop_value(&mut self, ty: &Ty, addr: &str) -> Result<(), String> {
+        if !self.needs_drop(ty) {
+            return Ok(());
+        }
+        let prefix = self.label_name("drop");
+        let mut generator = DropGen::new(self.backend.program, self.subst.clone(), prefix);
+        generator.emit(ty, addr)?;
+        self.body.push_str(&generator.out);
+        Ok(())
+    }
+
+    fn drop_all_locals(&mut self) -> Result<(), String> {
+        let captures = self
+            .function
+            .captures
+            .iter()
+            .map(|capture| capture.slot)
+            .collect::<BTreeSet<_>>();
+        let mut locals = self
+            .local_types
+            .iter()
+            .map(|(slot, ty)| (*slot, ty.clone()))
+            .collect::<Vec<_>>();
+        locals.sort_by_key(|(slot, _)| std::cmp::Reverse(*slot));
+        for (slot, ty) in locals {
+            if captures.contains(&slot) || !self.needs_drop(&ty) {
+                continue;
+            }
+            let Some(addr) = self.locals.get(&slot).cloned() else {
+                continue;
+            };
+            if self.ret_slot.as_deref() == Some(addr.as_str()) {
+                continue;
+            }
+            self.drop_value(&ty, &addr)?;
+        }
+        let mut old_values = self
+            .old_types
+            .iter()
+            .filter_map(|(key, ty)| {
+                self.old_values
+                    .get(key)
+                    .cloned()
+                    .map(|addr| (addr, ty.clone()))
+            })
+            .collect::<Vec<_>>();
+        old_values.sort_by(|a, b| b.0.cmp(&a.0));
+        for (addr, ty) in old_values {
+            if self.needs_drop(&ty) {
+                self.drop_value(&ty, &addr)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_expr_no_move(&mut self, expr: &HirExpr) -> Result<Value, String> {
+        match &expr.kind {
+            HirExprKind::Local(slot) => {
+                let addr = self
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown local {slot}"))?;
+                self.load_value(&expr.ty, &addr)
+            }
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
+                let addr = self.gen_place_addr(expr)?;
+                self.load_value(&expr.ty, &addr)
+            }
+            _ => self.gen_expr(expr),
         }
     }
 
@@ -3023,6 +3415,20 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         }
     }
 
+    fn drop_pattern_bindings(&mut self, pattern: &HirPattern) -> Result<(), String> {
+        let mut bindings = Vec::new();
+        collect_pattern_bindings(pattern, &mut bindings);
+        for (slot, ty) in bindings.into_iter().rev() {
+            if !self.needs_drop(&ty) {
+                continue;
+            }
+            if let Some(addr) = self.locals.get(&slot).cloned() {
+                self.drop_value(&ty, &addr)?;
+            }
+        }
+        Ok(())
+    }
+
     fn gen_match(
         &mut self,
         scrutinee: &HirExpr,
@@ -3068,14 +3474,17 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                         body_value.repr
                     ));
                 }
+                self.drop_pattern_bindings(&arm.pattern)?;
                 self.br(&merge);
             }
             self.label(&next);
+            self.drop_pattern_bindings(&arm.pattern)?;
         }
         self.br(&fail);
         self.label(&fail);
         self.call_panic_runtime("saq_panic", "non-exhaustive match")?;
         self.label(&merge);
+        self.drop_value(&scrutinee_ty, &scrutinee_slot)?;
         match result_slot {
             Some((slot, result_ty)) => {
                 let name = self.temp();
@@ -3098,13 +3507,18 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
     ) -> Result<(), String> {
         match &pattern.kind {
             HirPatternKind::Wildcard => Ok(()),
-            HirPatternKind::Binding { slot, .. } => {
+            HirPatternKind::Binding { slot, by_ref, .. } => {
                 let llvm_ty = layout::llvm_ty(self.backend.program, value_ty, &self.subst)?;
                 let value = self.load_slot(&llvm_ty, value_slot);
                 let addr = self.local_ptr(*slot, value_ty)?;
                 self.locals.insert(*slot, addr.clone());
                 self.local_types.insert(*slot, value_ty.clone());
                 self.emit(&format!("store {llvm_ty} {value}, ptr {addr}"));
+                if !*by_ref && self.needs_drop(value_ty) {
+                    self.emit(&format!(
+                        "store {llvm_ty} zeroinitializer, ptr {value_slot}"
+                    ));
+                }
                 Ok(())
             }
             HirPatternKind::Or(alternatives) => {
@@ -3292,6 +3706,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 ));
                 let ok = self.temp();
                 self.emit(&format!("{ok} = icmp ne i32 {eq}, 0"));
+                self.emit(&format!("call void @saq_str_free(ptr {expected_data})"));
                 Ok(ok)
             }
         }
@@ -3308,6 +3723,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let llvm_ty = layout::llvm_ty(self.backend.program, &target_ty, &self.subst)?;
         if op == saq_ast::AssignOp::Assign {
             let value = self.gen_expr(value)?;
+            self.drop_value(&target_ty, &addr)?;
             self.emit(&format!("store {llvm_ty} {}, ptr {addr}", value.repr));
         } else {
             let old = self.load_value(&target_ty, &addr)?;
@@ -3626,6 +4042,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     ));
                     let extended = self.temp();
                     self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    self.emit(&format!("call void @saq_str_free(ptr {left_ptr})"));
+                    self.emit(&format!("call void @saq_str_free(ptr {right_ptr})"));
                     return Ok(Value {
                         repr: extended,
                         ty: Ty::Bool,
@@ -3649,6 +4067,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     ));
                     let extended = self.temp();
                     self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                    self.emit(&format!("call void @saq_str_free(ptr {left_ptr})"));
+                    self.emit(&format!("call void @saq_str_free(ptr {right_ptr})"));
                     return Ok(Value {
                         repr: extended,
                         ty: Ty::Bool,
@@ -4036,24 +4456,33 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             .map(|capture| capture.source.ty.clone())
             .collect::<Vec<_>>();
         let env_ty = layout::closure_env_ty(self.backend.program, &capture_types)?;
+        let env_drop = self.backend.ensure_closure_drop(&capture_types)?;
         let env_layout = {
-            let mut offset = 0u64;
-            let mut align = 1u64;
+            let mut offset = 8u64;
+            let mut align = 8u64;
             for ty in &capture_types {
                 let field = layout::layout(self.backend.program, ty, &self.subst, 0)?;
                 align = align.max(field.align);
                 offset = align_up(offset, field.align) + field.size;
             }
-            align_up(offset, align).max(1)
+            align_up(offset, align).max(8)
         };
         let env = self.temp();
-        self.emit(&format!("{env} = call ptr @saq_alloc(i64 {env_layout})"));
+        self.emit(&format!(
+            "{env} = call ptr @saq_alloc_zeroed(i64 {env_layout})"
+        ));
+        let drop_slot = self.temp();
+        self.emit(&format!(
+            "{drop_slot} = getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 0"
+        ));
+        self.emit(&format!("store ptr @{env_drop}, ptr {drop_slot}"));
         for (index, capture) in captures.iter().enumerate() {
             let value = self.gen_expr(&capture.source)?;
             let field_ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
             let ptr = self.temp();
             self.emit(&format!(
-                "{ptr} = getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {index}"
+                "{ptr} = getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {}",
+                index + 1
             ));
             self.emit(&format!("store {field_ty} {}, ptr {ptr}", value.repr));
         }
@@ -4387,7 +4816,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 }
             }
             CallTarget::ClosureValue(callee) => {
-                let callee = self.gen_expr(callee)?;
+                let callee = self.gen_expr_no_move(callee)?;
                 let function = self.temp();
                 let env = self.temp();
                 self.emit(&format!(
@@ -4421,7 +4850,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 }
             }
             CallTarget::FnValue(callee) => {
-                let callee = self.gen_expr(callee)?;
+                let callee = self.gen_expr_no_move(callee)?;
                 let function = callee.repr;
                 let mut call_args = Vec::new();
                 for arg in args {
@@ -4458,6 +4887,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             Intrinsic::Print | Intrinsic::Println => {
                 let value = self.gen_expr(&args[0])?;
                 self.print_value(&value)?;
+                self.drop_string_value(&value)?;
                 if intrinsic == Intrinsic::Println {
                     self.emit("call void @saq_print_newline()");
                 }
@@ -4515,7 +4945,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             }
             Intrinsic::SizeOf => Err("`size_of` is lowered as a HIR node".into()),
             Intrinsic::Len => {
-                let value = self.gen_expr(&args[0])?;
+                let value = self.gen_expr_no_move(&args[0])?;
                 match &value.ty {
                     Ty::Array(_, ArraySize::Const(len)) => Ok(Value {
                         repr: format!("{len}"),
@@ -4548,6 +4978,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.emit(&format!("{result} = icmp ne i32 {eq}, 0"));
                 let extended = self.temp();
                 self.emit(&format!("{extended} = zext i1 {result} to i8"));
+                self.drop_string_value(&left)?;
+                self.drop_string_value(&right)?;
                 Ok(Value {
                     repr: extended,
                     ty: Ty::Bool,
@@ -4593,6 +5025,14 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 Ok(Value {
                     repr: task,
                     ty: result_ty.clone(),
+                })
+            }
+            Intrinsic::AllocBalance => {
+                let value = self.temp();
+                self.emit(&format!("{value} = call i64 @saq_live_allocations()"));
+                Ok(Value {
+                    repr: value,
+                    ty: Ty::I64,
                 })
             }
             Intrinsic::TaskCancel => {
@@ -4665,6 +5105,15 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         Ok((ptr, len))
     }
 
+    fn drop_string_value(&mut self, value: &Value) -> Result<(), String> {
+        if !matches!(value.ty, Ty::String) {
+            return Ok(());
+        }
+        let (ptr, _) = self.string_parts(value)?;
+        self.emit(&format!("call void @saq_str_free(ptr {ptr})"));
+        Ok(())
+    }
+
     fn print_value(&mut self, value: &Value) -> Result<(), String> {
         match &value.ty {
             Ty::String => {
@@ -4719,6 +5168,23 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             other => return Err(format!("cannot print `{other}`")),
         }
         Ok(())
+    }
+}
+
+fn collect_pattern_bindings(pattern: &HirPattern, out: &mut Vec<(LocalId, Ty)>) {
+    match &pattern.kind {
+        HirPatternKind::Binding { slot, .. } => out.push((*slot, pattern.ty.clone())),
+        HirPatternKind::Enum { payload, .. } => {
+            for pattern in payload {
+                collect_pattern_bindings(pattern, out);
+            }
+        }
+        HirPatternKind::Or(alternatives) => {
+            for pattern in alternatives {
+                collect_pattern_bindings(pattern, out);
+            }
+        }
+        _ => {}
     }
 }
 

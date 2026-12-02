@@ -47,12 +47,14 @@ range/array/slice/string loops, and async contract/`old(...)` awaits. Trait
 cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, and `dyn` dispatch
 of a default method that does not depend on an unresolved associated type. There
-are 38 `.saq` cases plus an `@test`-function file; `saq test .` reports 39
-passing programs.
+are 39 `.saq` cases plus an `@test`-function file; `saq test .` reports 40
+passing programs. The drop-glue case compares `alloc_balance()` before/after
+string, closure, task, struct/enum/array and match-binding scopes and requires
+zero net allocations.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 34 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 37 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -161,10 +163,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (36 programs + @test file, via `saq test`) + errors (34 cases) + 4 stress/codegen |
+| driver | native conformance (39 programs + @test file, via `saq test`) + errors (37 cases) + 4 stress/codegen |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 39 native conformance programs + 37 diagnostic cases + fuzz |
+| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 40 native conformance programs + 37 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

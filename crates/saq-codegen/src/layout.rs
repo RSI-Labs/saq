@@ -267,13 +267,10 @@ pub fn variant_llvm_ty(
 }
 
 pub fn closure_env_ty(program: &HirProgram, captures: &[Ty]) -> Result<String, String> {
-    if captures.is_empty() {
-        return Ok("[0 x i8]".into());
+    let mut fields = vec!["ptr".to_string()];
+    for ty in captures {
+        fields.push(llvm_ty(program, ty, &Subst::default())?);
     }
-    let fields = captures
-        .iter()
-        .map(|ty| llvm_ty(program, ty, &Subst::default()))
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(format!("{{ {} }}", fields.join(", ")))
 }
 

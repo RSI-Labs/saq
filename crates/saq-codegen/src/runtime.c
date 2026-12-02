@@ -86,6 +86,8 @@ void saq_assert_fail(const char *message, unsigned long long length) {
     abort();
 }
 
+static long long saq_live_alloc_count = 0;
+
 void *saq_alloc(unsigned long long size) {
     if (size == 0) {
         size = 1;
@@ -95,6 +97,7 @@ void *saq_alloc(unsigned long long size) {
         fputs("saq allocation failed\n", stderr);
         abort();
     }
+    saq_live_alloc_count += 1;
     return pointer;
 }
 
@@ -107,10 +110,29 @@ void *saq_alloc_zeroed(unsigned long long size) {
         fputs("saq allocation failed\n", stderr);
         abort();
     }
+    saq_live_alloc_count += 1;
     return pointer;
 }
 
-void saq_free(void *pointer) { free(pointer); }
+void saq_free(void *pointer) {
+    if (pointer == NULL) {
+        return;
+    }
+    saq_live_alloc_count -= 1;
+    free(pointer);
+}
+
+long long saq_live_allocations(void) { return saq_live_alloc_count; }
+
+char *saq_str_clone(const char *data, unsigned long long length) {
+    char *copy = (char *)saq_alloc(length);
+    if (length > 0) {
+        memcpy(copy, data, (size_t)length);
+    }
+    return copy;
+}
+
+void saq_str_free(char *data) { saq_free(data); }
 
 int saq_str_eq(const char *a, unsigned long long a_len, const char *b, unsigned long long b_len) {
     if (a_len != b_len) {
@@ -148,7 +170,7 @@ typedef struct SaqTask {
 } SaqTask;
 
 SaqTask *saq_task_new(void *poll, void *frame, unsigned long long result_size) {
-    SaqTask *task = (SaqTask *)calloc(1, sizeof(SaqTask));
+    SaqTask *task = (SaqTask *)saq_alloc_zeroed(sizeof(SaqTask));
     if (task == NULL) {
         fputs("saq task allocation failed\n", stderr);
         abort();
@@ -156,7 +178,7 @@ SaqTask *saq_task_new(void *poll, void *frame, unsigned long long result_size) {
     task->poll = (int (*)(void *))poll;
     task->frame = frame;
     task->result_size = result_size == 0 ? 1 : result_size;
-    task->result = calloc(1, (size_t)task->result_size);
+    task->result = saq_alloc_zeroed(task->result_size);
     if (task->result == NULL) {
         fputs("saq task result allocation failed\n", stderr);
         abort();
@@ -211,9 +233,9 @@ void saq_task_destroy(SaqTask *task) {
         return;
     }
     task->waiting = NULL;
-    free(task->frame);
-    free(task->result);
-    free(task);
+    saq_free(task->frame);
+    saq_free(task->result);
+    saq_free(task);
 }
 
 void saq_task_cancel(SaqTask *task) {
@@ -228,7 +250,7 @@ void saq_task_cancel(SaqTask *task) {
         saq_task_cancel(child);
         saq_task_destroy(child);
     }
-    free(task->frame);
+    saq_free(task->frame);
     task->frame = NULL;
 }
 
@@ -243,7 +265,7 @@ static int saq_yield_poll(void *task_ptr) {
 }
 
 SaqTask *saq_task_yield(void) {
-    int *polls = (int *)calloc(1, sizeof(int));
+    int *polls = (int *)saq_alloc_zeroed(sizeof(int));
     if (polls == NULL) {
         fputs("saq yield allocation failed\n", stderr);
         abort();

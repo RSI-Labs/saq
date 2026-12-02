@@ -162,7 +162,6 @@ impl Ty {
             | Self::Ref { .. }
             | Self::Ptr(_)
             | Self::Fn { .. }
-            | Self::Closure { .. }
             | Self::Dyn(_)
             | Self::Range(_)
             | Self::Never
@@ -173,6 +172,7 @@ impl Ty {
             | Self::Enum(_)
             | Self::Slice(_)
             | Self::Void
+            | Self::Closure { .. }
             | Self::Task(_)
             | Self::Infer(_)
             | Self::Param(_) => false,

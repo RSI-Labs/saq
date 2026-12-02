@@ -1,0 +1,83 @@
+// expect: 1
+// expect: 0
+// expect: 3
+// expect: 0
+// expect: 2
+// expect: 8
+// expect: 0
+// expect: 1
+// expect: 0
+// expect: 1
+// expect: 0
+// expect: 3
+// expect: 0
+// expect: a
+// expect: b
+// expect: 0
+module test.drop_glue;
+struct Holder { text: string; }
+enum Maybe { None; Some(string); }
+async fn task_worker() -> i64 effect pure {
+    await yield_now();
+    return 42;
+}
+async fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let text = "owned";
+        print(alloc_balance() - baseline);
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let task = task_worker();
+        print(alloc_balance() - baseline);
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let text = "captured";
+        let closure = fn[text]() -> i64 { return cast<i64>(len(text)); };
+        print(alloc_balance() - baseline);
+        print("\n");
+        print(closure());
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let holder = Holder { text: "aggregate" };
+        print(alloc_balance() - baseline);
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let maybe = Maybe.Some("pattern");
+        match maybe {
+            Maybe.Some(text) => { print(alloc_balance() - baseline); print("\n"); },
+            Maybe.None => {},
+        }
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let values = ["one", "two", "three"];
+        print(alloc_balance() - baseline);
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    {
+        let values = ["a", "b"];
+        for value in values {
+            print(value);
+            print("\n");
+        }
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

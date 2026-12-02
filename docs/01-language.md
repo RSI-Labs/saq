@@ -186,7 +186,11 @@ match status {
   - returning a reference to a local;
   - moving out of a reference when the value is not Copy.
 - `unsafe { ... }` is required for raw pointer dereference and FFI calls.
-- `alloc<T>()`/`free(ptr)` are explicit; no hidden allocation/GC.
+- `string`, closure environments, `Task` handles and struct/enum/array
+  aggregates have deterministic drop glue at block/function exit. Moved values
+  are zeroed at the source so drops are idempotent.
+- `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs; there is no tracing GC
+  or smart-pointer layer yet.
 
 ## Effects
 
