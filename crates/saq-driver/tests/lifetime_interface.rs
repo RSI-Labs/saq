@@ -3184,3 +3184,140 @@ fn main() -> i64 { return use_it(true); }
         result.diagnostics
     );
 }
+
+#[test]
+fn projected_bool_predicate_return() {
+    let library = r#"module lib.projectedbool;
+export trait Flagged {
+    type Output;
+    fn ready(self: &Self, flag: bool) -> Self.Output;
+}
+export struct Widget {}
+impl Flagged for Widget {
+    type Output = bool;
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export fn is_ready<T: Flagged>(value: &T, flag: bool) -> T.Output effect pure {
+    return value.ready(flag);
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export trait Mixed {
+    type Output;
+    fn check(self: &Self, flag: bool) -> Self.Output;
+}
+export struct BoolImpl {}
+impl Mixed for BoolImpl {
+    type Output = bool;
+    fn check(self: &BoolImpl, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export struct IntImpl {}
+impl Mixed for IntImpl {
+    type Output = i64;
+    fn check(self: &IntImpl, flag: bool) -> i64 effect pure {
+        return 0;
+    }
+}
+export fn mixed<T: Mixed>(value: &T, flag: bool) -> T.Output effect pure {
+    return value.check(flag);
+}
+"#;
+    let main = r#"module app.main;
+import lib.projectedbool;
+fn use_it(flag: bool) -> i64 {
+    let widget = lib.projectedbool.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.projectedbool.is_ready(&widget, flag) {
+        let selected = lib.projectedbool.choose(flag, &mut first, &mut second);
+        *selected = 84;
+        second = 85;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_it(true));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces
+        .get("lib.projectedbool")
+        .expect("library interface");
+    let is_ready = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "is_ready")
+        .expect("is_ready interface");
+    assert_eq!(is_ready.ret, "T.Output");
+    assert_eq!(
+        is_ready.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::BoolParam { index: 1 })
+    );
+    let mixed = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "mixed")
+        .expect("mixed interface");
+    assert_eq!(mixed.return_predicate, None);
+
+    let bad_projected = r#"module app.bad;
+import lib.projectedbool;
+fn use_it(flag: bool) -> i64 {
+    let widget = lib.projectedbool.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.projectedbool.is_ready(&widget, flag) {
+        let selected = lib.projectedbool.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_projected),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "projected bool predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}

@@ -3582,6 +3582,72 @@ enum SeedValue {
     Int(i128),
 }
 
+fn projection_parts(ty: &Ty) -> Option<(String, String)> {
+    match ty {
+        Ty::Param(name) => name
+            .split_once('.')
+            .map(|(base, associated)| (base.to_string(), associated.to_string())),
+        Ty::Assoc {
+            base,
+            name,
+            args,
+            lifetimes,
+            const_args,
+        } if args.is_empty() && lifetimes.is_empty() && const_args.is_empty() => {
+            if let Ty::Param(base) = base.as_ref() {
+                Some((base.clone(), name.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn projection_is_bool(
+    program: &HirProgram,
+    function: &HirFunction,
+    base: &str,
+    associated: &str,
+) -> bool {
+    let Some(generic) = function
+        .generics
+        .iter()
+        .find(|generic| generic.name == base)
+    else {
+        return false;
+    };
+    let mut found = false;
+    for bound in &generic.bounds {
+        for trait_id in trait_closure(program, bound) {
+            let Some(trait_def) = program.traits.get(&trait_id) else {
+                continue;
+            };
+            if !trait_def.associated_types.contains_key(associated) {
+                continue;
+            }
+            found = true;
+            let mut saw_impl = false;
+            for implementation in &program.impls {
+                if implementation.trait_id.as_deref() != Some(trait_id.as_str()) {
+                    continue;
+                }
+                let Some(value) = implementation.associated_types.get(associated) else {
+                    return false;
+                };
+                if value.ty != Ty::Bool {
+                    return false;
+                }
+                saw_impl = true;
+            }
+            if !saw_impl {
+                return false;
+            }
+        }
+    }
+    found
+}
+
 fn predicate_summary(program: &HirProgram, function: &HirFunction) -> Option<InferredPredicate> {
     let mut visiting = BTreeSet::new();
     predicate_summary_rec(program, function, &mut visiting)
@@ -3592,7 +3658,11 @@ fn predicate_summary_rec(
     function: &HirFunction,
     visiting: &mut BTreeSet<FunctionId>,
 ) -> Option<InferredPredicate> {
-    if function.ret != Ty::Bool {
+    let returns_bool = function.ret == Ty::Bool;
+    let returns_projected_bool = projection_parts(&function.ret)
+        .map(|(base, associated)| projection_is_bool(program, function, &base, &associated))
+        .unwrap_or(false);
+    if !returns_bool && !returns_projected_bool {
         return None;
     }
     if !visiting.insert(function.id.clone()) {

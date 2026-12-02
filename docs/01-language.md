@@ -289,6 +289,11 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `type Output = bool`). Generic wrappers such as
   `fn judge<T: Judge>(value: &T, input: T.Input) -> bool` reuse the trait
   predicate.
+
+  A generic function may return the projected boolean directly:
+  `fn is_ready<T: Flagged>(value: &T, flag: bool) -> T.Output` publishes
+  `flag` as its predicate when every `Flagged` impl resolves `Output` to `bool`.
+  A mixed trait where some impls use `i64` publishes no predicate.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

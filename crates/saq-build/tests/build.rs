@@ -1278,6 +1278,90 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_projected_bool_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "projectedbool"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.projectedbool;
+export trait Flagged {
+    type Output;
+    fn ready(self: &Self, flag: bool) -> Self.Output;
+}
+export struct Widget {}
+impl Flagged for Widget {
+    type Output = bool;
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export fn is_ready<T: Flagged>(value: &T, flag: bool) -> T.Output effect pure {
+    return value.ready(flag);
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.projectedbool;
+fn use_it(flag: bool) -> i64 {
+    let widget = lib.projectedbool.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.projectedbool.is_ready(&widget, flag) {
+        let selected = lib.projectedbool.choose(flag, &mut first, &mut second);
+        *selected = 84;
+        second = 85;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_it(true));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("projectedbool");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "85\n84\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_projectedbool.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let is_ready = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "is_ready")
+        .expect("is_ready interface");
+    assert_eq!(is_ready["ret"], "T.Output");
+    assert_eq!(
+        is_ready["return_predicate"],
+        serde_json::json!({"kind": "bool_param", "index": 1})
+    );
+}
+
+#[test]
 fn cross_module_associated_predicate_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

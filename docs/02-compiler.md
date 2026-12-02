@@ -133,7 +133,9 @@ union-find-style table with occurs check.
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level
-  predicate is published. Loops whose bounds remain symbolic preserve the
+  predicate is published. Generic functions whose return type is the projection
+  itself (`fn is_ready<T: Flagged>(...) -> T.Output`) publish a predicate only
+  when every impl resolves that associated type to `bool`. Loops whose bounds remain symbolic preserve the
   conservative entry/body intersection. Dynamic indices and
   assignments through dereferences fall back to conservative root-origin
   unions.

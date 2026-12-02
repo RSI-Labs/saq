@@ -212,7 +212,12 @@ proves `i >= bound` after the loop, and publishes/consumes `at_least` as
 `associated_type_predicate_summaries`) uses `Self.Input` as a bool-method
 parameter, `Self.Output = bool` as a return projection, and a generic `judge<T:
 Judge>` wrapper; trait/function `method_predicates`/`return_predicate` are
-checked and wrong-source mutations report `B004`. Nested aggregate coverage
+checked and wrong-source mutations report `B004`. Projected-bool-return
+coverage (`cross_module_projected_bool_predicates` and
+`projected_bool_predicate_return`) has `fn is_ready<T: Flagged>(...) ->
+T.Output`, publishes `BoolParam(index=1)` only when all impls make `Output =
+bool`, and suppresses the predicate for a mixed bool/i64 trait; wrong-source
+mutations report `B004`. Nested aggregate coverage
 (`cross_module_nested_aggregate_lifetimes` and
 `nested_elided_lifetime_sources_are_tracked_and_enforced`) hides `&i64` inside
 `Inner`/`Outer` and `Holder<'a>`/`Envelope<'a>`, recursively collects field
@@ -360,10 +365,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 20 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 43 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 21 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 44 integration |
 | server | 12 integration |
-| **Total test functions** | 155 Rust test functions (154 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 157 Rust test functions (156 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.
