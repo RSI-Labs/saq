@@ -66,6 +66,8 @@ pub struct ProgramContext {
     pub entry: Option<FunctionId>,
     pub duplicate_modules: BTreeSet<String>,
     pub next_synthetic: usize,
+    type_bounds: BTreeMap<String, Vec<TraitId>>,
+    type_generic_kinds: BTreeMap<String, GenericKind>,
 }
 
 impl ProgramContext {
@@ -373,6 +375,9 @@ impl ProgramContext {
             let module = self.struct_modules.get(&id).cloned().unwrap_or_default();
             let generics = self.resolve_generics(&module, &decl.generics, None);
             let generic_names = generic_names(&generics);
+            let saved_bounds = std::mem::take(&mut self.type_bounds);
+            let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+            self.set_type_context(&generics, None);
             let fields = decl
                 .fields
                 .iter()
@@ -382,6 +387,8 @@ impl ProgramContext {
                     span: field.span,
                 })
                 .collect();
+            self.type_bounds = saved_bounds;
+            self.type_generic_kinds = saved_kinds;
             self.hir.structs.insert(
                 id.clone(),
                 HirStruct {
@@ -402,6 +409,9 @@ impl ProgramContext {
             let module = self.enum_modules.get(&id).cloned().unwrap_or_default();
             let generics = self.resolve_generics(&module, &decl.generics, None);
             let generic_names = generic_names(&generics);
+            let saved_bounds = std::mem::take(&mut self.type_bounds);
+            let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+            self.set_type_context(&generics, None);
             let variants = decl
                 .variants
                 .iter()
@@ -438,6 +448,8 @@ impl ProgramContext {
                     }
                 })
                 .collect();
+            self.type_bounds = saved_bounds;
+            self.type_generic_kinds = saved_kinds;
             self.hir.enums.insert(
                 id.clone(),
                 HirEnum {
@@ -466,6 +478,9 @@ impl ProgramContext {
                 span: decl.span,
             });
             let generic_names = generic_names(&generics);
+            let saved_bounds = std::mem::take(&mut self.type_bounds);
+            let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+            self.set_type_context(&generics, Some(&id));
             let mut methods = Vec::new();
             let self_param_ty = Ty::Param("Self".into());
             for method in &decl.methods {
@@ -530,6 +545,8 @@ impl ProgramContext {
                     HirAssociatedType { generics, bounds },
                 );
             }
+            self.type_bounds = saved_bounds;
+            self.type_generic_kinds = saved_kinds;
             self.hir.traits.insert(
                 id.clone(),
                 HirTrait {
@@ -676,6 +693,9 @@ impl ProgramContext {
         let self_ty = entry.self_ty.clone();
         let generics = self.resolve_generics(&module, &entry.decl.generics, self_ty.as_ref());
         let generic_names = generic_names(&generics);
+        let saved_bounds = std::mem::take(&mut self.type_bounds);
+        let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+        self.set_type_context(&generics, entry.trait_id.as_ref());
         let params = entry
             .decl
             .params
@@ -696,6 +716,8 @@ impl ProgramContext {
             &generic_names,
             self_ty.as_ref(),
         );
+        self.type_bounds = saved_bounds;
+        self.type_generic_kinds = saved_kinds;
         if entry.decl.is_async
             && params
                 .iter()
@@ -869,16 +891,30 @@ impl ProgramContext {
                 );
                 continue;
             };
-            let generics = self.resolve_generics(module, &associated.generics, Some(&self_ty));
+            let associated_generics =
+                self.resolve_generics(module, &associated.generics, Some(&self_ty));
             let mut assoc_names = generic_names.clone();
             assoc_names.extend(
-                generics
+                associated_generics
                     .iter()
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>(),
             );
+            let mut context_generics = generics.clone();
+            context_generics.extend(associated_generics.clone());
+            let saved_bounds = std::mem::take(&mut self.type_bounds);
+            let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+            self.set_type_context(&context_generics, trait_id.as_ref());
             let ty = self.resolve_type_checked(module, value, &assoc_names, Some(&self_ty));
-            associated_types.insert(associated.name.clone(), HirAssociatedValue { generics, ty });
+            self.type_bounds = saved_bounds;
+            self.type_generic_kinds = saved_kinds;
+            associated_types.insert(
+                associated.name.clone(),
+                HirAssociatedValue {
+                    generics: associated_generics,
+                    ty,
+                },
+            );
         }
         if let Some(trait_id) = &trait_id {
             if let Some(trait_decl) = self.traits.get(trait_id).cloned() {
@@ -899,24 +935,34 @@ impl ProgramContext {
                     }
                     if !associated_types.contains_key(&associated.name) {
                         if let Some(default) = &associated.value {
-                            let generics =
+                            let associated_generics =
                                 self.resolve_generics(module, &associated.generics, Some(&self_ty));
                             let mut assoc_names = generic_names.clone();
                             assoc_names.extend(
-                                generics
+                                associated_generics
                                     .iter()
                                     .map(|generic| generic.name.clone())
                                     .collect::<Vec<_>>(),
                             );
+                            let mut context_generics = generics.clone();
+                            context_generics.extend(associated_generics.clone());
+                            let saved_bounds = std::mem::take(&mut self.type_bounds);
+                            let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+                            self.set_type_context(&context_generics, Some(trait_id));
                             let ty = self.resolve_type_checked(
                                 module,
                                 default,
                                 &assoc_names,
                                 Some(&self_ty),
                             );
+                            self.type_bounds = saved_bounds;
+                            self.type_generic_kinds = saved_kinds;
                             associated_types.insert(
                                 associated.name.clone(),
-                                HirAssociatedValue { generics, ty },
+                                HirAssociatedValue {
+                                    generics: associated_generics,
+                                    ty,
+                                },
                             );
                             continue;
                         }
@@ -1251,6 +1297,9 @@ impl ProgramContext {
             }
         }
         let generic_names = generic_names(&generics);
+        let saved_bounds = std::mem::take(&mut self.type_bounds);
+        let saved_kinds = std::mem::take(&mut self.type_generic_kinds);
+        self.set_type_context(&generics, entry.trait_id.as_ref());
         let params = entry
             .decl
             .params
@@ -1271,6 +1320,8 @@ impl ProgramContext {
             &generic_names,
             self_ty.as_ref(),
         );
+        self.type_bounds = saved_bounds;
+        self.type_generic_kinds = saved_kinds;
         if entry.decl.is_async
             && params
                 .iter()
@@ -1366,6 +1417,22 @@ impl ProgramContext {
 
     pub fn module_scope(&self, module: &str) -> Option<&ModuleScope> {
         self.scopes.get(module)
+    }
+
+    fn set_type_context(&mut self, generics: &[GenericInfo], self_trait: Option<&TraitId>) {
+        self.type_bounds = generics
+            .iter()
+            .filter(|generic| !generic.bounds.is_empty())
+            .map(|generic| (generic.name.clone(), generic.bounds.clone()))
+            .collect();
+        self.type_generic_kinds = generics
+            .iter()
+            .map(|generic| (generic.name.clone(), generic.kind.clone()))
+            .collect();
+        if let Some(trait_id) = self_trait {
+            self.type_bounds
+                .insert("Self".to_string(), vec![trait_id.clone()]);
+        }
     }
 
     pub fn resolve_generics(
@@ -1701,6 +1768,7 @@ impl ProgramContext {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
                     let (args, const_args) = self.resolve_assoc_args(
                         module,
+                        &path.segments[0],
                         &path.segments[1],
                         path.span,
                         args,
@@ -1736,6 +1804,7 @@ impl ProgramContext {
                     }
                     let (args, const_args) = self.resolve_assoc_args(
                         module,
+                        &path.segments[0],
                         &path.segments[1],
                         path.span,
                         args,
@@ -2146,6 +2215,7 @@ impl ProgramContext {
     fn resolve_assoc_args(
         &mut self,
         module: &str,
+        base: &str,
         name: &str,
         span: Span,
         args: &[Type],
@@ -2153,7 +2223,7 @@ impl ProgramContext {
         self_ty: Option<&Ty>,
         depth: usize,
     ) -> Result<(Vec<Ty>, Vec<u64>), Diagnostic> {
-        let kinds = self.associated_type_kinds(name);
+        let kinds = self.associated_type_kinds(base, name, generics);
         let mut kind_index = 0usize;
         let mut types = Vec::new();
         let mut consts = Vec::new();
@@ -2176,6 +2246,31 @@ impl ProgramContext {
                                     .unwrap_or(Ty::Error),
                             );
                         }
+                        Ok(Ty::Param(name)) => match self.type_generic_kinds.get(&name) {
+                            Some(GenericKind::Constructor(actual)) if *actual == arity => {
+                                types.push(Ty::Param(name));
+                            }
+                            Some(GenericKind::Constructor(actual)) => {
+                                self.error(
+                                    "T129",
+                                    format!(
+                                        "associated type-constructor argument `{name}` has arity {actual}, expected {arity}"
+                                    ),
+                                    arg.span,
+                                );
+                                types.push(Ty::Error);
+                            }
+                            _ => {
+                                self.error(
+                                    "T129",
+                                    format!(
+                                        "associated type-constructor argument `{name}` is not a type constructor"
+                                    ),
+                                    arg.span,
+                                );
+                                types.push(Ty::Error);
+                            }
+                        },
                         Ok(_) => {
                             self.error(
                                 "T129",
@@ -2210,10 +2305,23 @@ impl ProgramContext {
     }
 
     /// Find the declared type/constructor parameter kinds for an associated
-    /// type. Ambiguous names fall back to ordinary type resolution.
-    fn associated_type_kinds(&self, name: &str) -> Option<Vec<GenericKind>> {
+    /// type through the base parameter's trait bounds. A base generic without
+    /// bound information never falls back to a global name lookup.
+    fn associated_type_kinds(
+        &self,
+        base: &str,
+        name: &str,
+        generic_params: &[String],
+    ) -> Option<Vec<GenericKind>> {
+        let Some(bounds) = self.type_bounds.get(base) else {
+            return None;
+        };
+        let _ = generic_params;
         let mut found: Option<Vec<GenericKind>> = None;
-        for trait_decl in self.traits.values() {
+        for trait_id in bounds {
+            let Some(trait_decl) = self.traits.get(trait_id) else {
+                continue;
+            };
             for associated in &trait_decl.associated_types {
                 if associated.name != name {
                     continue;
@@ -2229,10 +2337,13 @@ impl ProgramContext {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                if found.is_some() {
-                    return None;
+                if let Some(existing) = &found {
+                    if existing != &kinds {
+                        return None;
+                    }
+                } else {
+                    found = Some(kinds);
                 }
-                found = Some(kinds);
             }
         }
         found

@@ -187,6 +187,17 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
 
   This projects nested applications such as `Box<Box<i64>>`.
 
+  The projection arguments may themselves be constructor parameters:
+
+  ```saq
+  fn passthrough<T: Nested, F<_>, G<_>>(
+      value: T.Apply<F, G>,
+  ) -> T.Apply<F, G> { value }
+  ```
+
+  Calling `passthrough<Identity, Box, Box>(...)` substitutes the constructor
+  parameters and lowers the same nested `Box<Box<i64>>` type.
+
   Interface metadata records `constructor_params` on functions and traits and
   `associated_type_constructors` on traits. Dynamic trait objects carry
   constructor arguments too:

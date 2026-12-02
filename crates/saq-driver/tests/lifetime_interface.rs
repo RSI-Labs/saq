@@ -1201,3 +1201,167 @@ fn main() -> i64 { return 0; }
         result.diagnostics
     );
 }
+
+#[test]
+fn higher_rank_and_bound_resolved_hkt_projection() {
+    let library = r#"module lib.hkthigher;
+export struct Box<T> { value: T; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+    fn make(self: &Self) -> Self.Apply<Box, Box>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+    fn make(self: &Identity) -> Box<Box<i64>> effect pure {
+        return Box { value: Box { value: 9 } };
+    }
+}
+export fn use_it<T: Nested>(value: &T) -> T.Apply<Box, Box> effect pure {
+    return value.make();
+}
+export fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+"#;
+    let main = r#"module app.main;
+import lib.hkthigher;
+export fn main() -> i64 {
+    let identity = lib.hkthigher.Identity {};
+    let boxed = lib.hkthigher.use_it(&identity);
+    print(boxed.value.value);
+    print("\n");
+    let direct = lib.hkthigher.Box {
+        value: lib.hkthigher.Box { value: 11i64 }
+    };
+    let passed = lib.hkthigher.passthrough<lib.hkthigher.Identity, lib.hkthigher.Box, lib.hkthigher.Box>(direct);
+    print(passed.value.value);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.hkthigher").expect("library interface");
+    let passthrough = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "passthrough")
+        .expect("passthrough interface");
+    assert_eq!(passthrough.params, vec!["T.Apply<F, G>".to_string()]);
+    assert_eq!(passthrough.ret, "T.Apply<F, G>");
+    assert_eq!(
+        passthrough.generics,
+        vec!["T".to_string(), "F<_>".to_string(), "G<_>".to_string()]
+    );
+
+    // The same associated-type name has different kinds in two traits. The
+    // projection must resolve kinds from the base parameter's bound, not from a
+    // global unique-name lookup.
+    let bound_resolution = r#"module lib.bound;
+struct Box<T> { value: T; }
+trait CtorTrait { type Apply<F<_>>; }
+trait TypeTrait { type Apply<T>; }
+fn ctor_param<T: CtorTrait>(value: T.Apply<Box>) -> i64 { return 0; }
+fn type_param<T: TypeTrait>(value: T.Apply<i64>) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bound_resolution)],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bound_mismatch = r#"module lib.bound_bad;
+struct Box<T> { value: T; }
+trait TypeTrait { type Apply<T>; }
+fn bad<T: TypeTrait>(value: T.Apply<Box>) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bound_mismatch)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "S024"),
+        "bound-directed type projection accepted a constructor: {:?}",
+        result.diagnostics
+    );
+
+    let wrong_arity = r#"module app.bad;
+struct Box<T> { value: T; }
+struct Pair<A, B> { first: A, second: B; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+fn main() -> i64 {
+    let value = Box { value: Box { value: 1i64 } };
+    let passed = passthrough<Identity, Pair, Box>(value);
+    return passed.value.value;
+}
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", wrong_arity)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "higher-rank constructor arity mismatch was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let non_constructor = r#"module app.bad;
+struct Box<T> { value: T; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+fn main() -> i64 {
+    let value = Box { value: Box { value: 1i64 } };
+    let passed = passthrough<Identity, i64, Box>(value);
+    return passed.value.value;
+}
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", non_constructor)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "non-constructor higher-rank argument was accepted: {:?}",
+        result.diagnostics
+    );
+}

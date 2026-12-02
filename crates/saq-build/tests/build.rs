@@ -506,6 +506,98 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_higher_rank_hkt_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "hkthigherrank"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.hkthigher;
+export struct Box<T> { value: T; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+    fn make(self: &Self) -> Self.Apply<Box, Box>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+    fn make(self: &Identity) -> Box<Box<i64>> effect pure {
+        return Box { value: Box { value: 9 } };
+    }
+}
+export fn use_it<T: Nested>(value: &T) -> T.Apply<Box, Box> effect pure {
+    return value.make();
+}
+export fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.hkthigher;
+export fn main() -> i64 {
+    let identity = lib.hkthigher.Identity {};
+    let boxed = lib.hkthigher.use_it(&identity);
+    print(boxed.value.value);
+    print("\n");
+    let direct = lib.hkthigher.Box {
+        value: lib.hkthigher.Box { value: 11i64 }
+    };
+    let passed = lib.hkthigher.passthrough<lib.hkthigher.Identity, lib.hkthigher.Box, lib.hkthigher.Box>(direct);
+    print(passed.value.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("hkthigherrank");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "9\n11\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_hkthigher.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let nested = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Nested")
+        .expect("Nested interface");
+    assert_eq!(
+        nested["associated_type_constructors"],
+        serde_json::json!([["Apply", [["F", 1], ["G", 1]]]])
+    );
+    let passthrough = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "passthrough")
+        .expect("passthrough interface");
+    assert_eq!(
+        passthrough["generics"],
+        serde_json::json!(["T", "F<_>", "G<_>"])
+    );
+    assert_eq!(
+        passthrough["trait_bounds"],
+        serde_json::json!([["T", [], "Nested"]])
+    );
+    assert_eq!(passthrough["params"], serde_json::json!(["T.Apply<F, G>"]));
+    assert_eq!(passthrough["ret"], "T.Apply<F, G>");
+}
+
+#[test]
 fn cross_module_associated_type_constructors() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

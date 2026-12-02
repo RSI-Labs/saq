@@ -5370,17 +5370,16 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     .functions
                     .get(id)
                     .map(|function| {
+                        let mut call_subst =
+                            subst_from_args(&function.generics, type_args, const_args);
+                        add_associated_type_subst(self.backend.program, function, &mut call_subst);
                         function
                             .params
                             .iter()
                             .map(|param| {
                                 layout::llvm_ty(
                                     self.backend.program,
-                                    &param.ty.substitute(&subst_from_args(
-                                        &function.generics,
-                                        type_args,
-                                        const_args,
-                                    )),
+                                    &param.ty.substitute(&call_subst),
                                     &self.subst,
                                 )
                             })

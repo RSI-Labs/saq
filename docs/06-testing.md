@@ -110,8 +110,13 @@ arity errors report `S058`. Associated type-constructor coverage
 `associated_type_constructor_projection`) declares `type Apply<F<_>, G<_>>`,
 implements it as `F<G<i64>>`, projects `T.Apply<Box, Box>`, lowers the nested
 application to `Box<Box<i64>>`, and checks `associated_type_constructors`.
-Non-constructor arguments, bare constructors used as type arguments, and
-missing constructor arity report `T129`/`S024`. Cross-module lifetime coverage builds `lib.lifetime` with
+Higher-rank coverage (`cross_module_higher_rank_hkt_projections` and
+`higher_rank_and_bound_resolved_hkt_projection`) passes constructor parameters
+through `T.Apply<F, G>`, instantiates `passthrough<Identity, Box, Box>`, and
+checks nested lowering. Bound-directed kind resolution distinguishes two traits
+with same-named `Apply` but different kinds. Non-constructor arguments, bare
+constructors used as type arguments, wrong constructor arity, and a
+constructor under a type-kinded bound report `T129`/`S024`. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
 `return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=16`
@@ -303,10 +308,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 9 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 32 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 10 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 33 integration |
 | server | 12 integration |
-| **Total test functions** | 133 Rust test functions (132 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 135 Rust test functions (134 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

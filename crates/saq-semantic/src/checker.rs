@@ -4301,6 +4301,7 @@ impl<'a> FunctionChecker<'a> {
                 }
             }
         }
+        crate::hir::add_associated_type_subst(&self.ctx.hir, &function, &mut subst);
         let param_types = function
             .params
             .iter()
@@ -6202,6 +6203,13 @@ fn check_type_kinds(ty: &Ty, generics: &[GenericInfo], errors: &mut Vec<String>,
                 // the impl template.
                 if matches!(arg, Ty::Ctor { .. }) {
                     continue;
+                }
+                if let Ty::Param(name) = arg {
+                    if generics.iter().any(|generic| {
+                        &generic.name == name && matches!(generic.kind, GenericKind::Constructor(_))
+                    }) {
+                        continue;
+                    }
                 }
                 check_type_kinds(arg, generics, errors, depth + 1);
             }

@@ -114,7 +114,12 @@ union-find-style table with occurs check.
   types may also take constructor parameters (`type Apply<F<_>, G<_>>`).
   Projections such as `T.Apply<Box, Box>` resolve the arguments through the
   declared associated-type kinds, substitute them into the impl template
-  (`F<G<i64>>`), and lower the resulting applied type. Missing arguments and
+  (`F<G<i64>>`), and lower the resulting applied type. Associated-type kinds
+  are looked up through the base parameter's trait bounds (`T: Nested`), not a
+  global associated-name table, so same-named associated types with different
+  kinds remain distinct. Constructor parameters may flow through a projection
+  (`T.Apply<F, G>` with `F<_>`/`G<_>`), and explicit instantiation substitutes
+  them before layout/codegen. Missing arguments, wrong arity, and
   non-constructor arguments report `T129`.
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
