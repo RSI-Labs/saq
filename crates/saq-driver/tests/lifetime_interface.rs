@@ -3483,3 +3483,108 @@ fn main() -> i64 { return run(3, 2); }
         result.diagnostics
     );
 }
+
+#[test]
+fn symbolic_step_bound_reasoning() {
+    let library = r#"module lib.symstep;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let lower = r#"module app.lower;
+import lib.symstep;
+fn run(bound: i64, step: i64) -> i64 {
+    let mut i: i64 = 10;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if step >= 1 && i <= bound {
+        while i < bound {
+            i = i + step;
+        }
+        let selected = lib.symstep.choose(i >= 10, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(13, 2); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", lower),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let lower_bad = lower
+        .replace("i >= 10", "i >= 11")
+        .replace("app.lower", "app.lower_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", lower_bad),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "symbolic lower bound incorrectly proved a strict bound: {:?}",
+        result.diagnostics
+    );
+
+    let upper = r#"module app.upper;
+import lib.symstep;
+fn run(bound: i64, step: i64) -> i64 {
+    let mut i: i64 = 10;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if step >= 1 && i >= bound {
+        while i > bound {
+            i = i - step;
+        }
+        let selected = lib.symstep.choose(i <= 10, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(7, 2); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", upper),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let upper_bad = upper
+        .replace("i <= 10", "i <= 9")
+        .replace("app.upper", "app.upper_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", upper_bad),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "symbolic upper bound incorrectly proved a strict bound: {:?}",
+        result.diagnostics
+    );
+}

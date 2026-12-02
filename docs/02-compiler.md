@@ -137,7 +137,12 @@ union-find-style table with occurs check.
   `step >= 1 && step <= 1` yields a known increment for `i = i + step`; the
   delta-aware relation shift then proves equality. With a weaker `step >= 1`
   guard the step is unknown, relations involving `i` are dropped, and only the
-  exit `i >= bound` fact survives. Relational helper predicates use
+  exit `i >= bound` fact survives. Numeric facts are now interval bounds rather
+  than equality-only: a symbolic `i = i + step` updates the lower/upper bound
+  from the step bounds (and `i = i - step` symmetrically), and branch/exit
+  intersections keep the weaker common bound. Thus `i = 10`,
+  `step >= 1`, `i = i + step` preserves `i >= 10` even with zero iterations,
+  while `i >= 11` is not claimed. Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

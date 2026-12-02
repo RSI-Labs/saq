@@ -590,6 +590,7 @@ fn loop_eval_expr(expr: &HirExpr, states: Vec<LoopValueState>) -> LoopFlow {
 fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr) {
     let bool_value = loop_eval_bool(value, state);
     let int_value = loop_eval_int(value, state);
+    let int_bounds = loop_eval_int_bounds(value, state);
     let mut derived = Vec::new();
     match &value.kind {
         HirExprKind::Binary { op, lhs, rhs } => {
@@ -650,6 +651,31 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
         state
             .ints
             .insert(slot, vec![(InferredCompareOp::Eq, int_value)]);
+    } else {
+        let (lower, upper) = int_bounds;
+        if let (Some(lower), Some(upper)) = (lower, upper) {
+            if lower == upper {
+                state
+                    .ints
+                    .insert(slot, vec![(InferredCompareOp::Eq, lower)]);
+            } else if lower <= upper {
+                state.ints.insert(
+                    slot,
+                    vec![
+                        (InferredCompareOp::Ge, lower),
+                        (InferredCompareOp::Le, upper),
+                    ],
+                );
+            }
+        } else if let Some(lower) = lower {
+            state
+                .ints
+                .insert(slot, vec![(InferredCompareOp::Ge, lower)]);
+        } else if let Some(upper) = upper {
+            state
+                .ints
+                .insert(slot, vec![(InferredCompareOp::Le, upper)]);
+        }
     }
     for relation in derived {
         loop_add_relation(state, relation.0, relation.1, relation.2);
@@ -710,21 +736,71 @@ fn loop_int_value(state: &LoopValueState, slot: LocalId) -> Option<i128> {
 }
 
 fn loop_int_eq(facts: &[(InferredCompareOp, i128)]) -> Option<i128> {
-    if let Some((_, value)) = facts.iter().find(|(op, _)| *op == InferredCompareOp::Eq) {
-        return Some(*value);
-    }
-    let lower = facts
-        .iter()
-        .find(|(op, _)| *op == InferredCompareOp::Ge)
-        .map(|(_, value)| *value);
-    let upper = facts
-        .iter()
-        .find(|(op, _)| *op == InferredCompareOp::Le)
-        .map(|(_, value)| *value);
+    let (lower, upper) = int_facts_bounds(facts);
     match (lower, upper) {
         (Some(lower), Some(upper)) if lower == upper => Some(lower),
         _ => None,
     }
+}
+
+fn loop_int_compare(
+    state: &LoopValueState,
+    slot: LocalId,
+    op: InferredCompareOp,
+    value: i128,
+) -> Option<bool> {
+    state
+        .ints
+        .get(&slot)
+        .and_then(|facts| int_facts_compare(facts, op, value))
+}
+
+fn loop_eval_int_bounds(expr: &HirExpr, state: &LoopValueState) -> (Option<i128>, Option<i128>) {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => {
+            let value = *value as i128;
+            (Some(value), Some(value))
+        }
+        HirExprKind::Local(slot) => state
+            .ints
+            .get(slot)
+            .map(|facts| int_facts_bounds(facts))
+            .unwrap_or((None, None)),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => {
+            let (lower, upper) = loop_eval_int_bounds(expr, state);
+            (
+                upper.and_then(i128::checked_neg),
+                lower.and_then(i128::checked_neg),
+            )
+        }
+        HirExprKind::Binary { op, lhs, rhs } => {
+            let (left_lower, left_upper) = loop_eval_int_bounds(lhs, state);
+            let (right_lower, right_upper) = loop_eval_int_bounds(rhs, state);
+            match op {
+                BinaryOp::Add => (
+                    loop_bound_add(left_lower, right_lower),
+                    loop_bound_add(left_upper, right_upper),
+                ),
+                BinaryOp::Sub => (
+                    loop_bound_sub(left_lower, right_upper),
+                    loop_bound_sub(left_upper, right_lower),
+                ),
+                _ => (None, None),
+            }
+        }
+        _ => (None, None),
+    }
+}
+
+fn loop_bound_add(left: Option<i128>, right: Option<i128>) -> Option<i128> {
+    left.and_then(|left| right.and_then(|right| left.checked_add(right)))
+}
+
+fn loop_bound_sub(left: Option<i128>, right: Option<i128>) -> Option<i128> {
+    left.and_then(|left| right.and_then(|right| left.checked_sub(right)))
 }
 
 fn loop_add_int_fact(
@@ -885,19 +961,29 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                         _ => return None,
                     });
                 }
+                let relation = match op {
+                    BinaryOp::Eq => InferredCompareOp::Eq,
+                    BinaryOp::Ne => InferredCompareOp::Ne,
+                    BinaryOp::Lt => InferredCompareOp::Lt,
+                    BinaryOp::Le => InferredCompareOp::Le,
+                    BinaryOp::Gt => InferredCompareOp::Gt,
+                    BinaryOp::Ge => InferredCompareOp::Ge,
+                    _ => return None,
+                };
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                     (&lhs.kind, &rhs.kind)
                 {
-                    let op = match op {
-                        BinaryOp::Eq => InferredCompareOp::Eq,
-                        BinaryOp::Ne => InferredCompareOp::Ne,
-                        BinaryOp::Lt => InferredCompareOp::Lt,
-                        BinaryOp::Le => InferredCompareOp::Le,
-                        BinaryOp::Gt => InferredCompareOp::Gt,
-                        BinaryOp::Ge => InferredCompareOp::Ge,
-                        _ => return None,
-                    };
-                    return loop_relation_holds(state, *left, op, *right);
+                    return loop_relation_holds(state, *left, relation, *right);
+                }
+                if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
+                    (&lhs.kind, &rhs.kind)
+                {
+                    return loop_int_compare(state, *slot, relation, *value as i128);
+                }
+                if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
+                    (&lhs.kind, &rhs.kind)
+                {
+                    return loop_int_compare(state, *slot, flip_compare(relation), *value as i128);
                 }
                 None
             }
@@ -945,12 +1031,30 @@ fn loop_intersect(left: &LoopValueState, right: &LoopValueState) -> LoopValueSta
             .iter()
             .filter_map(|(slot, facts)| {
                 let other = right.ints.get(slot)?;
-                let facts = facts
-                    .iter()
-                    .filter(|fact| other.contains(fact))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (!facts.is_empty()).then_some((*slot, facts))
+                let (left_lower, left_upper) = int_facts_bounds(facts);
+                let (right_lower, right_upper) = int_facts_bounds(other);
+                let lower = match (left_lower, right_lower) {
+                    (Some(left), Some(right)) => Some(left.min(right)),
+                    _ => None,
+                };
+                let upper = match (left_upper, right_upper) {
+                    (Some(left), Some(right)) => Some(left.max(right)),
+                    _ => None,
+                };
+                let mut merged = Vec::new();
+                if let (Some(lower), Some(upper)) = (lower, upper) {
+                    if lower == upper {
+                        merged.push((InferredCompareOp::Eq, lower));
+                    } else if lower <= upper {
+                        merged.push((InferredCompareOp::Ge, lower));
+                        merged.push((InferredCompareOp::Le, upper));
+                    }
+                } else if let Some(lower) = lower {
+                    merged.push((InferredCompareOp::Ge, lower));
+                } else if let Some(upper) = upper {
+                    merged.push((InferredCompareOp::Le, upper));
+                }
+                (!merged.is_empty()).then_some((*slot, merged))
             })
             .collect(),
         relations: left
@@ -2292,13 +2396,7 @@ impl<'a> BorrowChecker<'a> {
                 {
                     return Some(false);
                 }
-                if let Some((_, known)) = facts
-                    .iter()
-                    .find(|(fact, _)| *fact == InferredCompareOp::Eq)
-                {
-                    return Some(compare_values(*op, *known, *value));
-                }
-                None
+                int_facts_compare(facts, *op, *value)
             }
             CallerPredicate::Not(expr) => Some(!self.caller_predicate_value(expr)?),
             CallerPredicate::And(left, right) => {
@@ -2450,13 +2548,7 @@ impl<'a> BorrowChecker<'a> {
         {
             return Some(false);
         }
-        if let Some((_, known)) = facts
-            .iter()
-            .find(|(fact, _)| *fact == InferredCompareOp::Eq)
-        {
-            return Some(compare_values(op, *known, value));
-        }
-        None
+        int_facts_compare(facts, op, value)
     }
 
     fn gen_call(&mut self, target: &CallTarget, args: &[HirExpr], expr: &HirExpr) -> RefSet {
@@ -4405,6 +4497,108 @@ fn local_compare_fact(expr: &HirExpr) -> Option<(LocalId, InferredCompareOp, i12
             Some((*slot, flip_compare(op), *value as i128))
         }
         _ => None,
+    }
+}
+
+fn int_facts_bounds(facts: &[(InferredCompareOp, i128)]) -> (Option<i128>, Option<i128>) {
+    let mut lower: Option<i128> = None;
+    let mut upper: Option<i128> = None;
+    for (op, value) in facts {
+        match op {
+            InferredCompareOp::Eq => {
+                lower = Some(lower.map_or(*value, |current| current.max(*value)));
+                upper = Some(upper.map_or(*value, |current| current.min(*value)));
+            }
+            InferredCompareOp::Ge => {
+                lower = Some(lower.map_or(*value, |current| current.max(*value)));
+            }
+            InferredCompareOp::Gt => {
+                let value = value.saturating_add(1);
+                lower = Some(lower.map_or(value, |current| current.max(value)));
+            }
+            InferredCompareOp::Le => {
+                upper = Some(upper.map_or(*value, |current| current.min(*value)));
+            }
+            InferredCompareOp::Lt => {
+                let value = value.saturating_sub(1);
+                upper = Some(upper.map_or(value, |current| current.min(value)));
+            }
+            InferredCompareOp::Ne => {}
+        }
+    }
+    (lower, upper)
+}
+
+fn int_facts_compare(
+    facts: &[(InferredCompareOp, i128)],
+    op: InferredCompareOp,
+    value: i128,
+) -> Option<bool> {
+    let (lower, upper) = int_facts_bounds(facts);
+    if let (Some(lower), Some(upper)) = (lower, upper) {
+        if lower > upper {
+            return None;
+        }
+    }
+    match op {
+        InferredCompareOp::Eq => {
+            if lower == Some(value) && upper == Some(value) {
+                Some(true)
+            } else if lower.is_some_and(|lower| lower > value)
+                || upper.is_some_and(|upper| upper < value)
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        InferredCompareOp::Ne => {
+            if lower == Some(value) && upper == Some(value) {
+                Some(false)
+            } else if lower.is_some_and(|lower| lower > value)
+                || upper.is_some_and(|upper| upper < value)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        InferredCompareOp::Ge => {
+            if lower.is_some_and(|lower| lower >= value) {
+                Some(true)
+            } else if upper.is_some_and(|upper| upper < value) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        InferredCompareOp::Gt => {
+            if lower.is_some_and(|lower| lower > value) {
+                Some(true)
+            } else if upper.is_some_and(|upper| upper <= value) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        InferredCompareOp::Le => {
+            if upper.is_some_and(|upper| upper <= value) {
+                Some(true)
+            } else if lower.is_some_and(|lower| lower > value) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        InferredCompareOp::Lt => {
+            if upper.is_some_and(|upper| upper < value) {
+                Some(true)
+            } else if lower.is_some_and(|lower| lower >= value) {
+                Some(false)
+            } else {
+                None
+            }
+        }
     }
 }
 

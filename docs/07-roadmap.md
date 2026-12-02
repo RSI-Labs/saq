@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Relational fixed points for additional guarded assignment forms and
-  symbolic step invariants beyond guard-constant narrowing.
+- Relational step invariants coupling multiple updated locals (difference
+  bounds/symbolic offsets) beyond per-local constant bounds.
 - Richer formatter options and LSP document symbols.
 - Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
   runtime port, x86-64 MSVC ABI lowering and Zig/MinGW PE cross-link are
