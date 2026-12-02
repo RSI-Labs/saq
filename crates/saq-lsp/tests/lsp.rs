@@ -486,3 +486,60 @@ export fn main() -> i64 {
     }));
     assert_eq!(response[0]["result"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn document_symbols_list_file_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = r#"module docs.symbols;
+struct Point { x: i64; }
+enum State { Ready, Waiting }
+fn helper(value: i64) -> i64 effect pure { return value; }
+"#;
+    write_project(
+        root,
+        "module lib.other;\nexport fn other() -> i64 { return 1; }\n",
+        source,
+    );
+    let path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let mut server = LspServer::new(root);
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "textDocument/documentSymbol",
+        "params": {"textDocument": {"uri": uri(&path)}}
+    }));
+    let symbols = response[0]["result"].as_array().unwrap();
+    let names = symbols
+        .iter()
+        .filter_map(|symbol| symbol["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"Point"), "{symbols:?}");
+    assert!(names.contains(&"State"), "{symbols:?}");
+    assert!(names.contains(&"helper"), "{symbols:?}");
+    let point = symbols
+        .iter()
+        .find(|symbol| symbol["name"] == "Point")
+        .unwrap();
+    assert_eq!(point["kind"], 23);
+    assert_eq!(point["containerName"], "docs.symbols");
+    assert_eq!(point["location"]["uri"], uri(&path));
+}
+
+#[test]
+fn document_symbols_unknown_uri_is_null() {
+    let dir = tempfile::tempdir().unwrap();
+    write_project(
+        dir.path(),
+        "module lib.other;\nexport fn other() -> i64 { return 1; }\n",
+        "module docs.symbols;\nfn main() -> i64 { return 0; }\n",
+    );
+    let mut server = LspServer::new(dir.path());
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 32,
+        "method": "textDocument/documentSymbol",
+        "params": {"textDocument": {"uri": "file:///definitely/missing.saq"}}
+    }));
+    assert_eq!(response[0]["result"], Value::Null);
+}

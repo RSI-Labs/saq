@@ -70,7 +70,7 @@ policy, not the local resolution/download/vendor path.
   implicit imports (excluded by the draft).
 - Relational step invariants coupling multiple updated locals (difference
   bounds/symbolic offsets) beyond per-local constant bounds.
-- Richer formatter options and LSP document symbols.
+- Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry operations, root-signed global key rotation/revocation
   and key transparency beyond pinned multi-region key rings.
 - Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
@@ -91,7 +91,7 @@ policy, not the local resolution/download/vendor path.
    Windows execution.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
    public multi-region registry deployment, Windows linking.
-4. **Tooling**: richer formatter options, LSP document symbols, and coverage of
+4. **Tooling**: advanced formatter layout, LSP workspace edits, and coverage of
    @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface
    fixtures, long-running concurrency stress.

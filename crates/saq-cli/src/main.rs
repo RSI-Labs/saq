@@ -69,6 +69,18 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         check: bool,
+        /// Spaces per indentation level (1-8).
+        #[arg(long, default_value_t = 4)]
+        indent_width: usize,
+        /// Indent with tabs instead of spaces.
+        #[arg(long)]
+        tabs: bool,
+        /// Output line ending: lf or crlf.
+        #[arg(long, default_value = "lf")]
+        line_ending: String,
+        /// Omit the final newline.
+        #[arg(long)]
+        no_final_newline: bool,
     },
     /// Run an LSP diagnostics/completion server over stdin/stdout.
     Lsp {
@@ -170,7 +182,11 @@ fn collect_saq_files(path: &std::path::Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn format_path(path: &std::path::Path, check: bool) -> Result<(usize, usize), ()> {
+fn format_path(
+    path: &std::path::Path,
+    check: bool,
+    options: &saq_fmt::FormatOptions,
+) -> Result<(usize, usize), ()> {
     let mut files = Vec::new();
     collect_saq_files(path, &mut files);
     let mut changed = 0;
@@ -182,7 +198,7 @@ fn format_path(path: &std::path::Path, check: bool) -> Result<(usize, usize), ()
                 return Err(());
             }
         };
-        let formatted = match saq_fmt::format_source(&source) {
+        let formatted = match saq_fmt::format_source_with_options(&source, options) {
             Ok(formatted) => formatted,
             Err(errors) => {
                 for error in errors {
@@ -556,20 +572,47 @@ fn main() {
                 println!("{}", interface.to_json());
             }
         }
-        Command::Fmt { path, check } => match format_path(&path, check) {
-            Ok((changed, total)) => {
-                if check {
-                    if changed > 0 {
-                        eprintln!("{changed} of {total} file(s) need formatting");
-                        std::process::exit(1);
-                    }
-                    println!("{total} file(s) already formatted");
-                } else {
-                    println!("formatted {changed} of {total} file(s)");
+        Command::Fmt {
+            path,
+            check,
+            indent_width,
+            tabs,
+            line_ending,
+            no_final_newline,
+        } => {
+            let line_ending = match line_ending.to_ascii_lowercase().as_str() {
+                "lf" => saq_fmt::LineEnding::Lf,
+                "crlf" => saq_fmt::LineEnding::Crlf,
+                other => {
+                    eprintln!("unsupported line ending `{other}`; expected lf or crlf");
+                    std::process::exit(1);
                 }
+            };
+            if !(1..=8).contains(&indent_width) && !tabs {
+                eprintln!("indent width must be between 1 and 8");
+                std::process::exit(1);
             }
-            Err(()) => std::process::exit(1),
-        },
+            let format_options = saq_fmt::FormatOptions {
+                indent_width,
+                use_tabs: tabs,
+                line_ending,
+                final_newline: !no_final_newline,
+            };
+            match format_path(&path, check, &format_options) {
+                Ok((changed, total)) => {
+                    if check {
+                        if changed > 0 {
+                            eprintln!("{changed} of {total} file(s) need formatting");
+                            std::process::exit(1);
+                        }
+                        println!("{total} file(s) already formatted");
+                    } else {
+                        println!("formatted {changed} of {total} file(s)");
+                    }
+                }
+                Err(()) => std::process::exit(1),
+            }
+        }
         Command::Doc { path, out } => {
             let mut files = Vec::new();
             collect_saq_files(&path, &mut files);

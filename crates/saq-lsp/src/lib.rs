@@ -41,6 +41,7 @@ impl LspServer {
                         "hoverProvider": true,
                         "renameProvider": true,
                         "workspaceSymbolProvider": true,
+                        "documentSymbolProvider": true,
                         "completionProvider": {"triggerCharacters": [".", ":" ]}
                     }
                 }
@@ -171,6 +172,10 @@ impl LspServer {
                     })
                     .collect::<Vec<_>>();
                 vec![json!({"jsonrpc": "2.0", "id": id, "result": symbols})]
+            }
+            "textDocument/documentSymbol" => {
+                let result = self.document_symbols(message);
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
             }
             "textDocument/completion" => {
                 let items = self
@@ -341,6 +346,42 @@ impl LspServer {
             signature: target.1.signature.clone(),
             kind: target.1.kind.clone(),
         })
+    }
+
+    fn document_symbols(&self, message: &Value) -> Value {
+        let Some(params) = message.get("params") else {
+            return Value::Null;
+        };
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(path) = uri_to_path(uri) else {
+            return Value::Null;
+        };
+        let sources = self.symbol_sources();
+        let Some(source) = sources.iter().find(|source| source.path == path) else {
+            return Value::Null;
+        };
+        let symbols = source
+            .symbols
+            .iter()
+            .map(|symbol| {
+                json!({
+                    "name": symbol.name,
+                    "kind": symbol_kind(&symbol.kind),
+                    "detail": normalize_signature(&symbol.signature),
+                    "containerName": source.module,
+                    "location": {
+                        "uri": path_to_uri(&path),
+                        "range": {
+                            "start": position(&source.source, symbol.span.start),
+                            "end": position(&source.source, symbol.span.end)
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        Value::Array(symbols)
     }
 
     fn workspace_symbols(&self) -> Vec<WorkspaceSymbol> {

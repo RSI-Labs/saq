@@ -1,4 +1,4 @@
-use saq_fmt::format_source;
+use saq_fmt::{format_source, FormatOptions};
 use saq_parser::parse_file;
 
 fn assert_parses(source: &str) {
@@ -48,4 +48,43 @@ fn all_conformance_cases_round_trip_and_idempotent() {
         let twice = format_source(&once).unwrap();
         assert_eq!(twice, once, "not idempotent: {file:?}");
     }
+}
+
+#[test]
+fn formatter_options_are_idempotent() {
+    let source = "module test.options;\nfn main()->i64{let x=1;if x>0{print(x);}return 0;}\n";
+    let options = saq_fmt::FormatOptions {
+        indent_width: 2,
+        use_tabs: false,
+        line_ending: saq_fmt::LineEnding::Crlf,
+        final_newline: false,
+    };
+    let once = saq_fmt::format_source_with_options(source, &options).unwrap();
+    assert!(once.contains("\r\n"), "{once:?}");
+    assert!(once.contains("  let x"), "{once:?}");
+    assert!(!once.ends_with('\n'), "{once:?}");
+    assert_parses(&once);
+    let twice = saq_fmt::format_source_with_options(&once, &options).unwrap();
+    assert_eq!(once, twice);
+
+    let tabbed = saq_fmt::FormatOptions {
+        use_tabs: true,
+        final_newline: true,
+        ..options
+    };
+    let tabbed = saq_fmt::format_source_with_options(source, &tabbed).unwrap();
+    assert!(tabbed.contains("\tlet x"), "{tabbed:?}");
+    assert!(tabbed.ends_with('\n'));
+    assert_eq!(
+        tabbed,
+        saq_fmt::format_source_with_options(
+            &tabbed,
+            &FormatOptions {
+                use_tabs: true,
+                final_newline: true,
+                ..options
+            }
+        )
+        .unwrap()
+    );
 }

@@ -359,7 +359,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 191 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 195 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -390,15 +390,20 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 24 lifetime-interface cross-module tests + 3 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
 | build | 3 unit + 48 integration + 1 cross-version integration |
 | server | 12 integration |
-| fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
-| lsp | 7 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols) |
+| fmt | 4 (format/idempotence/doc-comment/all-case/options round-trip) |
+| lsp | 9 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
-| cli | 4 (fmt, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 192 Rust test functions (191 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| cli | 5 (fmt, fmt options, lsp, doc and cross-target IR process tests) |
+| **Total test functions** | 196 Rust test functions (195 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
 parse round-trip and idempotence across every `tests/cases/*.saq` file.
+Formatter options cover 1-8 space indentation, tab indentation, LF/CRLF line
+endings and suppressing the final newline; CLI tests also verify invalid option
+rejection. The LSP `textDocument/documentSymbol` request returns file symbols
+with kind, signature detail, container module and source range; unknown URIs
+return null.
 The LSP server supports full-document sync, diagnostics (including diagnostics
 from other project modules), identifier/keyword completion, and go-to-definition
 and hover for local and imported symbols, local/cross-module rename edits, and

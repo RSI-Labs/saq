@@ -32,3 +32,56 @@ fn fmt_command_formats_and_checks() {
         .unwrap();
     assert!(!output.status.success());
 }
+
+#[test]
+fn fmt_options_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.saq");
+    std::fs::write(
+        &file,
+        "module test.options;\nfn main()->i64{let x=1;return 0;}\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_saq"))
+        .arg("fmt")
+        .arg(&file)
+        .args([
+            "--indent-width",
+            "2",
+            "--line-ending",
+            "crlf",
+            "--no-final-newline",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let formatted = std::fs::read_to_string(&file).unwrap();
+    assert!(formatted.contains("\r\n"), "{formatted:?}");
+    assert!(formatted.contains("  let x"), "{formatted:?}");
+    assert!(!formatted.ends_with('\n'), "{formatted:?}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_saq"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&file)
+        .args([
+            "--indent-width",
+            "2",
+            "--line-ending",
+            "crlf",
+            "--no-final-newline",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_saq"))
+        .arg("fmt")
+        .arg(&file)
+        .args(["--indent-width", "0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("indent width"));
+}

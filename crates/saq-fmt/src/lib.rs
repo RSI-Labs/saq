@@ -2,10 +2,49 @@
 
 use saq_lexer::{lex, LexError, Token, TokenKind};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl Default for LineEnding {
+    fn default() -> Self {
+        Self::Lf
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FormatOptions {
+    pub indent_width: usize,
+    pub use_tabs: bool,
+    pub line_ending: LineEnding,
+    pub final_newline: bool,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            indent_width: 4,
+            use_tabs: false,
+            line_ending: LineEnding::Lf,
+            final_newline: true,
+        }
+    }
+}
+
 /// Format a Saq source file. The formatter is idempotent and preserves all
 /// tokens (including doc comments); ordinary comments are skipped by the
 /// lexer.
 pub fn format_source(source: &str) -> Result<String, Vec<LexError>> {
+    format_source_with_options(source, &FormatOptions::default())
+}
+
+/// Format with explicit indentation and line-ending options.
+pub fn format_source_with_options(
+    source: &str,
+    options: &FormatOptions,
+) -> Result<String, Vec<LexError>> {
     let output = lex(source);
     if !output.errors.is_empty() {
         return Err(output.errors);
@@ -15,7 +54,16 @@ pub fn format_source(source: &str) -> Result<String, Vec<LexError>> {
         .iter()
         .filter(|token| !matches!(token.kind, TokenKind::Eof))
         .collect::<Vec<_>>();
-    Ok(Formatter::new(source, &tokens).format())
+    let mut formatted = Formatter::new(source, &tokens, options).format();
+    if !options.final_newline {
+        while formatted.ends_with('\n') {
+            formatted.pop();
+        }
+    }
+    if options.line_ending == LineEnding::Crlf {
+        formatted = formatted.replace('\n', "\r\n");
+    }
+    Ok(formatted)
 }
 
 struct Formatter<'a> {
@@ -26,10 +74,11 @@ struct Formatter<'a> {
     line_start: bool,
     paren_depth: usize,
     angle_depth: usize,
+    options: FormatOptions,
 }
 
 impl<'a> Formatter<'a> {
-    fn new(source: &'a str, tokens: &'a [&'a Token]) -> Self {
+    fn new(source: &'a str, tokens: &'a [&'a Token], options: &FormatOptions) -> Self {
         Self {
             source,
             tokens,
@@ -38,6 +87,15 @@ impl<'a> Formatter<'a> {
             line_start: true,
             paren_depth: 0,
             angle_depth: 0,
+            options: options.clone(),
+        }
+    }
+
+    fn indent_unit(&self) -> String {
+        if self.options.use_tabs {
+            "\t".to_string()
+        } else {
+            " ".repeat(self.options.indent_width.max(1))
         }
     }
 
@@ -50,7 +108,7 @@ impl<'a> Formatter<'a> {
             return;
         }
         if self.line_start {
-            self.out.push_str(&"    ".repeat(self.indent));
+            self.out.push_str(&self.indent_unit().repeat(self.indent));
             self.line_start = false;
         }
         self.out.push_str(text);
