@@ -419,7 +419,19 @@ impl Ty {
             },
             Self::Task(element) => Self::Task(Box::new(element.substitute(subst))),
             Self::Range(element) => Self::Range(Box::new(element.substitute(subst))),
-            Self::Ctor { .. } => self.clone(),
+            Self::Ctor {
+                name,
+                arity,
+                template,
+            } => {
+                let template = template.substitute(subst);
+                let name = ctor_name_from_template(&template).unwrap_or_else(|| name.clone());
+                Self::Ctor {
+                    name,
+                    arity: *arity,
+                    template: Box::new(template),
+                }
+            }
             Self::Apply { constructor, args } => {
                 let constructor = constructor.substitute(subst);
                 let args = args
@@ -556,6 +568,34 @@ impl Ty {
     }
 }
 
+fn is_ctor_placeholder(ty: &Ty) -> bool {
+    matches!(ty, Ty::Param(name) if name.starts_with("$ctor"))
+}
+
+fn ctor_fixed_args(template: &Ty) -> Vec<Ty> {
+    let args = match template {
+        Ty::Struct(path) | Ty::Enum(path) => &path.args,
+        Ty::Apply { args, .. } => args,
+        _ => return Vec::new(),
+    };
+    args.iter()
+        .take_while(|arg| !is_ctor_placeholder(arg))
+        .cloned()
+        .collect()
+}
+
+fn ctor_name_from_template(template: &Ty) -> Option<String> {
+    match template {
+        Ty::Struct(path) | Ty::Enum(path) => Some(path.name.clone()),
+        Ty::Apply { constructor, .. } => match constructor.as_ref() {
+            Ty::Param(name) => Some(name.clone()),
+            Ty::Ctor { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -643,7 +683,21 @@ impl fmt::Display for Ty {
             Self::Task(inner) => write!(f, "Task<{inner}>"),
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::Param(name) => f.write_str(name),
-            Self::Ctor { name, .. } => f.write_str(name),
+            Self::Ctor { name, template, .. } => {
+                let fixed = ctor_fixed_args(template);
+                if fixed.is_empty() {
+                    f.write_str(name)
+                } else {
+                    write!(f, "{name}<")?;
+                    for (index, arg) in fixed.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    write!(f, ">")
+                }
+            }
             Self::Apply { constructor, args } => {
                 write!(f, "{constructor}<")?;
                 for (index, arg) in args.iter().enumerate() {

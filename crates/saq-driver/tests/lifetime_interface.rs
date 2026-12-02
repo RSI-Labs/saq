@@ -2714,3 +2714,139 @@ fn main() -> i64 { return use_it(); }
         result.diagnostics
     );
 }
+
+#[test]
+fn partial_constructor_parameter_application() {
+    let library = r#"module lib.partialparam;
+export struct Box<T> { value: T; }
+export struct Pair<A, B> { first: A, second: B; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+export fn passthrough<T: Nested, F<_, _>, G<_>>(
+    value: T.Apply<F<i64>, G>,
+) -> T.Apply<F<i64>, G> effect pure {
+    return value;
+}
+"#;
+    let main = r#"module app.main;
+import lib.partialparam;
+export fn main() -> i64 {
+    let value = lib.partialparam.Pair {
+        first: 5i64,
+        second: lib.partialparam.Box { value: 7i64 }
+    };
+    let passed = lib.partialparam.passthrough<lib.partialparam.Identity, lib.partialparam.Pair, lib.partialparam.Box>(value);
+    print(passed.first);
+    print("\n");
+    print(passed.second.value);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces
+        .get("lib.partialparam")
+        .expect("library interface");
+    let passthrough = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "passthrough")
+        .expect("passthrough interface");
+    assert_eq!(
+        passthrough.generics,
+        vec!["T".to_string(), "F<_, _>".to_string(), "G<_>".to_string()]
+    );
+    assert_eq!(
+        passthrough.constructor_params,
+        vec![("F".to_string(), 2), ("G".to_string(), 1)]
+    );
+    assert_eq!(passthrough.params, vec!["T.Apply<F<i64>, G>".to_string()]);
+    assert_eq!(passthrough.ret, "T.Apply<F<i64>, G>");
+
+    let full_application = r#"module test.bad;
+struct Box<T> { value: T; }
+struct Pair<A, B> { first: A, second: B; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn bad<T: Nested, F<_, _>, G<_>>(
+    value: T.Apply<F<i64, i64>, G>,
+) -> T.Apply<F<i64, i64>, G> effect pure {
+    return value;
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", full_application)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "fully applied constructor parameter was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let too_few_remaining = r#"module test.bad;
+struct Box<T> { value: T; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn bad<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F<i64>, G>,
+) -> T.Apply<F<i64>, G> effect pure {
+    return value;
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", too_few_remaining)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "over-applied unary constructor parameter was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let type_param_application = r#"module test.bad;
+fn bad<T>(value: T<i64>) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", type_param_application)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "ordinary type parameter was accepted as a constructor: {:?}",
+        result.diagnostics
+    );
+}

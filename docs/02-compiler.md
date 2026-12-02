@@ -146,10 +146,14 @@ union-find-style table with occurs check.
   associated-name table, so same-named associated types with different kinds
   remain distinct. Constructor parameters may flow through a projection
   (`T.Apply<F, G>` with `F<_>`/`G<_>`), and explicit instantiation substitutes
-  them before layout/codegen. A constructor can be partially applied
-  (`Pair<i64>` becomes unary with template `Pair<i64, $ctor0>`); supplying all
-  arguments in a constructor position is rejected. Missing arguments, wrong
-  arity, and non-constructor arguments report `T129`.
+  them before layout/codegen. A concrete constructor can be partially applied
+  (`Pair<i64>` becomes unary with template `Pair<i64, $ctor0>`), and a generic
+  constructor parameter can be partially applied too: `F<_, _>` with `F<i64>`
+  becomes a unary `Ty::Ctor` whose template is `F<i64, $ctor0>`. Substitution
+  rewrites the constructor name/template, so `F=Pair` lowers to
+  `Pair<i64, Box<i64>>`. Supplying all arguments in a constructor position is
+  rejected. Missing arguments, wrong arity, and non-constructor arguments
+  report `T129`.
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
   and erased dictionaries include supertrait method pointers.

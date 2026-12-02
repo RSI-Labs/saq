@@ -2571,14 +2571,42 @@ impl ProgramContext {
             .at(ty.span));
         };
         if path.segments.len() == 1 && generics.contains(&path.last().to_string()) {
-            if !args.is_empty() {
+            let name = path.last().to_string();
+            if args.is_empty() {
+                return Ok(Ty::Param(name));
+            }
+            let Some(GenericKind::Constructor(arity)) = self.type_generic_kinds.get(&name).cloned()
+            else {
                 return Err(Diagnostic::error(
                     "T129",
-                    "type-constructor parameters cannot be partially applied",
+                    format!("type parameter `{name}` is not a type constructor"),
+                )
+                .at(ty.span));
+            };
+            if args.len() >= arity {
+                return Err(Diagnostic::error(
+                    "T129",
+                    format!(
+                        "partial type-constructor application `{name}` must supply fewer than {arity} type argument(s)"
+                    ),
                 )
                 .at(ty.span));
             }
-            return Ok(Ty::Param(path.last().to_string()));
+            let supplied = self.resolve_args(module, args, generics, None, 0)?;
+            let remaining = arity - supplied.len();
+            let placeholders = (0..remaining)
+                .map(|index| Ty::Param(format!("$ctor{index}")))
+                .collect::<Vec<_>>();
+            let mut template_args = supplied;
+            template_args.extend(placeholders);
+            return Ok(Ty::Ctor {
+                name,
+                arity: remaining,
+                template: Box::new(Ty::Apply {
+                    constructor: Box::new(Ty::Param(path.last().to_string())),
+                    args: template_args,
+                }),
+            });
         }
         let Some((target_module, name, public)) =
             self.resolve_qualified_symbol(module, &path.segments)

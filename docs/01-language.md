@@ -199,9 +199,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   parameters and lowers the same nested `Box<Box<i64>>` type.
 
   Constructors can be partially applied: `Pair<i64>` is a unary constructor
-  whose remaining argument is supplied by the projection. Associated-type
-  kinds are resolved through the full supertrait closure, so a child trait
-  inherits constructor/type parameter kinds from its parents.
+  whose remaining argument is supplied by the projection. Constructor
+  parameters can also be partially applied: `F<_, _>` with `F<i64>` yields a
+  unary constructor, so `T.Apply<F<i64>, G>` is valid and interface strings
+  retain `F<i64>`. Associated-type kinds are resolved through the full
+  supertrait closure, so a child trait inherits constructor/type parameter
+  kinds from its parents.
 
   Interface metadata records `constructor_params` on functions and traits and
   `associated_type_constructors` on traits. Dynamic trait objects carry

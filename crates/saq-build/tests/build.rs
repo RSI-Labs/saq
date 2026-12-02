@@ -1278,6 +1278,84 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_partial_constructor_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "partialparam"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.partialparam;
+export struct Box<T> { value: T; }
+export struct Pair<A, B> { first: A, second: B; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+export fn passthrough<T: Nested, F<_, _>, G<_>>(
+    value: T.Apply<F<i64>, G>,
+) -> T.Apply<F<i64>, G> effect pure {
+    return value;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.partialparam;
+export fn main() -> i64 {
+    let value = lib.partialparam.Pair {
+        first: 5i64,
+        second: lib.partialparam.Box { value: 7i64 }
+    };
+    let passed = lib.partialparam.passthrough<lib.partialparam.Identity, lib.partialparam.Pair, lib.partialparam.Box>(value);
+    print(passed.first);
+    print("\n");
+    print(passed.second.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("partialparam");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "5\n7\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_partialparam.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let passthrough = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "passthrough")
+        .expect("passthrough interface");
+    assert_eq!(
+        passthrough["generics"],
+        serde_json::json!(["T", "F<_, _>", "G<_>"])
+    );
+    assert_eq!(
+        passthrough["constructor_params"],
+        serde_json::json!([["F", 2], ["G", 1]])
+    );
+    assert_eq!(
+        passthrough["params"],
+        serde_json::json!(["T.Apply<F<i64>, G>"])
+    );
+    assert_eq!(passthrough["ret"], "T.Apply<F<i64>, G>");
+}
+
+#[test]
 fn cross_module_numeric_loop_fixed_point() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

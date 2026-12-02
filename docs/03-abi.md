@@ -170,7 +170,9 @@ Associated type constructors are listed separately, for example
 `associated_type_constructors: [["Apply", [["F", 1], ["G", 1]]]]`; a projection
 such as `T.Apply<Box, Box>` resolves both arguments as constructors, substitutes
 them into the impl template (`F<G<i64>>`), and lowers to the applied concrete
-type. Kinds are selected by the base parameter's `trait_bounds` entry and the
+type. Partial constructor parameters retain their fixed arguments in interface
+type strings (`T.Apply<F<i64>, G>`) and `constructor_params` records the full
+arity (`[["F", 2], ["G", 1]]`). Kinds are selected by the base parameter's `trait_bounds` entry and the
 full supertrait closure, so same-named associated types in different traits do
 not collide. Constructor parameters may appear in projection arguments
 (`T.Apply<F, G>`) and are substituted at call instantiation. A partially
