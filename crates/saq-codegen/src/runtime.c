@@ -188,6 +188,58 @@ void saq_rc_release(void *payload) {
     saq_free(header);
 }
 
+/* -------------------------------------------------------------- vtables */
+
+typedef struct SaqVtableRemap {
+    void **source;
+    unsigned long long key;
+    unsigned long long count;
+    void **mapped;
+    struct SaqVtableRemap *next;
+} SaqVtableRemap;
+
+static SaqVtableRemap *saq_vtable_remaps = NULL;
+static pthread_mutex_t saq_vtable_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Non-contiguous trait-set upcasts need a target vtable whose slots are
+ * reordered from the source vtable. The number of (concrete self type, target
+ * trait set) pairs is bounded by the program, so mappings are cached for the
+ * process lifetime. */
+void **saq_vtable_remap(
+    void **source,
+    unsigned long long key,
+    const unsigned long long *indices,
+    unsigned long long count) {
+    if (source == NULL || count == 0) {
+        return source;
+    }
+    pthread_mutex_lock(&saq_vtable_lock);
+    for (SaqVtableRemap *entry = saq_vtable_remaps; entry != NULL; entry = entry->next) {
+        if (entry->source == source && entry->key == key && entry->count == count) {
+            void **mapped = entry->mapped;
+            pthread_mutex_unlock(&saq_vtable_lock);
+            return mapped;
+        }
+    }
+    void **mapped = (void **)malloc(sizeof(void *) * count);
+    SaqVtableRemap *entry = (SaqVtableRemap *)malloc(sizeof(SaqVtableRemap));
+    if (mapped == NULL || entry == NULL) {
+        fputs("saq vtable remap allocation failed\n", stderr);
+        abort();
+    }
+    for (unsigned long long index = 0; index < count; index += 1) {
+        mapped[index] = source[indices[index]];
+    }
+    entry->source = source;
+    entry->key = key;
+    entry->count = count;
+    entry->mapped = mapped;
+    entry->next = saq_vtable_remaps;
+    saq_vtable_remaps = entry;
+    pthread_mutex_unlock(&saq_vtable_lock);
+    return mapped;
+}
+
 /* ---------------------------------------------------------------- Gc<T> */
 
 typedef struct SaqGcHandle {

@@ -4,7 +4,7 @@
 //! `Ty::Param`/`ArraySize::Param`, and the backend substitutes them when it
 //! instantiates a function or type.
 
-use crate::ty::{ArraySize, Lifetime, Subst, Ty, TypePath};
+use crate::ty::{ArraySize, DynTrait, Lifetime, Subst, Ty, TypePath};
 use saq_ast::{AssignOp, BinaryOp, LiteralPattern, PrimitiveType, UnaryOp};
 use saq_common::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1223,6 +1223,35 @@ pub fn trait_closure(program: &HirProgram, trait_id: &str) -> Vec<TraitId> {
     let mut out = Vec::new();
     visit(program, trait_id, &mut out);
     out
+}
+
+/// Build the target vtable slot map for an upcast from `source` traits to
+/// `target` traits. Each entry is a source-vtable slot index. The target trait
+/// set may be any subset of the source set, in any order.
+pub fn dyn_upcast_map(
+    program: &HirProgram,
+    source: &[DynTrait],
+    target: &[DynTrait],
+) -> Option<Vec<usize>> {
+    if target.is_empty() {
+        return None;
+    }
+    let mut source_bases = BTreeMap::new();
+    let mut base = 0usize;
+    for dynamic_trait in source {
+        let definition = program.traits.get(&dynamic_trait.trait_id)?;
+        source_bases.insert(dynamic_trait.trait_id.clone(), base);
+        base += definition.methods.len();
+    }
+    let mut map = Vec::new();
+    for dynamic_trait in target {
+        let base = *source_bases.get(&dynamic_trait.trait_id)?;
+        let definition = program.traits.get(&dynamic_trait.trait_id)?;
+        for method in 0..definition.methods.len() {
+            map.push(base + method);
+        }
+    }
+    Some(map)
 }
 
 pub fn trait_extends(program: &HirProgram, trait_id: &str, target: &str) -> bool {

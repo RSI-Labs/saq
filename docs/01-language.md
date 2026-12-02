@@ -242,13 +242,16 @@ match status {
   incomparable overlaps report `S057` during whole-program coherence checking.
   This negative reasoning also prevents a blanket impl from being selected when
   a concrete specialization applies.
-- Supertrait trait objects can be upcast when the target trait slice is
-  contiguous in the source vtable:
+- Trait objects can be upcast to any subset of their flattened trait set,
+  including reordered and non-contiguous subsets:
   ```saq
-  let child: dyn Child = cast<dyn Child>(&value);
-  let base: dyn Base = cast<dyn Base>(child);
+  let source: dyn Child + Extra = cast<dyn Child + Extra>(&value);
+  let target: dyn Extra + Child = cast<dyn Extra + Child>(source);
   ```
-  Downcasts and non-contiguous trait-set upcasts are rejected with `T065`.
+  The data pointer is unchanged. Contiguous target slots use a pointer offset
+  into the source vtable; non-contiguous/reordered slots use a runtime remapped
+  vtable adapter cached by source vtable and target layout. Casts whose target
+  contains a trait not present in the source are rejected with `T065`.
 - Rules enforced:
   - use after move;
   - move while borrowed;

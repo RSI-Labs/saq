@@ -54,6 +54,7 @@ struct Backend<'a> {
     definitions: String,
     vtables: String,
     vtable_map: HashMap<String, String>,
+    vtable_remap_map: HashMap<String, String>,
     symbols: HashMap<String, String>,
     base_symbols: HashMap<FunctionId, String>,
     scheduled: BTreeSet<String>,
@@ -88,6 +89,7 @@ impl<'a> Backend<'a> {
             definitions: String::new(),
             vtables: String::new(),
             vtable_map: HashMap::new(),
+            vtable_remap_map: HashMap::new(),
             symbols: HashMap::new(),
             base_symbols: HashMap::new(),
             scheduled: BTreeSet::new(),
@@ -234,6 +236,10 @@ impl<'a> Backend<'a> {
                 "declare i64 @saq_gc_parallel_collections()",
             ),
             ("saq_gc_stress", "declare i64 @saq_gc_stress(i64, i64)"),
+            (
+                "saq_vtable_remap",
+                "declare ptr @saq_vtable_remap(ptr, i64, ptr, i64)",
+            ),
             (
                 "saq_gc_collect_concurrent",
                 "declare i64 @saq_gc_collect_concurrent()",
@@ -918,6 +924,33 @@ impl<'a> Backend<'a> {
         self.drop_functions.push_str("  ret void\n}\n");
         self.closure_drop_map.insert(key, symbol.clone());
         Ok(symbol)
+    }
+
+    fn ensure_vtable_remap_map(&mut self, indices: &[usize]) -> (String, u64) {
+        let key = indices
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let hash = saq_common::hash_bytes(key.as_bytes());
+        let numeric = u64::from_str_radix(&hash[..16], 16).unwrap_or(0);
+        if let Some(symbol) = self.vtable_remap_map.get(&key) {
+            return (symbol.clone(), numeric);
+        }
+        let symbol = format!(".saq_vtable_map_{}", &hash[..16]);
+        let values = indices
+            .iter()
+            .map(|index| format!("i64 {index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            self.vtables,
+            "@{symbol} = private unnamed_addr constant [{} x i64] [{}]",
+            indices.len(),
+            values
+        );
+        self.vtable_remap_map.insert(key, symbol.clone());
+        (symbol, numeric)
     }
 
     fn ensure_vtable(&mut self, traits: &[String], self_ty: &Ty) -> Result<String, String> {
@@ -4918,8 +4951,13 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 })
             }
             (Ty::Dyn(source_traits), Ty::Dyn(target_traits)) => {
-                let (offset, total_slots) =
-                    dyn_upcast_vtable_offset(self.backend.program, source_traits, target_traits)?;
+                let map =
+                    dyn_upcast_vtable_map(self.backend.program, source_traits, target_traits)?;
+                let source_ids = source_traits
+                    .iter()
+                    .map(|dynamic_trait| dynamic_trait.trait_id.clone())
+                    .collect::<Vec<_>>();
+                let source_slots = vtable_size(self.backend.program, &source_ids)?;
                 let data = self.temp();
                 let source_vtable = self.temp();
                 self.emit(&format!(
@@ -4930,14 +4968,27 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     "{source_vtable} = extractvalue {{ ptr, ptr }} {}, 1",
                     value.repr
                 ));
-                let target_vtable = if offset == 0 {
+                let target_vtable = if map.is_empty() {
                     source_vtable
+                } else if map.windows(2).all(|window| window[1] == window[0] + 1) {
+                    let offset = map[0];
+                    if offset == 0 {
+                        source_vtable
+                    } else {
+                        let adjusted = self.temp();
+                        self.emit(&format!(
+                            "{adjusted} = getelementptr inbounds [{source_slots} x ptr], ptr {source_vtable}, i64 0, i64 {offset}"
+                        ));
+                        adjusted
+                    }
                 } else {
-                    let adjusted = self.temp();
+                    let (indices, key) = self.backend.ensure_vtable_remap_map(&map);
+                    let remapped = self.temp();
                     self.emit(&format!(
-                        "{adjusted} = getelementptr inbounds [{total_slots} x ptr], ptr {source_vtable}, i64 0, i64 {offset}"
+                        "{remapped} = call ptr @saq_vtable_remap(ptr {source_vtable}, i64 {key}, ptr @{indices}, i64 {})",
+                        map.len()
                     ));
-                    adjusted
+                    remapped
                 };
                 let first = self.temp();
                 let second = self.temp();
@@ -5961,46 +6012,13 @@ fn patterns_bind(pattern: &HirPattern) -> bool {
     }
 }
 
-fn dyn_upcast_vtable_offset(
+fn dyn_upcast_vtable_map(
     program: &HirProgram,
     source: &[saq_semantic::ty::DynTrait],
     target: &[saq_semantic::ty::DynTrait],
-) -> Result<(usize, usize), String> {
-    if target.is_empty() || target.len() > source.len() {
-        return Err("invalid trait-object upcast".into());
-    }
-    let mut start_slot = 0usize;
-    let mut start_index = None;
-    for start in 0..=source.len() - target.len() {
-        if target
-            .iter()
-            .zip(&source[start..])
-            .all(|(target, source)| target.trait_id == source.trait_id)
-        {
-            start_index = Some(start);
-            break;
-        }
-        let methods = program
-            .traits
-            .get(&source[start].trait_id)
-            .ok_or_else(|| format!("unknown trait `{}`", source[start].trait_id))?
-            .methods
-            .len();
-        start_slot += methods;
-    }
-    let Some(start) = start_index else {
-        return Err("target traits are not a contiguous part of the source vtable".into());
-    };
-    let mut total_slots = start_slot.max(1);
-    for dynamic_trait in &source[start..] {
-        total_slots += program
-            .traits
-            .get(&dynamic_trait.trait_id)
-            .ok_or_else(|| format!("unknown trait `{}`", dynamic_trait.trait_id))?
-            .methods
-            .len();
-    }
-    Ok((start_slot, total_slots.max(1)))
+) -> Result<Vec<usize>, String> {
+    saq_semantic::hir::dyn_upcast_map(program, source, target)
+        .ok_or_else(|| "target traits are not a subset of the source vtable".into())
 }
 
 fn vtable_size(program: &HirProgram, traits: &[String]) -> Result<usize, String> {

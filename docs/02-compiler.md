@@ -142,9 +142,12 @@ impl's pattern is strictly more specific. Whole-program coherence unifies every
 pair of same-trait self types; equivalent or incomparable overlaps report
 `S057`, while strict specialization chains are accepted. Maximal-impl selection
 is deterministic and independent of module/declaration order. Supertrait
-trait-object upcasts re-use a contiguous vtables sub-slice: the data pointer is
-unchanged and the target vtable pointer is a GEP into the source vtable at the
-target trait's slot offset. Non-contiguous/downcast operations are rejected. Repeat/arity mismatches are rejected
+trait-object upcasts preserve the data pointer. A target subset whose slots are
+contiguous in the source vtable uses a GEP pointer offset; reordered or
+non-contiguous subsets call `saq_vtable_remap`, which builds and caches a target
+vtable by indexing the source slots. Casts whose target contains a trait not in
+the flattened source set (downcasts/missing traits) are rejected with `T065`.
+Repeat/arity mismatches are rejected
 during unification and at ABI metadata boundaries. The borrow checker uses the binder names to map a
 higher-ranked call's returned reference to the correct argument loan, rather than
 conservatively retaining every argument loan. Type compatibility intentionally

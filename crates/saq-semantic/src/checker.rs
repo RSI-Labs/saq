@@ -2238,7 +2238,8 @@ impl<'a> FunctionChecker<'a> {
             || matches!(
                 (&source, &target),
                 (Ty::Dyn(source_traits), Ty::Dyn(target_traits))
-                    if dyn_upcast_start(&self.ctx.hir, source_traits, target_traits).is_some()
+                    if crate::hir::dyn_upcast_map(&self.ctx.hir, source_traits, target_traits)
+                        .is_some()
             );
         if !allowed {
             self.error(
@@ -5748,34 +5749,6 @@ fn type_lifetimes_outlive(
         }
         _ => true,
     }
-}
-
-fn dyn_upcast_start(
-    program: &HirProgram,
-    source: &[crate::ty::DynTrait],
-    target: &[crate::ty::DynTrait],
-) -> Option<usize> {
-    if target.is_empty() || target.len() > source.len() {
-        return None;
-    }
-    for start in 0..=source.len() - target.len() {
-        let matches = target
-            .iter()
-            .zip(&source[start..])
-            .all(|(target, source)| target.trait_id == source.trait_id);
-        if matches {
-            let target_is_reachable = target.iter().any(|target| {
-                source.iter().any(|source| {
-                    source.trait_id == target.trait_id
-                        || crate::hir::trait_extends(program, &source.trait_id, &target.trait_id)
-                })
-            });
-            if target_is_reachable {
-                return Some(start);
-            }
-        }
-    }
-    None
 }
 
 fn fresh_lifetime_args(generics: &[GenericInfo]) -> Vec<Lifetime> {

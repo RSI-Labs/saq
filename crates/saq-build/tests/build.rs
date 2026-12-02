@@ -440,6 +440,72 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn non_contiguous_trait_upcast_remaps_vtable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "upcast"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+trait Base { fn base(self: &Self) -> i64; }
+trait Child: Base { fn child(self: &Self) -> i64; }
+trait Extra { fn extra(self: &Self) -> i64; }
+struct Sample { value: i64; }
+impl Base for Sample {
+    fn base(self: &Sample) -> i64 effect pure { return self.value; }
+}
+impl Child for Sample {
+    fn child(self: &Sample) -> i64 effect pure { return self.value + 1; }
+}
+impl Extra for Sample {
+    fn extra(self: &Sample) -> i64 effect pure { return self.value + 2; }
+}
+export fn main() -> i64 {
+    let sample = Sample { value: 40 };
+    let source: dyn Child + Extra = cast<dyn Child + Extra>(&sample);
+    let target: dyn Extra + Child = cast<dyn Extra + Child>(source);
+    print(target.extra());
+    print("\n");
+    print(target.child());
+    print("\n");
+    print(target.base());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("upcast");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n41\n40\n");
+
+    let ir = result
+        .modules
+        .iter()
+        .find(|module| module.module == "app.main")
+        .map(|module| {
+            root.join(".saq")
+                .join("cache")
+                .join("modules")
+                .join(&module.action_key)
+                .join("module.ll")
+        })
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+        .unwrap_or_default();
+    assert!(
+        ir.contains("@.saq_vtable_map_") && ir.contains("@saq_vtable_remap"),
+        "non-contiguous upcast did not generate a vtable remap adapter:\n{ir}"
+    );
+}
+
+#[test]
 fn cross_module_trait_coherence_and_specialization() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -90,6 +90,9 @@ The stable boundary records types by structural spelling. Current native layout:
 
 Public structs currently use fixed field order. `@abi(frozen)`/`@abi(resilient)`
 attributes are parsed and retained; a future ABI pass can enforce layout policy.
+Non-contiguous trait-object upcasts keep the same `{ data, vtable }` layout; the
+vtable pointer may reference a process-lifetime remapped adapter produced by
+`saq_vtable_remap(source_vtable, target_key, index_array, count)`.
 
 ## Erased generic dictionary ABI
 
