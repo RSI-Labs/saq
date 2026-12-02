@@ -655,6 +655,104 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_predicate_sensitive_return_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "predicatelifetime"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.pred;
+export fn pick(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn chosen(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    let mut selected = first;
+    if flag {
+        selected = second;
+    }
+    return selected;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.pred;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let a = lib.pred.pick(true, &mut first, &mut second);
+    *a = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*a);
+    print("\n");
+    let b = lib.pred.pick(false, &mut first, &mut second);
+    *b = 41;
+    first = 43;
+    print(first);
+    print("\n");
+    print(*b);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("predicatelifetime");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n40\n43\n41\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_pred.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let pick = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "pick")
+        .expect("pick interface");
+    assert_eq!(
+        pick["return_from_params"],
+        serde_json::json!([["_", [1, 2]]])
+    );
+    assert_eq!(
+        pick["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "condition": 0,
+            "when_true": [1],
+            "when_false": [2]
+        }])
+    );
+    let chosen = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "chosen")
+        .expect("chosen interface");
+    assert_eq!(
+        chosen["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "condition": 0,
+            "when_true": [2],
+            "when_false": [1]
+        }])
+    );
+}
+
+#[test]
 fn cross_module_field_and_condition_sensitive_return_sources() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1225,7 +1323,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(13)
+        Some(14)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -1302,7 +1400,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(13)
+        Some(14)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1650,7 +1748,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(13)
+        Some(14)
     );
 }
 

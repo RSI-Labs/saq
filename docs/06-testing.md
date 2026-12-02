@@ -108,7 +108,7 @@ uses `type Array<const N: usize> = [i64; N]`, projects `Self.Array<3>` /
 arity errors report `S058`. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
-`return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=13`
+`return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=14`
 are asserted, and `cross_module_lifetime_contracts_are_consumed_and_checked`
 tampers with a return-source map to require `B126`. Elided/higher-ranked
 coverage (`cross_module_elided_and_higher_ranked_lifetimes`) calls `borrow`
@@ -138,7 +138,13 @@ and `field_and_constant_condition_return_sources`) checks `Pair { left, right
 }.left` -> `[0]`, `pair.left = right` -> `[1]`, nested `Outer.inner.value` ->
 `[1]`, `if true` / `if 1 < 2` -> `[1]`, and unknown `flag_branch` / conditional
 `maybe_left` -> `[1, 2]`; negative cross-module callers mutating a possible
-alias report `B004`. Nested aggregate coverage
+alias report `B004`. Predicate-sensitive coverage
+(`cross_module_predicate_sensitive_return_sources` and
+`runtime_predicate_sensitive_return_sources`) checks
+`conditional_return_from_params` for `pick` (`true -> [1]`, `false -> [2]`) and
+`chosen` (`true -> [2]`, `false -> [1]`), proves literal `true`/`false` call
+arguments select the matching source while unknown flags fall back to the
+merged set, and verifies wrong-source mutations report `B004`. Nested aggregate coverage
 (`cross_module_nested_aggregate_lifetimes` and
 `nested_elided_lifetime_sources_are_tracked_and_enforced`) hides `&i64` inside
 `Inner`/`Outer` and `Holder<'a>`/`Envelope<'a>`, recursively collects field
@@ -286,10 +292,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 6 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 29 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 7 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 30 integration |
 | server | 12 integration |
-| **Total test functions** | 127 Rust test functions (126 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 129 Rust test functions (128 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

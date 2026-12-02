@@ -42,13 +42,45 @@ pub fn check_program(program: &HirProgram) -> Vec<Diagnostic> {
 /// flow-sensitive summaries the NLL checker uses at call sites, exposed so
 /// module interfaces can publish precise elided-lifetime metadata instead of
 /// conservatively tying every reference parameter.
-pub fn inferred_return_sources(program: &HirProgram) -> BTreeMap<FunctionId, BTreeSet<usize>> {
+#[derive(Clone, Debug, Default)]
+pub struct InferredReturnSources {
+    pub params: BTreeSet<usize>,
+    /// Predicate-sensitive alternatives keyed by a boolean parameter index.
+    pub conditionals: Vec<InferredConditionalSources>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InferredConditionalSources {
+    pub condition: usize,
+    pub when_true: BTreeSet<usize>,
+    pub when_false: BTreeSet<usize>,
+}
+
+pub fn inferred_return_sources(
+    program: &HirProgram,
+) -> BTreeMap<FunctionId, InferredReturnSources> {
     let mut summaries = RefSummaries::default();
     summaries.build(program);
     summaries
         .by_id
         .into_iter()
-        .map(|(id, summary)| (id, summary.params))
+        .map(|(id, summary)| {
+            (
+                id,
+                InferredReturnSources {
+                    params: summary.params,
+                    conditionals: summary
+                        .conditionals
+                        .into_iter()
+                        .map(|conditional| InferredConditionalSources {
+                            condition: conditional.condition,
+                            when_true: conditional.when_true,
+                            when_false: conditional.when_false,
+                        })
+                        .collect(),
+                },
+            )
+        })
         .collect()
 }
 
@@ -1248,13 +1280,24 @@ impl<'a> BorrowChecker<'a> {
             CallTarget::Intrinsic(_) => RefSet::new(),
             CallTarget::Function { id, .. } => {
                 if let Some(summary) = self.summaries.get(id) {
+                    let conditional = summary.conditionals.iter().find_map(|conditional| {
+                        let argument = args.get(conditional.condition)?;
+                        let value = const_bool_expr(argument, &HashMap::new())?;
+                        let sources = if value {
+                            &conditional.when_true
+                        } else {
+                            &conditional.when_false
+                        };
+                        (!sources.is_empty()).then_some(sources)
+                    });
+                    let sources = conditional.unwrap_or(&summary.params);
                     let mut result = RefSet::new();
-                    for index in &summary.params {
+                    for index in sources {
                         if let Some(refs) = argument_refs.get(*index) {
                             result.extend(refs.iter().copied());
                         }
                     }
-                    if !result.is_empty() || !summary.params.is_empty() {
+                    if !result.is_empty() || !sources.is_empty() {
                         return result;
                     }
                 }
@@ -1906,6 +1949,14 @@ fn ty_may_carry_loans(ty: &Ty) -> bool {
 #[derive(Clone, Debug, Default)]
 struct RefSummary {
     params: BTreeSet<usize>,
+    conditionals: Vec<ConditionalSummary>,
+}
+
+#[derive(Clone, Debug)]
+struct ConditionalSummary {
+    condition: usize,
+    when_true: BTreeSet<usize>,
+    when_false: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -1959,7 +2010,68 @@ impl RefSummaries {
         if !visiting.insert(id.to_string()) {
             return RefSummary {
                 params: reference_params,
+                conditionals: Vec::new(),
             };
+        }
+        let mut params = match &function.body {
+            Some(body) => self.trace_returned(program, function, body, visiting, None),
+            None => BTreeSet::new(),
+        };
+        if params.is_empty() && reference_params.len() == 1 {
+            params = reference_params;
+        }
+        let mut conditionals = Vec::new();
+        if let Some(body) = &function.body {
+            if !params.is_empty() {
+                for (index, param) in function
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, param)| param.ty == Ty::Bool)
+                    .take(8)
+                {
+                    let when_true = self.trace_returned(
+                        program,
+                        function,
+                        body,
+                        visiting,
+                        Some((param.slot, true)),
+                    );
+                    let when_false = self.trace_returned(
+                        program,
+                        function,
+                        body,
+                        visiting,
+                        Some((param.slot, false)),
+                    );
+                    if when_true != params || when_false != params {
+                        conditionals.push(ConditionalSummary {
+                            condition: index,
+                            when_true,
+                            when_false,
+                        });
+                    }
+                }
+            }
+        }
+        visiting.remove(id);
+        RefSummary {
+            params,
+            conditionals,
+        }
+    }
+
+    fn trace_returned(
+        &self,
+        program: &HirProgram,
+        function: &HirFunction,
+        body: &HirBlock,
+        visiting: &mut BTreeSet<FunctionId>,
+        seed: Option<(LocalId, bool)>,
+    ) -> BTreeSet<usize> {
+        let mut const_env = HashMap::new();
+        if let Some((slot, value)) = seed {
+            const_env.insert(slot, value);
         }
         let mut tracer = SummaryTracer {
             program,
@@ -1971,18 +2083,13 @@ impl RefSummaries {
                 .enumerate()
                 .map(|(index, param)| (param.slot, AliasValue::Whole(BTreeSet::from([index]))))
                 .collect(),
-            const_env: HashMap::new(),
+            const_env,
             returned: BTreeSet::new(),
+            terminated: false,
         };
-        if let Some(body) = &function.body {
-            tracer.block(body);
-        }
-        let mut params = tracer.returned;
-        if params.is_empty() && reference_params.len() == 1 {
-            params = reference_params;
-        }
-        visiting.remove(id);
-        RefSummary { params }
+        let tail = tracer.block(body);
+        tracer.returned.extend(tail);
+        tracer.returned
     }
 }
 
@@ -1993,6 +2100,7 @@ struct SummaryTracer<'a> {
     env: SummaryEnv,
     const_env: HashMap<LocalId, bool>,
     returned: BTreeSet<usize>,
+    terminated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2114,9 +2222,20 @@ impl SummaryTracer<'_> {
                 if let CallTarget::Function { id, .. } = target {
                     let summary = self.summaries.summary(self.program, id, self.visiting);
                     if !summary.params.is_empty() {
+                        let conditional = summary.conditionals.iter().find_map(|conditional| {
+                            let argument = args.get(conditional.condition)?;
+                            let value = self.const_bool(argument)?;
+                            let sources = if value {
+                                &conditional.when_true
+                            } else {
+                                &conditional.when_false
+                            };
+                            (!sources.is_empty()).then_some(sources)
+                        });
+                        let sources = conditional.unwrap_or(&summary.params);
                         let mut mapped = BTreeSet::new();
-                        for index in summary.params {
-                            if let Some(arg) = args.get(index) {
+                        for index in sources {
+                            if let Some(arg) = args.get(*index) {
                                 mapped.extend(self.origins(arg));
                             }
                         }
@@ -2143,18 +2262,42 @@ impl SummaryTracer<'_> {
                         let entry_const = self.const_env.clone();
                         self.env = entry_env.clone();
                         self.const_env = entry_const.clone();
+                        self.terminated = false;
                         let mut result = self.block(then_block);
+                        let then_terminated = self.terminated;
                         let then_env = self.env.clone();
                         let then_const = self.const_env.clone();
                         self.env = entry_env.clone();
                         self.const_env = entry_const.clone();
+                        self.terminated = false;
                         if let Some(branch) = else_branch {
                             result.extend(self.origins(branch));
                         }
+                        let else_terminated = self.terminated;
                         let else_env = self.env.clone();
                         let else_const = self.const_env.clone();
-                        self.env = merge_envs(&then_env, &else_env);
-                        self.const_env = merge_const_envs(&then_const, &else_const);
+                        match (then_terminated, else_terminated) {
+                            (true, true) => {
+                                self.env = entry_env;
+                                self.const_env = entry_const;
+                                self.terminated = true;
+                            }
+                            (true, false) => {
+                                self.env = else_env;
+                                self.const_env = else_const;
+                                self.terminated = false;
+                            }
+                            (false, true) => {
+                                self.env = then_env;
+                                self.const_env = then_const;
+                                self.terminated = false;
+                            }
+                            (false, false) => {
+                                self.env = merge_envs(&then_env, &else_env);
+                                self.const_env = merge_const_envs(&then_const, &else_const);
+                                self.terminated = false;
+                            }
+                        }
                         result
                     }
                 }
@@ -2167,24 +2310,36 @@ impl SummaryTracer<'_> {
                 let mut result = BTreeSet::new();
                 let mut merged_env: Option<SummaryEnv> = None;
                 let mut merged_const: Option<HashMap<LocalId, bool>> = None;
+                let mut all_terminated = !arms.is_empty();
                 for arm in arms {
                     self.env = entry_env.clone();
                     self.const_env = entry_const.clone();
+                    self.terminated = false;
                     if let Some(guard) = &arm.guard {
                         self.origins(guard);
                     }
                     result.extend(self.origins(&arm.body));
-                    merged_env = Some(match merged_env {
-                        Some(previous) => merge_envs(&previous, &self.env),
-                        None => self.env.clone(),
-                    });
-                    merged_const = Some(match merged_const {
-                        Some(previous) => merge_const_envs(&previous, &self.const_env),
-                        None => self.const_env.clone(),
-                    });
+                    if !self.terminated {
+                        all_terminated = false;
+                        merged_env = Some(match merged_env {
+                            Some(previous) => merge_envs(&previous, &self.env),
+                            None => self.env.clone(),
+                        });
+                        merged_const = Some(match merged_const {
+                            Some(previous) => merge_const_envs(&previous, &self.const_env),
+                            None => self.const_env.clone(),
+                        });
+                    }
                 }
-                self.env = merged_env.unwrap_or(entry_env);
-                self.const_env = merged_const.unwrap_or(entry_const);
+                if all_terminated {
+                    self.env = entry_env;
+                    self.const_env = entry_const;
+                    self.terminated = true;
+                } else {
+                    self.env = merged_env.unwrap_or(entry_env);
+                    self.const_env = merged_const.unwrap_or(entry_const);
+                    self.terminated = false;
+                }
                 result
             }
             _ => BTreeSet::new(),
@@ -2224,63 +2379,7 @@ impl SummaryTracer<'_> {
     }
 
     fn const_bool(&self, expr: &HirExpr) -> Option<bool> {
-        match &expr.kind {
-            HirExprKind::Bool(value) => Some(*value),
-            HirExprKind::Local(slot) => self.const_env.get(slot).copied(),
-            HirExprKind::Unary {
-                op: UnaryOp::Not,
-                expr,
-            } => self.const_bool(expr).map(|value| !value),
-            HirExprKind::Binary { op, lhs, rhs } => match op {
-                BinaryOp::And => {
-                    let left = self.const_bool(lhs)?;
-                    if !left {
-                        Some(false)
-                    } else {
-                        self.const_bool(rhs)
-                    }
-                }
-                BinaryOp::Or => {
-                    let left = self.const_bool(lhs)?;
-                    if left {
-                        Some(true)
-                    } else {
-                        self.const_bool(rhs)
-                    }
-                }
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge => {
-                    let left = self.const_int(lhs)?;
-                    let right = self.const_int(rhs)?;
-                    Some(match op {
-                        BinaryOp::Eq => left == right,
-                        BinaryOp::Ne => left != right,
-                        BinaryOp::Lt => left < right,
-                        BinaryOp::Le => left <= right,
-                        BinaryOp::Gt => left > right,
-                        BinaryOp::Ge => left >= right,
-                        _ => unreachable!(),
-                    })
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn const_int(&self, expr: &HirExpr) -> Option<i128> {
-        match &expr.kind {
-            HirExprKind::Int { value, .. } => Some(*value as i128),
-            HirExprKind::Unary {
-                op: UnaryOp::Neg,
-                expr,
-            } => Some(-self.const_int(expr)?),
-            _ => None,
-        }
+        const_bool_expr(expr, &self.const_env)
     }
 
     fn block(&mut self, block: &HirBlock) -> BTreeSet<usize> {
@@ -2291,6 +2390,9 @@ impl SummaryTracer<'_> {
                         .as_ref()
                         .map(|init| self.alias(init))
                         .unwrap_or_default();
+                    if self.terminated {
+                        return BTreeSet::new();
+                    }
                     self.env.insert(*slot, alias);
                     match init.as_ref().and_then(|init| self.const_bool(init)) {
                         Some(value) => {
@@ -2304,6 +2406,9 @@ impl SummaryTracer<'_> {
                 HirStmtKind::Expr(expr) => {
                     if let HirExprKind::Assign { target, value, .. } = &expr.kind {
                         let alias = self.alias(value);
+                        if self.terminated {
+                            return BTreeSet::new();
+                        }
                         self.assign_place(target, alias);
                         if let HirPlace::Local(slot) = target {
                             match self.const_bool(value) {
@@ -2318,12 +2423,17 @@ impl SummaryTracer<'_> {
                     } else {
                         self.origins(expr);
                     }
+                    if self.terminated {
+                        return BTreeSet::new();
+                    }
                 }
                 HirStmtKind::Return(value) => {
                     if let Some(value) = value {
                         let origins = self.origins(value);
                         self.returned.extend(origins);
                     }
+                    self.terminated = true;
+                    return BTreeSet::new();
                 }
                 HirStmtKind::While { condition, body } => {
                     self.loop_body(Some(condition), body);
@@ -2335,14 +2445,21 @@ impl SummaryTracer<'_> {
                 HirStmtKind::Loop { body } => {
                     self.loop_body(None, body);
                 }
-                HirStmtKind::Break | HirStmtKind::Continue => {}
+                HirStmtKind::Break | HirStmtKind::Continue => {
+                    self.terminated = true;
+                    return BTreeSet::new();
+                }
             }
         }
-        block
-            .tail
-            .as_ref()
-            .map(|tail| self.origins(tail))
-            .unwrap_or_default()
+        if self.terminated {
+            BTreeSet::new()
+        } else {
+            block
+                .tail
+                .as_ref()
+                .map(|tail| self.origins(tail))
+                .unwrap_or_default()
+        }
     }
 
     fn assign_place(&mut self, place: &HirPlace, value: AliasValue) {
@@ -2378,10 +2495,12 @@ impl SummaryTracer<'_> {
         let mut head = entry.clone();
         for _ in 0..64 {
             self.env = head.clone();
+            self.terminated = false;
             if let Some(condition) = condition {
                 self.origins(condition);
             }
             self.block(body);
+            self.terminated = false;
             let mut merged = entry.clone();
             merge_into(&mut merged, &self.env);
             if merged == head {
@@ -2391,6 +2510,67 @@ impl SummaryTracer<'_> {
         }
         self.env = head;
         self.const_env.clear();
+        self.terminated = false;
+    }
+}
+
+fn const_bool_expr(expr: &HirExpr, const_env: &HashMap<LocalId, bool>) -> Option<bool> {
+    match &expr.kind {
+        HirExprKind::Bool(value) => Some(*value),
+        HirExprKind::Local(slot) => const_env.get(slot).copied(),
+        HirExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => const_bool_expr(expr, const_env).map(|value| !value),
+        HirExprKind::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And => {
+                let left = const_bool_expr(lhs, const_env)?;
+                if !left {
+                    Some(false)
+                } else {
+                    const_bool_expr(rhs, const_env)
+                }
+            }
+            BinaryOp::Or => {
+                let left = const_bool_expr(lhs, const_env)?;
+                if left {
+                    Some(true)
+                } else {
+                    const_bool_expr(rhs, const_env)
+                }
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let left = const_int_expr(lhs)?;
+                let right = const_int_expr(rhs)?;
+                Some(match op {
+                    BinaryOp::Eq => left == right,
+                    BinaryOp::Ne => left != right,
+                    BinaryOp::Lt => left < right,
+                    BinaryOp::Le => left <= right,
+                    BinaryOp::Gt => left > right,
+                    BinaryOp::Ge => left >= right,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn const_int_expr(expr: &HirExpr) -> Option<i128> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => Some(*value as i128),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-const_int_expr(expr)?),
+        _ => None,
     }
 }
 

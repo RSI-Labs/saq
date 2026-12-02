@@ -39,6 +39,15 @@ pub struct InterfaceDrop {
     pub params: Vec<String>,
 }
 
+/// Branch-specific return sources selected by a boolean runtime parameter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ConditionalReturnSource {
+    pub lifetime: String,
+    pub condition: usize,
+    pub when_true: Vec<usize>,
+    pub when_false: Vec<usize>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceFunction {
     pub name: String,
@@ -72,6 +81,8 @@ pub struct InterfaceFunction {
     pub return_lifetimes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_from_params: Vec<(String, Vec<usize>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_return_from_params: Vec<ConditionalReturnSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_params: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -496,8 +507,8 @@ fn function_return_from_params(
     program: &HirProgram,
     function: &HirFunction,
     param_lifetimes: &[Vec<String>],
-    inferred: Option<&BTreeSet<usize>>,
-) -> Vec<(String, Vec<usize>)> {
+    inferred: Option<&crate::borrow::InferredReturnSources>,
+) -> (Vec<(String, Vec<usize>)>, Vec<ConditionalReturnSource>) {
     let bounds = lifetime_bounds(&function.generics);
     let return_lifetimes = ty_lifetimes(program, &function.ret)
         .into_iter()
@@ -518,14 +529,42 @@ fn function_return_from_params(
             let filtered = params
                 .iter()
                 .copied()
-                .filter(|index| inferred.contains(index))
+                .filter(|index| inferred.params.contains(index))
                 .collect::<Vec<_>>();
             if !filtered.is_empty() {
                 *params = filtered;
             }
         }
     }
-    sources
+    let mut conditionals = Vec::new();
+    if let Some(inferred) = inferred {
+        if sources.len() == 1 {
+            let (lifetime, sources_for_lifetime) = &sources[0];
+            for conditional in &inferred.conditionals {
+                let when_true = conditional
+                    .when_true
+                    .iter()
+                    .copied()
+                    .filter(|index| sources_for_lifetime.contains(index))
+                    .collect::<Vec<_>>();
+                let when_false = conditional
+                    .when_false
+                    .iter()
+                    .copied()
+                    .filter(|index| sources_for_lifetime.contains(index))
+                    .collect::<Vec<_>>();
+                if !when_true.is_empty() && !when_false.is_empty() {
+                    conditionals.push(ConditionalReturnSource {
+                        lifetime: lifetime.clone(),
+                        condition: conditional.condition,
+                        when_true,
+                        when_false,
+                    });
+                }
+            }
+        }
+    }
+    (sources, conditionals)
 }
 
 fn method_lifetime_summary(
@@ -757,7 +796,7 @@ impl ModuleInterface {
     pub fn from_program_with_inferred_sources(
         program: &HirProgram,
         module: &str,
-        inferred_return_sources: &BTreeMap<FunctionId, BTreeSet<usize>>,
+        inferred_return_sources: &BTreeMap<FunctionId, crate::borrow::InferredReturnSources>,
     ) -> Self {
         let mut functions = Vec::new();
         for function in program.functions.values() {
@@ -807,6 +846,12 @@ impl ModuleInterface {
                 .iter()
                 .map(|param| ty_lifetimes(program, &param.ty))
                 .collect::<Vec<_>>();
+            let (return_from_params, conditional_return_from_params) = function_return_from_params(
+                program,
+                function,
+                &param_lifetimes,
+                inferred_return_sources.get(&function.id),
+            );
             functions.push(InterfaceFunction {
                 name: function.name.clone(),
                 symbol: function.abi.clone().unwrap_or_else(|| {
@@ -854,12 +899,8 @@ impl ModuleInterface {
                 lifetime_params: function_lifetime_params(&function.generics),
                 param_lifetimes: param_lifetimes.clone(),
                 return_lifetimes: ty_lifetimes(program, &function.ret),
-                return_from_params: function_return_from_params(
-                    program,
-                    function,
-                    &param_lifetimes,
-                    inferred_return_sources.get(&function.id),
-                ),
+                return_from_params,
+                conditional_return_from_params,
                 higher_ranked_params: function
                     .params
                     .iter()
@@ -1184,7 +1225,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 13,
+            abi_version: 14,
         }
     }
 
@@ -1247,6 +1288,44 @@ impl ModuleInterface {
                     if !okay {
                         errors.push(format!(
                             "function `{}` return-source {} does not carry lifetime `{lifetime}`",
+                            function.name, source
+                        ));
+                    }
+                }
+            }
+            for conditional in &function.conditional_return_from_params {
+                if conditional.condition >= function.params.len() {
+                    errors.push(format!(
+                        "function `{}` conditional return references missing condition parameter {}",
+                        function.name, conditional.condition
+                    ));
+                    continue;
+                }
+                if function.params[conditional.condition] != "bool" {
+                    errors.push(format!(
+                        "function `{}` conditional return condition {} is not bool",
+                        function.name, conditional.condition
+                    ));
+                }
+                let Some((_, sources)) = function
+                    .return_from_params
+                    .iter()
+                    .find(|(lifetime, _)| lifetime == &conditional.lifetime)
+                else {
+                    errors.push(format!(
+                        "function `{}` conditional return uses unknown lifetime `{}`",
+                        function.name, conditional.lifetime
+                    ));
+                    continue;
+                };
+                for source in conditional
+                    .when_true
+                    .iter()
+                    .chain(conditional.when_false.iter())
+                {
+                    if !sources.contains(source) {
+                        errors.push(format!(
+                            "function `{}` conditional return-source {} is not in the unconditional map",
                             function.name, source
                         ));
                     }
