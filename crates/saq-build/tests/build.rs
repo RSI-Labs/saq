@@ -655,6 +655,99 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_path_sensitive_return_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "pathlifetime"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.path;
+export fn branch_second(
+    flag: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    let mut selected = first;
+    if flag {
+        selected = second;
+    }
+    return selected;
+}
+export fn loop_second(
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    let mut selected = first;
+    let mut index: i64 = 0;
+    while index < 1 {
+        selected = second;
+        index = index + 1;
+    }
+    return selected;
+}
+export fn direct_second(
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.path;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.path.direct_second(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("pathlifetime");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n40\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_path.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let function = |name: &str| {
+        interface["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|function| function["name"] == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("branch_second")["return_from_params"],
+        serde_json::json!([["_", [1, 2]]])
+    );
+    assert_eq!(
+        function("loop_second")["return_from_params"],
+        serde_json::json!([["_", [0, 1]]])
+    );
+    assert_eq!(
+        function("direct_second")["return_from_params"],
+        serde_json::json!([["_", [1]]])
+    );
+}
+
+#[test]
 fn cross_module_flow_sensitive_return_sources() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1002,7 +1095,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(11)
+        Some(12)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -1079,7 +1172,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(11)
+        Some(12)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1427,7 +1520,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(11)
+        Some(12)
     );
 }
 

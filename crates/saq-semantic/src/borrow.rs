@@ -2080,28 +2080,41 @@ impl SummaryTracer<'_> {
                 result
             }
             HirExprKind::If {
+                condition,
                 then_block,
                 else_branch,
-                ..
             } => {
-                let saved = self.env.clone();
+                self.origins(condition);
+                let entry = self.env.clone();
+                self.env = entry.clone();
                 let mut result = self.block(then_block);
-                self.env = saved.clone();
+                let then_env = self.env.clone();
+                self.env = entry.clone();
                 if let Some(branch) = else_branch {
                     result.extend(self.origins(branch));
                 }
-                self.env = saved;
+                let else_env = self.env.clone();
+                self.env = merge_envs(&then_env, &else_env);
                 result
             }
             HirExprKind::Block(block) | HirExprKind::Unsafe(block) => self.block(block),
-            HirExprKind::Match { arms, .. } => {
-                let saved = self.env.clone();
+            HirExprKind::Match { scrutinee, arms } => {
+                self.origins(scrutinee);
+                let entry = self.env.clone();
                 let mut result = BTreeSet::new();
+                let mut merged: Option<SummaryEnv> = None;
                 for arm in arms {
-                    self.env = saved.clone();
+                    self.env = entry.clone();
+                    if let Some(guard) = &arm.guard {
+                        self.origins(guard);
+                    }
                     result.extend(self.origins(&arm.body));
+                    merged = Some(match merged {
+                        Some(previous) => merge_envs(&previous, &self.env),
+                        None => self.env.clone(),
+                    });
                 }
-                self.env = saved;
+                self.env = merged.unwrap_or(entry);
                 result
             }
             HirExprKind::StructLit { fields, .. }
@@ -2129,12 +2142,11 @@ impl SummaryTracer<'_> {
                 }
                 HirStmtKind::Expr(expr) => {
                     if let HirExprKind::Assign { target, value, .. } = &expr.kind {
-                        if let HirPlace::Local(slot) = target {
-                            let origins = self.origins(value);
-                            self.env.insert(*slot, origins);
-                        }
+                        let origins = self.origins(value);
+                        self.assign_place(target, origins);
+                    } else {
+                        self.origins(expr);
                     }
-                    self.origins(expr);
                 }
                 HirStmtKind::Return(value) => {
                     if let Some(value) = value {
@@ -2143,17 +2155,16 @@ impl SummaryTracer<'_> {
                     }
                 }
                 HirStmtKind::While { condition, body } => {
-                    self.origins(condition);
-                    self.block(body);
+                    self.loop_body(Some(condition), body);
                 }
                 HirStmtKind::For { iter, body, .. } => {
                     self.origins(iter);
-                    self.block(body);
+                    self.loop_body(None, body);
                 }
                 HirStmtKind::Loop { body } => {
-                    self.block(body);
+                    self.loop_body(None, body);
                 }
-                _ => {}
+                HirStmtKind::Break | HirStmtKind::Continue => {}
             }
         }
         block
@@ -2162,4 +2173,70 @@ impl SummaryTracer<'_> {
             .map(|tail| self.origins(tail))
             .unwrap_or_default()
     }
+
+    fn assign_place(&mut self, place: &HirPlace, origins: BTreeSet<usize>) {
+        match place {
+            HirPlace::Local(slot) => {
+                self.env.insert(*slot, origins);
+            }
+            HirPlace::Field { base, .. } | HirPlace::Index { base, .. } => {
+                self.assign_place_field(base, &origins);
+            }
+            HirPlace::Deref(_) => {}
+        }
+    }
+
+    fn assign_place_field(&mut self, place: &HirPlace, origins: &BTreeSet<usize>) {
+        match place {
+            HirPlace::Local(slot) => {
+                self.env
+                    .entry(*slot)
+                    .or_default()
+                    .extend(origins.iter().copied());
+            }
+            HirPlace::Field { base, .. } | HirPlace::Index { base, .. } => {
+                self.assign_place_field(base, origins);
+            }
+            HirPlace::Deref(_) => {}
+        }
+    }
+
+    /// Fixed-point loop analysis. The loop-exit environment includes the
+    /// zero-iteration path and every body assignment that reaches the back
+    /// edge, so a value assigned inside a loop is not assumed to alias only
+    /// the final iteration's source.
+    fn loop_body(&mut self, condition: Option<&HirExpr>, body: &HirBlock) {
+        let entry = self.env.clone();
+        let mut head = entry.clone();
+        for _ in 0..64 {
+            self.env = head.clone();
+            if let Some(condition) = condition {
+                self.origins(condition);
+            }
+            self.block(body);
+            let mut merged = entry.clone();
+            merge_into(&mut merged, &self.env);
+            if merged == head {
+                break;
+            }
+            head = merged;
+        }
+        self.env = head;
+    }
+}
+
+type SummaryEnv = HashMap<LocalId, BTreeSet<usize>>;
+
+fn merge_into(into: &mut SummaryEnv, other: &SummaryEnv) {
+    for (slot, origins) in other {
+        into.entry(*slot)
+            .or_default()
+            .extend(origins.iter().copied());
+    }
+}
+
+fn merge_envs(left: &SummaryEnv, right: &SummaryEnv) -> SummaryEnv {
+    let mut merged = left.clone();
+    merge_into(&mut merged, right);
+    merged
 }

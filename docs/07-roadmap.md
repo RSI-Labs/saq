@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Path-sensitive branch/loop alias inference beyond the current body-inferred
-  return-source summaries, plus more complex HKT projections.
+- Field-sensitive and condition-polymorphic alias inference beyond the current
+  branch/loop-merged return sources, plus more complex HKT projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

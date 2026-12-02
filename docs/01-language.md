@@ -193,6 +193,11 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   Return-source metadata is body-inferred when a function has one returned
   lifetime, so `fn second(a: &i64, b: &i64) -> &i64 { b }` aliases only `b`
   across module boundaries instead of conservatively aliasing both arguments.
+
+  Branch and loop flows are path-sensitive: a selected reference assigned only
+  inside an `if` branch, or inside a loop that may execute zero times, is
+  reported as aliasing both possible sources; later mutations through either
+  source are rejected until the result's borrow ends.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

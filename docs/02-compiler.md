@@ -88,7 +88,11 @@ union-find-style table with occurs check.
   returned lifetime the interface replaces the type-directed source set with
   the body-inferred set, so elided aliases such as
   `fn second(a: &i64, b: &i64) -> &i64 { b }` publish `[1]` rather than
-  `[0, 1]`.
+  `[0, 1]`. Summary environments are merged at `if`/`match` joins and iterated
+  to a fixed point for `while`/`for`/`loop`, so a mutable alias selected on only
+  one branch or assigned inside a possibly-zero-iteration loop publishes both
+  entry and body sources instead of being unsoundly narrowed to one path.
+  Field/index assignments conservatively extend the root local's source set.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

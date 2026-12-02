@@ -304,3 +304,147 @@ export fn main() -> i64 {
         .check_call_lifetimes_with_types(&program, choose, &[ref_a.clone(), Ty::I64], &ref_a)
         .is_err());
 }
+
+#[test]
+fn path_sensitive_return_sources_merge_branches_and_loops() {
+    let library = r#"module lib.path;
+export fn branch_second(
+    flag: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    let mut selected = first;
+    if flag {
+        selected = second;
+    }
+    return selected;
+}
+export fn loop_second(
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    let mut selected = first;
+    let mut index: i64 = 0;
+    while index < 1 {
+        selected = second;
+        index = index + 1;
+    }
+    return selected;
+}
+export fn direct_second(
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.path;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.path.direct_second(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+
+    let library_interface = interfaces.get("lib.path").expect("library interface");
+    let function = |name: &str| {
+        library_interface
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("branch_second").return_from_params,
+        vec![("_".to_string(), vec![1, 2])]
+    );
+    assert_eq!(
+        function("loop_second").return_from_params,
+        vec![("_".to_string(), vec![0, 1])]
+    );
+    assert_eq!(
+        function("direct_second").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+
+    let bad_branch = r#"module app.bad;
+import lib.path;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.path.branch_second(true, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_branch),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "branch alias was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let bad_loop = r#"module app.bad;
+import lib.path;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.path.loop_second(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_loop),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "loop zero-iteration alias was accepted: {:?}",
+        result.diagnostics
+    );
+}
