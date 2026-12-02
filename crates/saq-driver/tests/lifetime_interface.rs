@@ -3841,3 +3841,74 @@ fn main() -> i64 { return run(0, 0, 0, 0, 0, 5, 3); }
         result.diagnostics
     );
 }
+
+#[test]
+fn six_local_difference_of_differences_reasoning() {
+    let library = r#"module lib.diff2matrix;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let positive = r#"module app.diff2;
+import lib.diff2matrix;
+fn run(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, bound: i64) -> i64 {
+    let mut i: i64 = a;
+    let mut j: i64 = b;
+    let mut k: i64 = c;
+    let mut l: i64 = d;
+    let mut m: i64 = e;
+    let mut n: i64 = f;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if i - j <= 3 && j - k <= 3 && k - l <= 3 && l - m <= 3 && m - n <= 3 && i - j <= k - l {
+        while i < bound {
+            i = i + 1;
+            j = j + 1;
+            k = k + 1;
+            l = l + 1;
+            m = m + 1;
+            n = n + 1;
+        }
+        let selected = lib.diff2matrix.choose(i - j <= k - l && i - n <= 15, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(0, 0, 0, 0, 0, 0, 3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", positive),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let negative = positive
+        .replace(
+            "i - j <= k - l && i - n <= 15",
+            "i - j <= k - l - 1 && i - n <= 15",
+        )
+        .replace("app.diff2", "app.diff2_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", negative),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "difference-of-differences matrix was incorrectly strengthened: {:?}",
+        result.diagnostics
+    );
+}

@@ -151,8 +151,11 @@ union-find-style table with occurs check.
   offset during guard parsing: `offset = 5` plus three `<= offset` edges yields
   `i - l <= 15` across four updated locals. If the offset is a runtime local
   bounded from above (`offset <= 5`), the same parser uses its upper bound and
-  five chained edges prove `i - m <= 20` across five updated locals. Relational
-  helper predicates use
+  five chained edges prove `i - m <= 20` across five updated locals. The loop
+  state also records difference-of-differences facts
+  `(a - b) op (c - d) + offset`; offsets shift with each updated side, so
+  `i - j <= k - l` survives six synchronous increments alongside the pairwise
+  chain `i - n <= 15`. Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

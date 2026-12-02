@@ -296,7 +296,9 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `k - l <= offset` imply `i - l <= 15` across updates of all four locals.
   A runtime offset local with an upper bound works too: `offset <= 5` plus five
   chained `local - local <= offset` guards proves `i - m <= 20` for five
-  updated locals. Bool helpers
+  updated locals. Difference-of-differences constraints such as
+  `i - j <= k - l` are tracked across six updated locals together with pairwise
+  chain closure (`i - n <= 15`). Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 
