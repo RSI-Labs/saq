@@ -114,3 +114,74 @@ fn windows_msvc_complex_ir_compiles() {
         );
     }
 }
+
+#[test]
+fn windows_runtime_cross_links_pe_executable() {
+    let Ok(zig_version) = std::process::Command::new("zig").arg("version").output() else {
+        eprintln!("skipping: zig is not installed");
+        return;
+    };
+    if !zig_version.status.success() {
+        eprintln!("skipping: zig is not usable");
+        return;
+    }
+
+    let mut options = CompileOptions::default();
+    options.target = Target::new("x86_64-pc-windows-msvc");
+    let result = compile_source("winabi.saq", &source().source, &options);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let ir = result.ir.expect("ir");
+
+    let dir = tempfile::tempdir().unwrap();
+    let ll = dir.path().join("program.ll");
+    std::fs::write(&ll, &ir).unwrap();
+    let object = dir.path().join("program.obj");
+    let output = std::process::Command::new("clang")
+        .arg("-target")
+        .arg("x86_64-pc-windows-msvc")
+        .arg("-Wno-override-module")
+        .arg("-c")
+        .arg(&ll)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .expect("clang");
+    assert!(
+        output.status.success(),
+        "clang rejected windows IR:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let runtime_c = dir.path().join("saq_runtime.c");
+    std::fs::write(&runtime_c, saq_codegen::link::RUNTIME_C).unwrap();
+    let runtime_obj = dir.path().join("saq_runtime.obj");
+    let output = std::process::Command::new("zig")
+        .args(["cc", "-target", "x86_64-windows-gnu", "-O2", "-c"])
+        .arg(&runtime_c)
+        .arg("-o")
+        .arg(&runtime_obj)
+        .output()
+        .expect("zig cc runtime");
+    assert!(
+        output.status.success(),
+        "zig rejected windows runtime:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let executable = dir.path().join("program.exe");
+    let output = std::process::Command::new("zig")
+        .args(["cc", "-target", "x86_64-windows-gnu"])
+        .arg(&object)
+        .arg(&runtime_obj)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .expect("zig link");
+    assert!(
+        output.status.success(),
+        "zig failed to link PE executable:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&executable).unwrap();
+    assert_eq!(&bytes[..2], b"MZ", "expected PE executable");
+}

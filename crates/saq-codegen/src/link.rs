@@ -123,6 +123,7 @@ mod tests {
             "saq_task_poll",
             "saq_task_block_on",
             "saq_str_eq",
+            "saq_process_exit",
         ] {
             assert!(RUNTIME_C.contains(symbol), "missing {symbol}");
         }

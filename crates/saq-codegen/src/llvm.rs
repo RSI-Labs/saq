@@ -259,7 +259,7 @@ impl<'a> Backend<'a> {
                 "llvm.memcpy",
                 "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
             ),
-            ("exit", "declare void @exit(i32)"),
+            ("saq_process_exit", "declare void @saq_process_exit(i32)"),
         ] {
             self.declarations
                 .insert(self.abi.c_declaration(name, signature));
@@ -5656,7 +5656,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let code = self.coerce_to_i64(&value)?;
                 let truncated = self.temp();
                 self.emit(&format!("{truncated} = trunc i64 {code} to i32"));
-                self.emit(&format!("call void @exit(i32 {truncated})"));
+                self.emit(&format!("call void @saq_process_exit(i32 {truncated})"));
                 self.emit("unreachable");
                 self.terminated = true;
                 Ok(Value::void())

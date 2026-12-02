@@ -86,8 +86,11 @@ module interface:
 
 The ABI tests compile the emitted module with
 `clang -target x86_64-pc-windows-msvc -c`, including extern FFI and
-trait/async programs. Linking a Windows executable still depends on the host
-runtime port and is not part of this ABI-only milestone.
+trait/async programs. The `_WIN32` runtime port uses Win32 SRW locks, condition
+variables, `_beginthreadex`, processor discovery, cooperative yield/sleep and CRT
+process exit; `scripts/windows-cross-check.sh` compiles that runtime with Zig's
+MinGW CRT and links a PE32+ executable. Native Windows execution and MSVC CRT
+runtime conformance remain a Windows-CI step.
 
 ## Type layout
 

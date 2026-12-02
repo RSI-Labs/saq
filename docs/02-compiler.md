@@ -491,6 +491,16 @@ char/UTF-8 strings), panic/assert/contract/bounds/divide-by-zero failures,
 state-machine scheduling/cancel/yield, and math helpers. Clang links it into
 every executable.
 
+The runtime has a portability layer for threads and synchronization. POSIX
+uses `pthread_*`/`sched_yield`/`sysconf`; `_WIN32` uses
+`SRWLOCK`/`CONDITION_VARIABLE`, `_beginthreadex`, `GetSystemInfo`,
+`SwitchToThread`/`Sleep` and CRT process exit/abort wrappers. `_fltused` is
+defined for MSVC-target objects. `saq_process_exit` is the stable runtime entry
+used by the `exit` intrinsic, so process termination goes through the same ABI
+on both platforms. The `scripts/windows-cross-check.sh` path compiles the runtime
+with Zig's MinGW CRT and links a PE32+ executable; native execution is left to a
+Windows CI runner.
+
 ## Diagnostics
 
 Stable code families:
