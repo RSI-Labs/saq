@@ -109,14 +109,20 @@ lets a borrow end at its last use, permits a mutable reborrow to outlive the
 parent use, rejects using the parent while the child is live, and tracks
 disjoint fields/indexes precisely (dynamic indexes overlap conservatively).
 Reference parameters start with an external loan, and function summaries
-propagate returned references back to the caller's argument loans. Branch joins
+propagate returned references back to the caller's argument loans. Explicit
+lifetimes are stored in `Ty::Ref` (`Lifetime`) and survive substitution and
+interface serialization. Resolution rejects undeclared lifetime names (`S050`);
+an explicit return lifetime must be satisfied by every returned loan's parameter
+origin, otherwise `B014` is reported. Type compatibility intentionally ignores
+lifetime names because actual regions are inferred by the NLL pass. Branch joins
 merge moved/ref states; loops merge the pre-state with the body state.
 
 Checked errors include use-after-move, move/borrow conflicts, reading while
 mutably borrowed, immutable assignment, `&mut` of immutable place, dangling
 local reference returns, write through `&`, move-out-of-reference, conflicting
-reborrows, parent use while a reborrow is live, and references whose live region
-extends past the referenced local's storage (`B013`).
+reborrows, parent use while a reborrow is live, references whose live region
+extends past the referenced local's storage (`B013`), and explicit return
+lifetimes that are not tied to a matching parameter (`B014`).
 
 ### Contracts and invariants
 

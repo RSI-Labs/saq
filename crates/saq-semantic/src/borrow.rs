@@ -550,7 +550,13 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_function(&mut self) {
         if let Some(body) = self.function.body.clone() {
-            self.gen_block(&body);
+            let tail = body.tail.clone();
+            let tail_refs = self.gen_block(&body);
+            if self.current.is_some() {
+                if let Some(tail) = tail {
+                    self.check_return_reference(&tail, &tail_refs);
+                }
+            }
         }
         let contract_exprs = self
             .function
@@ -741,6 +747,7 @@ impl<'a> BorrowChecker<'a> {
             }
             return;
         }
+        let return_lifetime = explicit_ref_lifetime(&self.function.ret).map(str::to_string);
         for loan in refs {
             let Some(loan) = self.loans.get(*loan) else {
                 continue;
@@ -758,6 +765,20 @@ impl<'a> BorrowChecker<'a> {
                         expr.span,
                     );
                     return;
+                }
+                if let Some(required) = &return_lifetime {
+                    let source_ty = self.types.get(&root).cloned().unwrap_or(Ty::Error);
+                    if !self.params.contains(&root) || !ty_satisfies_lifetime(&source_ty, required)
+                    {
+                        self.error(
+                            "B014",
+                            format!(
+                                "returned reference requires lifetime `'{required}`, but parameter `{root}` has type `{source_ty}`"
+                            ),
+                            expr.span,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -1624,6 +1645,41 @@ fn reachable(start: NodeId, count: usize, successors: &[Vec<NodeId>]) -> BTreeSe
     result
 }
 
+fn explicit_ref_lifetime(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Ref { lifetime, .. } => lifetime.name(),
+        _ => None,
+    }
+}
+
+fn ty_satisfies_lifetime(ty: &Ty, required: &str) -> bool {
+    match ty {
+        Ty::Ref {
+            lifetime, inner, ..
+        } => {
+            lifetime.is_static()
+                || lifetime.name() == Some(required)
+                || ty_satisfies_lifetime(inner, required)
+        }
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => ty_satisfies_lifetime(element, required),
+        Ty::Struct(path) | Ty::Enum(path) => path
+            .args
+            .iter()
+            .any(|argument| ty_satisfies_lifetime(argument, required)),
+        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            params
+                .iter()
+                .any(|parameter| ty_satisfies_lifetime(parameter, required))
+                || ty_satisfies_lifetime(ret, required)
+        }
+        _ => false,
+    }
+}
+
 fn ty_is_reference_like(ty: &Ty) -> bool {
     matches!(ty, Ty::Ref { .. } | Ty::Dyn(_) | Ty::Slice(_))
 }
@@ -1682,11 +1738,17 @@ impl RefSummaries {
         if !ty_may_carry_loans(&function.ret) {
             return RefSummary::default();
         }
+        let return_lifetime = explicit_ref_lifetime(&function.ret);
         let reference_params = function
             .params
             .iter()
             .enumerate()
             .filter(|(_, param)| matches!(param.ty, Ty::Ref { .. }))
+            .filter(|(_, param)| {
+                return_lifetime
+                    .map(|required| ty_satisfies_lifetime(&param.ty, required))
+                    .unwrap_or(true)
+            })
             .map(|(index, _)| index)
             .collect::<BTreeSet<_>>();
         if !visiting.insert(id.to_string()) {

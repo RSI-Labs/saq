@@ -1208,10 +1208,36 @@ impl ProgramContext {
                 self_ty,
                 depth + 1,
             )?))),
-            TypeKind::Ref { mutable, inner, .. } => Ok(Ty::Ref {
-                mutable: *mutable,
-                inner: Box::new(self.resolve_type(module, inner, generics, self_ty, depth + 1)?),
-            }),
+            TypeKind::Ref {
+                mutable,
+                lifetime,
+                inner,
+            } => {
+                let lifetime = match lifetime {
+                    Some(name) if name == "static" || generics.iter().any(|g| g == name) => {
+                        crate::ty::Lifetime::named(name)
+                    }
+                    Some(name) => {
+                        return Err(Diagnostic::error(
+                            "S050",
+                            format!("unknown lifetime parameter `'{name}`"),
+                        )
+                        .at(ty.span))
+                    }
+                    None => crate::ty::Lifetime::default(),
+                };
+                Ok(Ty::Ref {
+                    mutable: *mutable,
+                    lifetime,
+                    inner: Box::new(self.resolve_type(
+                        module,
+                        inner,
+                        generics,
+                        self_ty,
+                        depth + 1,
+                    )?),
+                })
+            }
             TypeKind::Ptr(inner) => Ok(Ty::Ptr(Box::new(self.resolve_type(
                 module,
                 inner,
@@ -1293,7 +1319,16 @@ impl ProgramContext {
                     if let Some(id) = self.struct_id(module, name) {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.structs.get(&id).cloned();
-                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        let arity = decl
+                            .map(|decl| {
+                                decl.generics
+                                    .iter()
+                                    .filter(|param| {
+                                        !matches!(param.kind, saq_ast::GenericParamKind::Lifetime)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(args.len());
                         if arity != args.len() {
                             return Err(Diagnostic::error(
                                 "S024",
@@ -1313,7 +1348,16 @@ impl ProgramContext {
                     if let Some(id) = self.enum_id(module, name) {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.enums.get(&id).cloned();
-                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        let arity = decl
+                            .map(|decl| {
+                                decl.generics
+                                    .iter()
+                                    .filter(|param| {
+                                        !matches!(param.kind, saq_ast::GenericParamKind::Lifetime)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(args.len());
                         if arity != args.len() {
                             return Err(Diagnostic::error(
                                 "S025",
@@ -1427,7 +1471,16 @@ impl ProgramContext {
                     if let Some(id) = self.struct_id(&target_module, &name) {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.structs.get(&id).cloned();
-                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        let arity = decl
+                            .map(|decl| {
+                                decl.generics
+                                    .iter()
+                                    .filter(|param| {
+                                        !matches!(param.kind, saq_ast::GenericParamKind::Lifetime)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(args.len());
                         if arity != args.len() {
                             return Err(Diagnostic::error(
                                 "S027",
@@ -1447,7 +1500,16 @@ impl ProgramContext {
                     if let Some(id) = self.enum_id(&target_module, &name) {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.enums.get(&id).cloned();
-                        let arity = decl.map(|decl| decl.generics.len()).unwrap_or(args.len());
+                        let arity = decl
+                            .map(|decl| {
+                                decl.generics
+                                    .iter()
+                                    .filter(|param| {
+                                        !matches!(param.kind, saq_ast::GenericParamKind::Lifetime)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(args.len());
                         if arity != args.len() {
                             return Err(Diagnostic::error(
                                 "S028",
@@ -1542,13 +1604,17 @@ impl ProgramContext {
         depth: usize,
     ) -> Result<Ty, Diagnostic> {
         let resolved_args = self.resolve_args(module, args, outer_generics, self_ty, depth)?;
-        if resolved_args.len() != alias.generics.len() {
+        let alias_arity = alias
+            .generics
+            .iter()
+            .filter(|param| !matches!(param.kind, saq_ast::GenericParamKind::Lifetime))
+            .count();
+        if resolved_args.len() != alias_arity {
             return Err(Diagnostic::error(
                 "S030",
                 format!(
-                    "type alias `{}` expects {} type arguments, found {}",
+                    "type alias `{}` expects {alias_arity} type arguments, found {}",
                     alias.name,
-                    alias.generics.len(),
                     resolved_args.len()
                 ),
             )
@@ -1560,7 +1626,12 @@ impl ProgramContext {
             .map(|param| param.name.clone())
             .collect::<Vec<_>>();
         let mut subst = Subst::default();
-        for (param, arg) in alias.generics.iter().zip(resolved_args) {
+        for (param, arg) in alias
+            .generics
+            .iter()
+            .filter(|param| !matches!(param.kind, saq_ast::GenericParamKind::Lifetime))
+            .zip(resolved_args)
+        {
             subst.types.insert(param.name.clone(), arg);
         }
         let ty = self.resolve_type(module, &alias.ty, &alias_generics, self_ty, depth + 1)?;

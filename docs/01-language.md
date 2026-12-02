@@ -188,6 +188,16 @@ match status {
 - Borrows use non-lexical lifetimes: a loan's region is derived from the CFG
   and expires at the last use on each path. Mutable borrows can be reborrowed
   (`&mut *r`), and disjoint field/index places can be borrowed independently.
+- Explicit lifetimes are supported on functions and reference types:
+  ```saq
+  fn first<'a>(left: &'a i64, right: &'a i64) -> &'a i64 {
+      return left;
+  }
+  ```
+  Lifetime names are preserved in HIR and ABI interface metadata. An explicit
+  return lifetime must be tied to a parameter with that lifetime (or to
+  `'static`); unknown names are rejected. Lifetime bounds (`'a: 'b`), HRTB and
+  lifetime parameters on structs/type paths are not yet fully modelled.
 - Rules enforced:
   - use after move;
   - move while borrowed;

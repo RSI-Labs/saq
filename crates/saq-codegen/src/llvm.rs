@@ -134,7 +134,7 @@ impl<'a> Backend<'a> {
                 .unwrap_or(true);
             if function.is_public
                 && function.body.is_some()
-                && !function.generics.is_empty()
+                && has_runtime_generics(&function)
                 && erased_compatible(self.program, &function)
             {
                 let erased = erased_symbol(&function.id);
@@ -146,13 +146,13 @@ impl<'a> Backend<'a> {
                     self.emit_erased_declaration(&function, &erased);
                 }
             }
-            if !is_local && function.generics.is_empty() && function.name != "__invariant" {
+            if !is_local && !has_runtime_generics(&function) && function.name != "__invariant" {
                 self.emit_symbol_declaration(&function, &symbol);
                 continue;
             }
             if is_local
                 && function.body.is_some()
-                && function.generics.is_empty()
+                && !has_runtime_generics(&function)
                 && function.name != "__invariant"
                 && !self.scheduled.contains(&id)
             {
@@ -410,14 +410,7 @@ impl<'a> Backend<'a> {
             .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
             .map(|generic| generic.name.clone())
             .collect::<Vec<_>>();
-        if function.generics.is_empty()
-            || (type_args.is_empty()
-                && const_args.is_empty()
-                && function
-                    .generics
-                    .iter()
-                    .all(|g| matches!(g.kind, GenericKind::Lifetime)))
-        {
+        if !has_runtime_generics(&function) {
             return self
                 .base_symbols
                 .get(id)
@@ -940,6 +933,13 @@ impl<'a> Backend<'a> {
             .insert(format!("{struct_id}|{:?}", type_args), symbol.clone());
         Ok(Some(symbol))
     }
+}
+
+fn has_runtime_generics(function: &HirFunction) -> bool {
+    function
+        .generics
+        .iter()
+        .any(|generic| !matches!(generic.kind, GenericKind::Lifetime))
 }
 
 fn instantiation_key(id: &str, type_args: &[Ty], const_args: &[u64]) -> String {
@@ -4704,7 +4704,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     if cross_module
                         && const_args.is_empty()
                         && function.is_public
-                        && !function.generics.is_empty()
+                        && has_runtime_generics(&function)
                         && type_args
                             .iter()
                             .all(|ty| !ty.contains_param() && !ty.contains_infer())

@@ -132,7 +132,10 @@ impl ModuleInterface {
                 generics: function
                     .generics
                     .iter()
-                    .map(|generic| generic.name.clone())
+                    .map(|generic| match generic.kind {
+                        GenericKind::Lifetime => format!("'{}", generic.name),
+                        _ => generic.name.clone(),
+                    })
                     .collect(),
                 contract: !function.contract.is_empty(),
             });

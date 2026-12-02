@@ -275,10 +275,12 @@ impl<'a> FunctionChecker<'a> {
                 Ty::Ref {
                     mutable: false,
                     inner: e_inner,
+                    ..
                 },
                 Ty::Ref {
                     mutable: true,
                     inner: a_inner,
+                    ..
                 },
             ) if self.resolve_ty(e_inner) == self.resolve_ty(a_inner) => {
                 expr.ty = expected.clone();
@@ -289,6 +291,7 @@ impl<'a> FunctionChecker<'a> {
                 Ty::Ref {
                     mutable: _,
                     inner: a_inner,
+                    ..
                 },
             ) if matches!(a_inner.as_ref(), Ty::Array(..)) => {
                 let Ty::Array(a_elem, _) = a_inner.as_ref() else {
@@ -311,10 +314,12 @@ impl<'a> FunctionChecker<'a> {
                 Ty::Ref {
                     mutable: _,
                     inner: e_inner,
+                    ..
                 },
                 Ty::Ref {
                     mutable: _,
                     inner: a_inner,
+                    ..
                 },
             ) if matches!(e_inner.as_ref(), Ty::Slice(_))
                 && matches!(a_inner.as_ref(), Ty::Array(..)) =>
@@ -968,6 +973,7 @@ impl<'a> FunctionChecker<'a> {
                         HirExprKind::Local(local.id),
                         Ty::Ref {
                             mutable: local.mutable,
+                            lifetime: crate::ty::Lifetime::default(),
                             inner: Box::new(local.ty.clone()),
                         },
                         span,
@@ -1350,12 +1356,12 @@ impl<'a> FunctionChecker<'a> {
         } else {
             self.fresh_type_args(&struct_def.generics)
         };
-        if args.len() != struct_def.generics.len() {
+        let arity = runtime_generic_count(&struct_def.generics);
+        if args.len() != arity {
             self.error(
                 "T115",
                 format!(
-                    "struct `{name}` expects {} type argument(s), found {}",
-                    struct_def.generics.len(),
+                    "struct `{name}` expects {arity} type argument(s), found {}",
                     args.len()
                 ),
                 span,
@@ -1431,12 +1437,12 @@ impl<'a> FunctionChecker<'a> {
         } else {
             self.fresh_type_args(&enum_def.generics)
         };
-        if args.len() != enum_def.generics.len() {
+        let arity = runtime_generic_count(&enum_def.generics);
+        if args.len() != arity {
             self.error(
                 "T040",
                 format!(
-                    "enum `{name}` expects {} type argument(s), found {}",
-                    enum_def.generics.len(),
+                    "enum `{name}` expects {arity} type argument(s), found {}",
                     args.len()
                 ),
                 span,
@@ -1810,6 +1816,7 @@ impl<'a> FunctionChecker<'a> {
                 let mutable = op == UnaryOp::RefMut;
                 let ty = Ty::Ref {
                     mutable,
+                    lifetime: crate::ty::Lifetime::default(),
                     inner: Box::new(value.ty.clone()),
                 };
                 HirExpr::new(
@@ -2018,6 +2025,7 @@ impl<'a> FunctionChecker<'a> {
                                 HirExprKind::Local(local.id),
                                 Ty::Ref {
                                     mutable: local.mutable,
+                                    lifetime: crate::ty::Lifetime::default(),
                                     inner: Box::new(local.ty.clone()),
                                 },
                                 expr.span,
@@ -2041,6 +2049,7 @@ impl<'a> FunctionChecker<'a> {
                                 HirExprKind::Local(local.id),
                                 Ty::Ref {
                                     mutable: local.mutable,
+                                    lifetime: crate::ty::Lifetime::default(),
                                     inner: Box::new(local.ty.clone()),
                                 },
                                 expr.span,
@@ -2542,6 +2551,7 @@ impl<'a> FunctionChecker<'a> {
             let (stored_ty, source) = if capture.by_ref {
                 let ref_ty = Ty::Ref {
                     mutable: capture.mutable,
+                    lifetime: crate::ty::Lifetime::default(),
                     inner: Box::new(local.ty.clone()),
                 };
                 (
@@ -2760,6 +2770,7 @@ impl<'a> FunctionChecker<'a> {
                                 HirExprKind::Local(local.id),
                                 Ty::Ref {
                                     mutable: local.mutable,
+                                    lifetime: crate::ty::Lifetime::default(),
                                     inner: Box::new(local.ty.clone()),
                                 },
                                 span,
@@ -3537,6 +3548,7 @@ impl<'a> FunctionChecker<'a> {
                     },
                     Ty::Ref {
                         mutable: false,
+                        lifetime: crate::ty::Lifetime::default(),
                         inner: Box::new(Ty::Task(inner.clone())),
                     },
                     span,
@@ -3609,7 +3621,7 @@ impl<'a> FunctionChecker<'a> {
                     let ret = method.ret.substitute(&subst);
                     let receiver_arg = if receiver_already_ref {
                         self.coerce(receiver, &params[0], span)
-                    } else if let Some(Ty::Ref { mutable, inner }) = params.first() {
+                    } else if let Some(Ty::Ref { mutable, inner, .. }) = params.first() {
                         let borrowed = HirExpr::new(
                             HirExprKind::Borrow {
                                 mutable: *mutable,
@@ -3617,6 +3629,7 @@ impl<'a> FunctionChecker<'a> {
                             },
                             Ty::Ref {
                                 mutable: *mutable,
+                                lifetime: crate::ty::Lifetime::default(),
                                 inner: inner.clone(),
                             },
                             span,
@@ -3691,7 +3704,7 @@ impl<'a> FunctionChecker<'a> {
             .first()
             .map(|param| param.ty.substitute(&pre_subst));
         let receiver_arg = match first_param {
-            Some(Ty::Ref { mutable, inner }) => {
+            Some(Ty::Ref { mutable, inner, .. }) => {
                 let inner = self.resolve_ty(&inner);
                 let recv_ty = self.resolve_ty(&receiver.ty);
                 if let Ty::Ref {
@@ -3703,6 +3716,7 @@ impl<'a> FunctionChecker<'a> {
                             receiver,
                             &Ty::Ref {
                                 mutable,
+                                lifetime: crate::ty::Lifetime::default(),
                                 inner: Box::new(inner),
                             },
                             span,
@@ -3719,6 +3733,7 @@ impl<'a> FunctionChecker<'a> {
                         },
                         Ty::Ref {
                             mutable,
+                            lifetime: crate::ty::Lifetime::default(),
                             inner: Box::new(inner.clone()),
                         },
                         span,
@@ -3729,6 +3744,7 @@ impl<'a> FunctionChecker<'a> {
                         receiver,
                         &Ty::Ref {
                             mutable,
+                            lifetime: crate::ty::Lifetime::default(),
                             inner: Box::new(inner),
                         },
                         span,
@@ -4118,10 +4134,12 @@ impl<'a> FunctionChecker<'a> {
                 Ty::Ref {
                     mutable: a_mut,
                     inner: a_inner,
+                    ..
                 },
                 Ty::Ref {
                     mutable: b_mut,
                     inner: b_inner,
+                    ..
                 },
             ) if a_mut == b_mut => self.unify_template(a_inner, b_inner, consts, span),
             (
@@ -4627,6 +4645,7 @@ fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
         let slot = checker.fresh_local();
         let ref_ty = Ty::Ref {
             mutable: false,
+            lifetime: crate::ty::Lifetime::default(),
             inner: Box::new(self_ty.clone()),
         };
         checker.declare_local(LocalInfo {
@@ -5102,9 +5121,20 @@ fn fits_neg_integer(value: u128, ty: &Ty) -> bool {
     }
 }
 
+fn runtime_generic_count(generics: &[GenericInfo]) -> usize {
+    generics
+        .iter()
+        .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+        .count()
+}
+
 fn type_args_subst(generics: &[GenericInfo], args: &[Ty]) -> Subst {
     let mut subst = Subst::default();
-    for (generic, arg) in generics.iter().zip(args) {
+    for (generic, arg) in generics
+        .iter()
+        .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+        .zip(args)
+    {
         if matches!(generic.kind, GenericKind::Type) {
             subst.types.insert(generic.name.clone(), arg.clone());
         }

@@ -1,5 +1,5 @@
 use saq_common::{CompileOptions, Span};
-use saq_semantic::ty::{ArraySize, Inference, Subst, Ty, TypePath};
+use saq_semantic::ty::{ArraySize, Inference, Lifetime, Subst, Ty, TypePath};
 
 #[test]
 fn inference_handles_nested_structures() {
@@ -38,6 +38,7 @@ fn subst_applies_types_and_consts() {
 fn type_display_is_stable() {
     let ty = Ty::Ref {
         mutable: true,
+        lifetime: Lifetime::default(),
         inner: Box::new(Ty::Array(Box::new(Ty::String), ArraySize::Const(3))),
     };
     assert_eq!(ty.to_string(), "&mut [string; 3]");

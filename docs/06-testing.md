@@ -35,8 +35,9 @@ and exit codes are declared in comments:
 Covered cases: arithmetic/control flow, structs/enums/match, enum struct
 variants, generics/trait bounds, generic const params, trait default methods,
 trait associated types, supertraits with inherited/default methods, dynamic
-dispatch (single and multi-trait), NLL borrow expiry/reborrows/disjoint
-fields and reference-returning calls, contracts/old,
+dispatch (single and multi-trait), explicit lifetime parameters/return
+relationships, NLL borrow expiry/reborrows/disjoint fields and
+reference-returning calls, contracts/old,
 async/cancellation, closures (by value
 and `&mut` capture), type aliases, arrays/slices, unsafe allocation, FFI,
 strings, stdlib, recursion, invariants, contract failure, bounds failure, and
@@ -50,19 +51,21 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 42 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 43 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 43 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 44 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 50 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 57 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
   of immutable value, dangling return, conflicting/parent-used reborrows, move
-  while borrowed, and a borrow that outlives its local storage;
+  while borrowed, a borrow that outlives its local storage, unknown lifetime
+  names (`S050`), and return lifetimes not tied to a matching parameter
+  (`B014`);
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures, missing trait methods
@@ -173,10 +176,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (42 programs + @test file, via `saq test`) + errors (50 cases) + 4 stress/codegen |
+| driver | native conformance (43 programs + @test file, via `saq test`) + errors (57 cases) + 4 stress/codegen + lifetime HIR/interface test |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 101 Rust test functions (100 passed, 1 native-conformance runner ignored) + 43 native conformance programs + 50 diagnostic cases + fuzz |
+| **Total test functions** | 102 Rust test functions (101 passed, 1 native-conformance runner ignored) + 44 native conformance programs + 57 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

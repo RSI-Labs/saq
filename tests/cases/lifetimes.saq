@@ -1,0 +1,57 @@
+// expect: 40
+// expect: 2
+// expect: 42
+// expect: 41
+// expect: 41
+module test.lifetimes;
+
+fn identity<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+
+fn forward<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return identity(value);
+}
+
+fn first<'a>(left: &'a i64, right: &'a i64) -> &'a i64 effect pure {
+    return left;
+}
+
+fn second<'a>(left: &'a i64, right: &'a i64) -> &'a i64 effect pure {
+    return right;
+}
+
+fn reborrow<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
+    return &mut *value;
+}
+
+fn elided(value: &i64) -> &i64 effect pure {
+    return value;
+}
+
+struct Borrowed<'a> { value: &'a i64; }
+
+fn borrow<'a>(value: &'a i64) -> Borrowed<'a> effect pure {
+    return Borrowed { value: value };
+}
+
+fn main() -> i64 {
+    let mut x: i64 = 40;
+    let y: i64 = 2;
+    print(*first(forward(&x), &y));
+    print("\n");
+    print(*second(&x, &y));
+    print("\n");
+    let value = reborrow(&mut x);
+    *value = 42;
+    print(*value);
+    print("\n");
+    let changed = reborrow(&mut x);
+    *changed = 41;
+    print(*elided(&x));
+    print("\n");
+    let borrowed = borrow(&x);
+    print(*borrowed.value);
+    print("\n");
+    return 0;
+}

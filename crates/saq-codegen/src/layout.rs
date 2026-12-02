@@ -157,7 +157,11 @@ pub fn enum_layout(
 
 pub fn type_subst(generics: &[saq_semantic::hir::GenericInfo], args: &[Ty]) -> Subst {
     let mut subst = Subst::default();
-    for (generic, arg) in generics.iter().zip(args) {
+    for (generic, arg) in generics
+        .iter()
+        .filter(|generic| !matches!(generic.kind, saq_semantic::hir::GenericKind::Lifetime))
+        .zip(args)
+    {
         if matches!(generic.kind, saq_semantic::hir::GenericKind::Type) {
             subst.types.insert(generic.name.clone(), arg.clone());
         }

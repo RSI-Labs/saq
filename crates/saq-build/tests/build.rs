@@ -405,6 +405,9 @@ export fn apply<T: Scale>(value: T, factor: i64) -> i64 effect pure {
 export fn apply_super<T: Scale>(value: T) -> i64 effect pure {
     return value.base() + value.scale(1);
 }
+export fn borrow_identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
+    return value;
+}
 export fn identity_contract<T>(value: T) -> T effect pure
     contract {
         ensures true;
@@ -433,6 +436,11 @@ export fn main() -> i64 {
     let third = lib.generic.Point { x: 5 };
     print(lib.generic.apply_super(third));
     print("\n");
+    let mut lifetime_value: i64 = 20;
+    let lifetime_ref = lib.generic.borrow_identity(&mut lifetime_value);
+    *lifetime_ref += 2;
+    print(lifetime_value);
+    print("\n");
     return 0;
 }
 "#,
@@ -441,7 +449,7 @@ export fn main() -> i64 {
     let executable = root.join("genericproj");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n10\n");
+    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n10\n22\n");
 
     let lib_ir = std::fs::read_to_string(
         result
@@ -515,6 +523,18 @@ export fn main() -> i64 {
         named["associated_types"],
         serde_json::json!([["Name", ["Scale"]]])
     );
+    let borrow_identity = interface_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "borrow_identity")
+        .expect("lifetime function interface");
+    assert_eq!(
+        borrow_identity["params"],
+        serde_json::json!(["&'a mut i64"])
+    );
+    assert_eq!(borrow_identity["ret"], "&'a mut i64");
+    assert_eq!(borrow_identity["generics"], serde_json::json!(["'a"]));
     assert!(
         interface.contains("\"name\": \"identity_contract\"")
             && interface.contains("\"erased_compatible\": false"),

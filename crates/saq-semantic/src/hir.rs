@@ -213,10 +213,12 @@ fn match_type_into(pattern: &Ty, concrete: &Ty, subst: &mut Subst) -> bool {
             Ty::Ref {
                 mutable: a_mut,
                 inner: a_inner,
+                ..
             },
             Ty::Ref {
                 mutable: b_mut,
                 inner: b_inner,
+                ..
             },
         ) => a_mut == b_mut && match_type_into(a_inner, b_inner, subst),
         (Ty::Ptr(a), Ty::Ptr(b)) => match_type_into(a, b, subst),

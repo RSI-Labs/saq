@@ -49,6 +49,60 @@ impl ArraySize {
     }
 }
 
+/// A reference lifetime. Explicit names are preserved until borrow checking;
+/// type compatibility intentionally ignores the lifetime because actual loan
+/// relationships are enforced by the NLL pass.
+#[derive(Clone, Debug, Default)]
+pub struct Lifetime(pub Option<String>);
+
+impl Lifetime {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self(Some(name.into()))
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.name() == Some("static")
+    }
+}
+
+impl PartialEq for Lifetime {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Lifetime {}
+
+impl std::hash::Hash for Lifetime {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+impl PartialOrd for Lifetime {
+    fn partial_cmp(&self, _other: &Self) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Equal)
+    }
+}
+
+impl Ord for Lifetime {
+    fn cmp(&self, _other: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl fmt::Display for Lifetime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(name) = &self.0 {
+            write!(f, "'{name}")
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ty {
     Bool,
@@ -72,6 +126,7 @@ pub enum Ty {
     Slice(Box<Ty>),
     Ref {
         mutable: bool,
+        lifetime: Lifetime,
         inner: Box<Ty>,
     },
     Ptr(Box<Ty>),
@@ -240,8 +295,13 @@ impl Ty {
                 size.substitute(&subst.consts),
             ),
             Self::Slice(element) => Self::Slice(Box::new(element.substitute(subst))),
-            Self::Ref { mutable, inner } => Self::Ref {
+            Self::Ref {
+                mutable,
+                lifetime,
+                inner,
+            } => Self::Ref {
                 mutable: *mutable,
+                lifetime: lifetime.clone(),
                 inner: Box::new(inner.substitute(subst)),
             },
             Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(subst))),
@@ -328,12 +388,19 @@ impl fmt::Display for Ty {
                 ArraySize::Param(name) => write!(f, "[{element}; {name}]"),
             },
             Self::Slice(element) => write!(f, "[]{element}"),
-            Self::Ref { mutable, inner } => {
-                if *mutable {
-                    write!(f, "&mut {inner}")
-                } else {
-                    write!(f, "&{inner}")
+            Self::Ref {
+                mutable,
+                lifetime,
+                inner,
+            } => {
+                write!(f, "&")?;
+                if lifetime.name().is_some() {
+                    write!(f, "{lifetime} ")?;
                 }
+                if *mutable {
+                    write!(f, "mut ")?;
+                }
+                write!(f, "{inner}")
             }
             Self::Ptr(inner) => write!(f, "*{inner}"),
             Self::Fn { params, ret } | Self::Closure { params, ret } => {
@@ -416,8 +483,13 @@ impl Inference {
             }),
             Ty::Array(element, size) => Ty::Array(Box::new(self.resolve(element)), size.clone()),
             Ty::Slice(element) => Ty::Slice(Box::new(self.resolve(element))),
-            Ty::Ref { mutable, inner } => Ty::Ref {
+            Ty::Ref {
+                mutable,
+                lifetime,
+                inner,
+            } => Ty::Ref {
                 mutable: *mutable,
+                lifetime: lifetime.clone(),
                 inner: Box::new(self.resolve(inner)),
             },
             Ty::Ptr(element) => Ty::Ptr(Box::new(self.resolve(element))),
@@ -469,10 +541,12 @@ impl Inference {
                 Ty::Ref {
                     mutable: a_mut,
                     inner: a_inner,
+                    ..
                 },
                 Ty::Ref {
                     mutable: b_mut,
                     inner: b_inner,
+                    ..
                 },
             ) if a_mut == b_mut => self.unify(a_inner, b_inner),
             (Ty::Ptr(a_inner), Ty::Ptr(b_inner)) => self.unify(a_inner, b_inner),
@@ -622,6 +696,7 @@ mod tests {
         assert!(Ty::I64.is_copy());
         assert!(Ty::Ref {
             mutable: false,
+            lifetime: Lifetime::default(),
             inner: Box::new(Ty::String)
         }
         .is_copy());
