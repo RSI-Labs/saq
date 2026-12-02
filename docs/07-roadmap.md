@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Relational step invariants coupling multiple updated locals (difference
-  bounds/symbolic offsets) beyond per-local constant bounds.
+- Full difference-bound matrices coupling three or more locals, along with
+  non-pairwise affine loop invariants.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry operations, root-signed global key rotation/revocation
   and key transparency beyond pinned multi-region key rings.

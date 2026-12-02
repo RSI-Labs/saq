@@ -142,7 +142,10 @@ union-find-style table with occurs check.
   from the step bounds (and `i = i - step` symmetrically), and branch/exit
   intersections keep the weaker common bound. Thus `i = 10`,
   `step >= 1`, `i = i + step` preserves `i >= 10` even with zero iterations,
-  while `i >= 11` is not claimed. Relational helper predicates use
+  while `i >= 11` is not claimed. A pairwise difference domain tracks
+  `left - right op offset`; assignments shift the offset for the updated side,
+  so `i - j <= 5` survives `i = i + 1; j = j + 1` and is intersected with
+  zero-iteration exits. Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

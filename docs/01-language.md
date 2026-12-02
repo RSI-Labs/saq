@@ -287,7 +287,9 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   is correctly not claimed. Symbolic steps still preserve proven constant
   bounds: starting at `i = 10`, `step >= 1` and `i = i + step` keep `i >= 10`
   across iterations and zero-iteration exits; `i = i - step` symmetrically keeps
-  `i <= 10`. Strict bounds (`i >= 11` / `i <= 9`) remain unproven. Bool helpers
+  `i <= 10`. Strict bounds (`i >= 11` / `i <= 9`) remain unproven. Pairwise
+  difference bounds such as `i - j <= 5` survive loops that update both locals
+  with the same delta, including zero-iteration exits. Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 

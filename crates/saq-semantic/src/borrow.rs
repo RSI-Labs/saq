@@ -286,11 +286,14 @@ struct Event {
     span: Span,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+type Difference = (LocalId, InferredCompareOp, LocalId, i128);
+
+#[derive(Clone, Debug, Default)]
 struct SymbolicFacts {
     bools: BTreeMap<LocalId, bool>,
     ints: BTreeMap<LocalId, Vec<(InferredCompareOp, i128)>>,
     relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
+    differences: Vec<Difference>,
 }
 
 impl SymbolicFacts {
@@ -310,6 +313,12 @@ impl SymbolicFacts {
                 .iter()
                 .any(|other| relation_equiv(relation, other))
         });
+        self.differences.retain(|difference| {
+            other
+                .differences
+                .iter()
+                .any(|other| difference_equiv(difference, other))
+        });
     }
 
     fn add_relation(&mut self, left: LocalId, op: InferredCompareOp, right: LocalId) {
@@ -319,6 +328,22 @@ impl SymbolicFacts {
             .any(|relation| relation_equiv(relation, &(left, op, right)))
         {
             self.relations.push((left, op, right));
+        }
+    }
+
+    fn add_difference(
+        &mut self,
+        left: LocalId,
+        op: InferredCompareOp,
+        right: LocalId,
+        offset: i128,
+    ) {
+        if !self
+            .differences
+            .iter()
+            .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
+        {
+            self.differences.push((left, op, right, offset));
         }
     }
 
@@ -335,6 +360,42 @@ impl SymbolicFacts {
             .iter()
             .any(|relation| relation_equiv(relation, &(left, negate_compare(op), right)))
         {
+            return Some(false);
+        }
+        if self
+            .differences
+            .iter()
+            .any(|difference| difference_equiv(difference, &(left, op, right, 0)))
+        {
+            return Some(true);
+        }
+        if self
+            .differences
+            .iter()
+            .any(|difference| difference_equiv(difference, &(left, negate_compare(op), right, 0)))
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    fn difference_holds(
+        &self,
+        left: LocalId,
+        op: InferredCompareOp,
+        right: LocalId,
+        offset: i128,
+    ) -> Option<bool> {
+        if self
+            .differences
+            .iter()
+            .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
+        {
+            return Some(true);
+        }
+        if self.differences.iter().any(|difference| {
+            difference_equiv(difference, &(left, negate_compare(op), right, offset))
+        }) {
             return Some(false);
         }
         None
@@ -371,6 +432,9 @@ impl SymbolicFacts {
         for relation in &other.relations {
             self.add_relation(relation.0, relation.1, relation.2);
         }
+        for difference in &other.differences {
+            self.add_difference(difference.0, difference.1, difference.2, difference.3);
+        }
     }
 
     fn clear_local(&mut self, slot: LocalId) {
@@ -378,6 +442,8 @@ impl SymbolicFacts {
         self.ints.remove(&slot);
         self.relations
             .retain(|(left, _, right)| *left != slot && *right != slot);
+        self.differences
+            .retain(|(left, _, right, _)| *left != slot && *right != slot);
     }
 }
 
@@ -407,19 +473,58 @@ fn relation_equiv(
     }
 }
 
+fn difference_equiv(left: &Difference, right: &Difference) -> bool {
+    if left == right {
+        return true;
+    }
+    let reverse = match left.1 {
+        InferredCompareOp::Eq | InferredCompareOp::Ne => left.1,
+        InferredCompareOp::Lt => InferredCompareOp::Gt,
+        InferredCompareOp::Le => InferredCompareOp::Ge,
+        InferredCompareOp::Gt => InferredCompareOp::Lt,
+        InferredCompareOp::Ge => InferredCompareOp::Le,
+    };
+    right.0 == left.2
+        && right.1 == reverse
+        && right.2 == left.0
+        && right.3 == left.3.checked_neg().unwrap_or(left.3)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LoopValueState {
     bools: BTreeMap<LocalId, bool>,
     ints: BTreeMap<LocalId, Vec<(InferredCompareOp, i128)>>,
     relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
+    differences: Vec<Difference>,
 }
 
 impl LoopValueState {
     fn from_symbolic(facts: &SymbolicFacts) -> Self {
+        let mut differences = facts.differences.clone();
+        let mut exact = facts
+            .ints
+            .iter()
+            .filter_map(|(slot, facts)| loop_int_eq(facts).map(|value| (*slot, value)))
+            .collect::<Vec<_>>();
+        exact.sort();
+        for (index, (left, left_value)) in exact.iter().enumerate() {
+            for (right, right_value) in exact.iter().skip(index + 1) {
+                let difference = (left_value - right_value) as i128;
+                if !differences.iter().any(|existing| {
+                    difference_equiv(
+                        existing,
+                        &(*left, InferredCompareOp::Eq, *right, difference),
+                    )
+                }) {
+                    differences.push((*left, InferredCompareOp::Eq, *right, difference));
+                }
+            }
+        }
         Self {
             bools: facts.bools.clone(),
             ints: facts.ints.clone(),
             relations: facts.relations.clone(),
+            differences,
         }
     }
 
@@ -428,6 +533,7 @@ impl LoopValueState {
             bools: self.bools.clone(),
             ints: self.ints.clone(),
             relations: Vec::new(),
+            differences: Vec::new(),
         };
         for (left, op, right) in &self.relations {
             facts.add_relation(*left, *op, *right);
@@ -443,6 +549,9 @@ impl LoopValueState {
                 facts.add_relation(*left, InferredCompareOp::Eq, *right);
             }
         }
+        for (left, op, right, offset) in &self.differences {
+            facts.add_difference(*left, *op, *right, *offset);
+        }
         facts
     }
 
@@ -451,6 +560,8 @@ impl LoopValueState {
         self.ints.remove(&slot);
         self.relations
             .retain(|(left, _, right)| *left != slot && *right != slot);
+        self.differences
+            .retain(|(left, _, right, _)| *left != slot && *right != slot);
     }
 }
 
@@ -600,6 +711,7 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
         _ => None,
     };
     let mut derived = Vec::new();
+    let mut derived_differences = Vec::new();
     match &value.kind {
         HirExprKind::Binary { op, lhs, rhs } => {
             let delta = if matches!(lhs.kind, HirExprKind::Local(left) if left == slot) {
@@ -638,6 +750,29 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
                         .cloned(),
                 );
             }
+            if let Some(delta) = delta {
+                for (left, relation, right, offset) in &state.differences {
+                    if *left == slot {
+                        if let Some(offset) = offset.checked_add(delta) {
+                            derived_differences.push((slot, *relation, *right, offset));
+                        }
+                    } else if *right == slot {
+                        if let Some(offset) = offset.checked_sub(delta) {
+                            derived_differences.push((*left, *relation, slot, offset));
+                        }
+                    } else {
+                        derived_differences.push((*left, *relation, *right, *offset));
+                    }
+                }
+            } else {
+                derived_differences.extend(
+                    state
+                        .differences
+                        .iter()
+                        .filter(|(left, _, right, _)| *left != slot && *right != slot)
+                        .cloned(),
+                );
+            }
         }
         HirExprKind::Local(source) => {
             for (left, relation, right) in &state.relations {
@@ -649,8 +784,20 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
                     derived.push((*left, *relation, *right));
                 }
             }
+            for (left, relation, right, offset) in &state.differences {
+                if *left == *source {
+                    derived_differences.push((slot, *relation, *right, *offset));
+                } else if *right == *source {
+                    derived_differences.push((*left, *relation, slot, *offset));
+                } else {
+                    derived_differences.push((*left, *relation, *right, *offset));
+                }
+            }
         }
-        _ => derived.extend(state.relations.iter().cloned()),
+        _ => {
+            derived.extend(state.relations.iter().cloned());
+            derived_differences.extend(state.differences.iter().cloned());
+        }
     }
     state.clear(slot);
     if let Some(value) = bool_value {
@@ -692,6 +839,9 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
     }
     for relation in derived {
         loop_add_relation(state, relation.0, relation.1, relation.2);
+    }
+    for (left, relation, right, offset) in derived_differences {
+        loop_add_difference(state, left, relation, right, offset);
     }
 }
 
@@ -946,6 +1096,9 @@ fn loop_relation_holds(
     {
         return Some(false);
     }
+    if let Some(value) = loop_difference_holds(state, left, op, right, 0) {
+        return Some(value);
+    }
     if op == InferredCompareOp::Eq
         && state.relations.iter().any(|relation| {
             relation.0 == left
@@ -959,6 +1112,123 @@ fn loop_relation_holds(
         })
     {
         return Some(true);
+    }
+    None
+}
+
+fn loop_linear_side(expr: &HirExpr) -> Option<(LocalId, i128)> {
+    match &expr.kind {
+        HirExprKind::Local(slot) => Some((*slot, 0)),
+        HirExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+        } => {
+            if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
+                (&lhs.kind, &rhs.kind)
+            {
+                Some((*slot, *value as i128))
+            } else if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
+                (&lhs.kind, &rhs.kind)
+            {
+                Some((*slot, *value as i128))
+            } else {
+                None
+            }
+        }
+        HirExprKind::Binary {
+            op: BinaryOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
+                (&lhs.kind, &rhs.kind)
+            {
+                Some((*slot, -(*value as i128)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn loop_difference_fact(
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    op: InferredCompareOp,
+) -> Option<(LocalId, LocalId, i128)> {
+    if let (Some((left, left_offset)), Some((right, right_offset))) =
+        (loop_linear_side(lhs), loop_linear_side(rhs))
+    {
+        return Some((left, right, right_offset.checked_sub(left_offset)?));
+    }
+    if let (
+        HirExprKind::Binary {
+            op: BinaryOp::Sub,
+            lhs: left,
+            rhs: right,
+        },
+        HirExprKind::Int { value, .. },
+    ) = (&lhs.kind, &rhs.kind)
+    {
+        if let (HirExprKind::Local(left), HirExprKind::Local(right)) = (&left.kind, &right.kind) {
+            return Some((*left, *right, *value as i128));
+        }
+    }
+    if let (
+        HirExprKind::Int { value, .. },
+        HirExprKind::Binary {
+            op: BinaryOp::Sub,
+            lhs: left,
+            rhs: right,
+        },
+    ) = (&lhs.kind, &rhs.kind)
+    {
+        if let (HirExprKind::Local(left), HirExprKind::Local(right)) = (&left.kind, &right.kind) {
+            return Some((*left, *right, *value as i128));
+        }
+    }
+    let _ = op;
+    None
+}
+
+fn loop_add_difference(
+    state: &mut LoopValueState,
+    left: LocalId,
+    op: InferredCompareOp,
+    right: LocalId,
+    offset: i128,
+) {
+    if !state
+        .differences
+        .iter()
+        .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
+    {
+        state.differences.push((left, op, right, offset));
+    }
+}
+
+fn loop_difference_holds(
+    state: &LoopValueState,
+    left: LocalId,
+    op: InferredCompareOp,
+    right: LocalId,
+    offset: i128,
+) -> Option<bool> {
+    if state
+        .differences
+        .iter()
+        .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
+    {
+        return Some(true);
+    }
+    if state
+        .differences
+        .iter()
+        .any(|difference| difference_equiv(difference, &(left, negate_compare(op), right, offset)))
+    {
+        return Some(false);
     }
     None
 }
@@ -987,48 +1257,35 @@ fn loop_assume(condition: &HirExpr, truth: bool, state: &mut LoopValueState) {
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
+                let relation = match op {
+                    BinaryOp::Eq => InferredCompareOp::Eq,
+                    BinaryOp::Ne => InferredCompareOp::Ne,
+                    BinaryOp::Lt => InferredCompareOp::Lt,
+                    BinaryOp::Le => InferredCompareOp::Le,
+                    BinaryOp::Gt => InferredCompareOp::Gt,
+                    BinaryOp::Ge => InferredCompareOp::Ge,
+                    _ => return,
+                };
+                let relation = if truth {
+                    relation
+                } else {
+                    negate_compare(relation)
+                };
+                if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, relation) {
+                    loop_add_difference(state, left, relation, right, offset);
+                }
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                     (&lhs.kind, &rhs.kind)
                 {
-                    let op = match op {
-                        BinaryOp::Eq => InferredCompareOp::Eq,
-                        BinaryOp::Ne => InferredCompareOp::Ne,
-                        BinaryOp::Lt => InferredCompareOp::Lt,
-                        BinaryOp::Le => InferredCompareOp::Le,
-                        BinaryOp::Gt => InferredCompareOp::Gt,
-                        BinaryOp::Ge => InferredCompareOp::Ge,
-                        _ => return,
-                    };
-                    let op = if truth { op } else { negate_compare(op) };
-                    loop_add_relation(state, *left, op, *right);
+                    loop_add_relation(state, *left, relation, *right);
                 } else if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
                     (&lhs.kind, &rhs.kind)
                 {
-                    let op = match op {
-                        BinaryOp::Eq => InferredCompareOp::Eq,
-                        BinaryOp::Ne => InferredCompareOp::Ne,
-                        BinaryOp::Lt => InferredCompareOp::Lt,
-                        BinaryOp::Le => InferredCompareOp::Le,
-                        BinaryOp::Gt => InferredCompareOp::Gt,
-                        BinaryOp::Ge => InferredCompareOp::Ge,
-                        _ => return,
-                    };
-                    let op = if truth { op } else { negate_compare(op) };
-                    loop_add_int_fact(state, *slot, op, *value as i128);
+                    loop_add_int_fact(state, *slot, relation, *value as i128);
                 } else if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
                     (&lhs.kind, &rhs.kind)
                 {
-                    let op = match op {
-                        BinaryOp::Eq => InferredCompareOp::Eq,
-                        BinaryOp::Ne => InferredCompareOp::Ne,
-                        BinaryOp::Lt => InferredCompareOp::Lt,
-                        BinaryOp::Le => InferredCompareOp::Le,
-                        BinaryOp::Gt => InferredCompareOp::Gt,
-                        BinaryOp::Ge => InferredCompareOp::Ge,
-                        _ => return,
-                    };
-                    let op = if truth { op } else { negate_compare(op) };
-                    loop_add_int_fact(state, *slot, flip_compare(op), *value as i128);
+                    loop_add_int_fact(state, *slot, flip_compare(relation), *value as i128);
                 }
             }
             _ => {}
@@ -1076,6 +1333,12 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                     BinaryOp::Ge => InferredCompareOp::Ge,
                     _ => return None,
                 };
+                if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, relation) {
+                    if let Some(value) = loop_difference_holds(state, left, relation, right, offset)
+                    {
+                        return Some(value);
+                    }
+                }
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                     (&lhs.kind, &rhs.kind)
                 {
@@ -1181,6 +1444,17 @@ fn loop_intersect(left: &LoopValueState, right: &LoopValueState) -> LoopValueSta
             })
             .cloned()
             .collect(),
+        differences: left
+            .differences
+            .iter()
+            .filter(|difference| {
+                right
+                    .differences
+                    .iter()
+                    .any(|other| difference_equiv(difference, other))
+            })
+            .cloned()
+            .collect(),
     }
 }
 
@@ -1257,6 +1531,7 @@ enum CallerPredicate {
     BoolLocal(LocalId),
     CompareLocal(LocalId, InferredCompareOp, i128),
     CompareLocals(LocalId, InferredCompareOp, LocalId),
+    CompareDifference(LocalId, InferredCompareOp, LocalId, i128),
     Not(Box<CallerPredicate>),
     And(Box<CallerPredicate>, Box<CallerPredicate>),
     Or(Box<CallerPredicate>, Box<CallerPredicate>),
@@ -2381,7 +2656,18 @@ impl<'a> BorrowChecker<'a> {
                         };
                         Some(CallerPredicate::Const(compare_values(op, left, right)))
                     } else {
-                        None
+                        let op = match op {
+                            BinaryOp::Eq => InferredCompareOp::Eq,
+                            BinaryOp::Ne => InferredCompareOp::Ne,
+                            BinaryOp::Lt => InferredCompareOp::Lt,
+                            BinaryOp::Le => InferredCompareOp::Le,
+                            BinaryOp::Gt => InferredCompareOp::Gt,
+                            BinaryOp::Ge => InferredCompareOp::Ge,
+                            _ => return None,
+                        };
+                        loop_difference_fact(lhs, rhs, op).map(|(left, right, offset)| {
+                            CallerPredicate::CompareDifference(left, op, right, offset)
+                        })
                     }
                 }
                 _ => None,
@@ -2519,6 +2805,9 @@ impl<'a> BorrowChecker<'a> {
                 }
                 int_facts_compare(facts, *op, *value)
             }
+            CallerPredicate::CompareDifference(left, op, right, offset) => {
+                self.symbolic.difference_holds(*left, *op, *right, *offset)
+            }
             CallerPredicate::Not(expr) => Some(!self.caller_predicate_value(expr)?),
             CallerPredicate::And(left, right) => {
                 Some(self.caller_predicate_value(left)? && self.caller_predicate_value(right)?)
@@ -2545,6 +2834,11 @@ impl<'a> BorrowChecker<'a> {
             CallerPredicate::CompareLocals(left, op, right) => {
                 let relation = if truth { *op } else { negate_compare(*op) };
                 self.symbolic.add_relation(*left, relation, *right);
+            }
+            CallerPredicate::CompareDifference(left, op, right, offset) => {
+                let relation = if truth { *op } else { negate_compare(*op) };
+                self.symbolic
+                    .add_difference(*left, relation, *right, *offset);
             }
             CallerPredicate::Not(expr) => self.assume_predicate(expr, !truth),
             CallerPredicate::And(left, right) if truth => {
@@ -2627,6 +2921,12 @@ impl<'a> BorrowChecker<'a> {
                         BinaryOp::Ge => InferredCompareOp::Ge,
                         _ => return None,
                     };
+                    if let Some((left, right, offset)) = loop_difference_fact(lhs, rhs, op) {
+                        if let Some(value) = self.symbolic.difference_holds(left, op, right, offset)
+                        {
+                            return Some(value);
+                        }
+                    }
                     if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                         (&lhs.kind, &rhs.kind)
                     {

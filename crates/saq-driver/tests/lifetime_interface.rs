@@ -3588,3 +3588,63 @@ fn main() -> i64 { return run(7, 2); }
         result.diagnostics
     );
 }
+
+#[test]
+fn multi_local_difference_bound_reasoning() {
+    let library = r#"module lib.diffbounds;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let positive = r#"module app.diff;
+import lib.diffbounds;
+fn run(bound: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut j: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if i - j <= 5 && i <= bound {
+        while i < bound {
+            i = i + 1;
+            j = j + 1;
+        }
+        let selected = lib.diffbounds.choose(i - j <= 5, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", positive),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let negative = positive
+        .replace("i - j <= 5", "i - j <= -1")
+        .replace("app.diff", "app.diff_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", negative),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "difference bound was incorrectly strengthened: {:?}",
+        result.diagnostics
+    );
+}
