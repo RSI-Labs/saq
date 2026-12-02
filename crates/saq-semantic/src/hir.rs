@@ -761,9 +761,21 @@ pub struct HirTrait {
     pub name: String,
     pub generics: Vec<GenericInfo>,
     pub supertraits: Vec<TraitId>,
-    pub associated_types: BTreeMap<String, Vec<TraitId>>,
+    pub associated_types: BTreeMap<String, HirAssociatedType>,
     pub methods: Vec<HirTraitMethod>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirAssociatedType {
+    pub generics: Vec<GenericInfo>,
+    pub bounds: Vec<TraitId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirAssociatedValue {
+    pub generics: Vec<GenericInfo>,
+    pub ty: Ty,
 }
 
 #[derive(Clone, Debug)]
@@ -784,7 +796,7 @@ pub struct HirImpl {
     pub trait_lifetimes: Vec<Lifetime>,
     pub self_ty: Ty,
     pub generics: Vec<GenericInfo>,
-    pub associated_types: BTreeMap<String, Ty>,
+    pub associated_types: BTreeMap<String, HirAssociatedValue>,
     pub methods: BTreeMap<String, FunctionId>,
     pub module: String,
     pub span: Span,
@@ -1279,12 +1291,25 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
                     continue;
                 };
                 for associated in trait_def.associated_types.keys() {
-                    if let Some(ty) = implementation.associated_types.get(associated) {
-                        let ty = ty.substitute(&impl_subst);
-                        subst
-                            .types
-                            .entry(format!("{}.{}", generic.name, associated))
-                            .or_insert(ty);
+                    if let Some(value) = implementation.associated_types.get(associated) {
+                        let ty = value.ty.substitute(&impl_subst);
+                        let params = value
+                            .generics
+                            .iter()
+                            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                            .map(|generic| generic.name.clone())
+                            .collect::<Vec<_>>();
+                        if params.is_empty() {
+                            subst
+                                .types
+                                .entry(format!("{}.{}", generic.name, associated))
+                                .or_insert(ty);
+                        } else {
+                            subst
+                                .assoc
+                                .entry(format!("{}.{}", generic.name, associated))
+                                .or_insert(crate::ty::AssocTemplate { params, value: ty });
+                        }
                     }
                 }
             }

@@ -111,9 +111,11 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 }
 ```
 
-Trait interface entries include associated type names/bounds. Default methods
-occupy ordinary trait method slots; the vtable points at the impl-specialized
-default body just like an explicit method.
+Trait interface entries include associated type names/bounds and a separate
+`associated_type_params` list for generic associated types (GATs), for example
+`[["Item", ["T"]]]`. Default methods occupy ordinary trait method slots; the
+vtable points at the impl-specialized default body just like an explicit
+method.
 
 The dictionary field order is exactly `dictionary_layout`:
 

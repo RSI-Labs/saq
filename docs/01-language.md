@@ -137,6 +137,22 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   (`type Item: Label`) allow method calls on projections. Methods whose
   signatures contain unresolved associated types are not available through
   `dyn Trait` yet.
+- Generic associated types (GATs) add type parameters to an associated type:
+  ```saq
+  trait Maker {
+      type Item<T>;
+      fn make_i64(self: &Self, value: i64) -> Self.Item<i64>;
+  }
+  impl Maker for Box2 {
+      type Item<T> = Pair<T>;
+      fn make_i64(self: &Box2, value: i64) -> Pair<i64> { ... }
+  }
+  fn make_one<M: Maker>(maker: &M, value: i64) -> M.Item<i64> { ... }
+  ```
+  Projections with arguments are represented separately from plain type
+  parameters and are instantiated from impl-provided templates (`Item<T>`).
+  GAT parameters currently support type parameters only; lifetime/const GAT
+  parameters and higher-kinded type constructors are rejected.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

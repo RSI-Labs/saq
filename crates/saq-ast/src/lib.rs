@@ -215,6 +215,8 @@ pub enum VariantPayload {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssociatedTypeDecl {
     pub name: String,
+    #[serde(default)]
+    pub generics: Vec<GenericParam>,
     pub bounds: Vec<Path>,
     /// Trait-side default or impl-side concrete value.
     pub value: Option<Type>,

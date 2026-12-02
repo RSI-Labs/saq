@@ -1,0 +1,37 @@
+// expect: 7
+// expect: 9
+// expect: 11
+module test.trait_gat;
+
+trait Maker {
+    type Item<T>;
+    fn make_i64(self: &Self, value: i64) -> Self.Item<i64>;
+}
+
+struct Box2 {}
+struct Pair<T> { value: T; }
+
+impl Maker for Box2 {
+    type Item<T> = Pair<T>;
+    fn make_i64(self: &Box2, value: i64) -> Pair<i64> effect pure {
+        return Pair { value: value };
+    }
+}
+
+fn make_one<T: Maker>(maker: &T, value: i64) -> T.Item<i64> {
+    return maker.make_i64(value);
+}
+
+fn main() -> i64 {
+    let maker = Box2 {};
+    let first = make_one(&maker, 7i64);
+    print(first.value);
+    print("\n");
+    let second = make_one(&maker, 9i64);
+    print(second.value);
+    print("\n");
+    let third = make_one(&maker, 11i64);
+    print(third.value);
+    print("\n");
+    return 0;
+}

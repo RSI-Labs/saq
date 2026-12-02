@@ -92,6 +92,11 @@ pub fn layout(
                 return Err(format!("unresolved generic type parameter `{name}`"));
             }
         }
+        Ty::Assoc { base, name, .. } => {
+            return Err(format!(
+                "unresolved associated type projection `{base}.{name}`"
+            ))
+        }
         Ty::Infer(id) => return Err(format!("unresolved inference variable `?{id}`")),
         Ty::Error => return Err("type error".into()),
     })
@@ -219,6 +224,11 @@ pub fn llvm_ty(program: &HirProgram, ty: &Ty, subst: &Subst) -> Result<String, S
             } else {
                 return Err(format!("unresolved generic type parameter `{name}`"));
             }
+        }
+        Ty::Assoc { base, name, .. } => {
+            return Err(format!(
+                "unresolved associated type projection `{base}.{name}`"
+            ))
         }
         Ty::Infer(id) => return Err(format!("unresolved inference variable `?{id}`")),
         Ty::Error => return Err("type error".into()),

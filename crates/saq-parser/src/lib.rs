@@ -792,6 +792,7 @@ impl Parser {
         allow_default: bool,
     ) -> PResult<AssociatedTypeDecl> {
         let (name, _) = self.parse_ident("associated type name")?;
+        let generics = self.parse_generic_params()?;
         let mut bounds = Vec::new();
         if self.eat(&TokenKind::Colon) {
             loop {
@@ -811,6 +812,7 @@ impl Parser {
         self.expect(&TokenKind::Semicolon, "`;` after associated type")?;
         Ok(AssociatedTypeDecl {
             name,
+            generics,
             bounds,
             value,
             span: self.span_since(start),
@@ -1559,11 +1561,12 @@ impl Parser {
                 self.bump();
                 segments.push(self.parse_ident("associated type name")?.0);
             }
+            let (lifetimes, args) = self.parse_type_args()?;
             return Ok(Type::new(
                 TypeKind::Named {
                     path: Path::new(segments, self.span_since(start)),
-                    lifetimes: Vec::new(),
-                    args: Vec::new(),
+                    lifetimes,
+                    args,
                 },
                 self.span_since(start),
             ));

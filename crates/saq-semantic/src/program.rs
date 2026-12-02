@@ -512,6 +512,20 @@ impl ProgramContext {
             }
             let mut associated_types = BTreeMap::new();
             for associated in &decl.associated_types {
+                let generics = self.resolve_generics(&module, &associated.generics, None);
+                if generics
+                    .iter()
+                    .any(|generic| !matches!(generic.kind, GenericKind::Type))
+                {
+                    self.error(
+                        "S059",
+                        format!(
+                            "associated type `{}` currently supports type parameters only",
+                            associated.name
+                        ),
+                        associated.span,
+                    );
+                }
                 let mut bounds = Vec::new();
                 for path in &associated.bounds {
                     match self.resolve_trait_id(&module, path) {
@@ -524,7 +538,10 @@ impl ProgramContext {
                         Err(diagnostic) => self.diagnostics.push(diagnostic),
                     }
                 }
-                associated_types.insert(associated.name.clone(), bounds);
+                associated_types.insert(
+                    associated.name.clone(),
+                    HirAssociatedType { generics, bounds },
+                );
             }
             self.hir.traits.insert(
                 id.clone(),
@@ -610,14 +627,19 @@ impl ProgramContext {
                     );
                 }
             }
-            for (associated, bounds) in &trait_def.associated_types {
-                let Some(associated_ty) = implementation.associated_types.get(associated) else {
+            for (associated, associated_info) in &trait_def.associated_types {
+                let Some(associated_value) = implementation.associated_types.get(associated) else {
                     continue;
                 };
-                for bound in bounds {
+                if !associated_info.generics.is_empty() {
+                    // Generic associated type bounds need instantiation at each
+                    // use site; concrete values are checked by projection use.
+                    continue;
+                }
+                for bound in &associated_info.bounds {
                     if !type_satisfies_trait(
                         &self.hir,
-                        associated_ty,
+                        &associated_value.ty,
                         bound,
                         &implementation.generics,
                     ) {
@@ -630,7 +652,8 @@ impl ProgramContext {
                         self.error(
                             "S047",
                             format!(
-                                "associated type `{associated}` = `{associated_ty}` does not implement bound `{bound_name}`"
+                                "associated type `{associated}` = `{}` does not implement bound `{bound_name}`",
+                                associated_value.ty
                             ),
                             implementation.span,
                         );
@@ -859,21 +882,76 @@ impl ProgramContext {
                 );
                 continue;
             };
-            let ty = self.resolve_type_checked(module, value, &generic_names, Some(&self_ty));
-            associated_types.insert(associated.name.clone(), ty);
+            let generics = self.resolve_generics(module, &associated.generics, Some(&self_ty));
+            if generics
+                .iter()
+                .any(|generic| !matches!(generic.kind, GenericKind::Type))
+            {
+                self.error(
+                    "S059",
+                    format!(
+                        "associated type `{}` currently supports type parameters only",
+                        associated.name
+                    ),
+                    associated.span,
+                );
+            }
+            let mut assoc_names = generic_names.clone();
+            assoc_names.extend(
+                generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let ty = self.resolve_type_checked(module, value, &assoc_names, Some(&self_ty));
+            associated_types.insert(associated.name.clone(), HirAssociatedValue { generics, ty });
         }
         if let Some(trait_id) = &trait_id {
             if let Some(trait_decl) = self.traits.get(trait_id).cloned() {
                 for associated in &trait_decl.associated_types {
+                    if let Some(value) = associated_types.get(&associated.name) {
+                        let declared = associated
+                            .generics
+                            .iter()
+                            .filter(|generic| matches!(generic.kind, GenericParamKind::Type))
+                            .count();
+                        let supplied = value
+                            .generics
+                            .iter()
+                            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                            .count();
+                        if declared != supplied {
+                            self.error(
+                                "S058",
+                                format!(
+                                    "associated type `{}` expects {declared} type parameter(s), found {supplied}",
+                                    associated.name
+                                ),
+                                associated.span,
+                            );
+                        }
+                    }
                     if !associated_types.contains_key(&associated.name) {
                         if let Some(default) = &associated.value {
+                            let generics =
+                                self.resolve_generics(module, &associated.generics, Some(&self_ty));
+                            let mut assoc_names = generic_names.clone();
+                            assoc_names.extend(
+                                generics
+                                    .iter()
+                                    .map(|generic| generic.name.clone())
+                                    .collect::<Vec<_>>(),
+                            );
                             let ty = self.resolve_type_checked(
                                 module,
                                 default,
-                                &generic_names,
+                                &assoc_names,
                                 Some(&self_ty),
                             );
-                            associated_types.insert(associated.name.clone(), ty);
+                            associated_types.insert(
+                                associated.name.clone(),
+                                HirAssociatedValue { generics, ty },
+                            );
                             continue;
                         }
                     }
@@ -1069,8 +1147,26 @@ impl ProgramContext {
             let old_id = id.clone();
             self.build_function_with_entry(&old_id, &entry, &impl_key);
             let mut assoc_subst = Subst::default();
-            for (name, ty) in &associated_types {
-                assoc_subst.types.insert(format!("Self.{name}"), ty.clone());
+            for (name, value) in &associated_types {
+                let params = value
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>();
+                if params.is_empty() {
+                    assoc_subst
+                        .types
+                        .insert(format!("Self.{name}"), value.ty.clone());
+                } else {
+                    assoc_subst.assoc.insert(
+                        format!("Self.{name}"),
+                        crate::ty::AssocTemplate {
+                            params,
+                            value: value.ty.clone(),
+                        },
+                    );
+                }
             }
             if !assoc_subst.types.is_empty() {
                 if let Some(function) = self.hir.functions.get_mut(&id) {
@@ -1482,10 +1578,18 @@ impl ProgramContext {
                 args,
             } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
-                    return Ok(Ty::Param(format!(
-                        "{}.{}",
-                        path.segments[0], path.segments[1]
-                    )));
+                    let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                    if args.is_empty() {
+                        return Ok(Ty::Param(format!(
+                            "{}.{}",
+                            path.segments[0], path.segments[1]
+                        )));
+                    }
+                    return Ok(Ty::Assoc {
+                        base: Box::new(Ty::Param(path.segments[0].clone())),
+                        name: path.segments[1].clone(),
+                        args,
+                    });
                 }
                 if path.segments.len() == 2 && path.segments[0] == "Self" {
                     if self_ty.is_none() {
@@ -1495,7 +1599,15 @@ impl ProgramContext {
                         )
                         .at(path.span));
                     }
-                    return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
+                    let args = self.resolve_args(module, args, generics, self_ty, depth)?;
+                    if args.is_empty() {
+                        return Ok(Ty::Param(format!("Self.{}", path.segments[1])));
+                    }
+                    return Ok(Ty::Assoc {
+                        base: Box::new(Ty::Param("Self".into())),
+                        name: path.segments[1].clone(),
+                        args,
+                    });
                 }
                 if path.segments.len() == 1 && matches!(path.last(), "Rc" | "Gc") {
                     if args.len() != 1 {

@@ -506,6 +506,71 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn generic_associated_types_cross_modules_and_interface_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "gatproj"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/gat.saq"),
+        r#"module lib.gat;
+export trait Maker {
+    type Item<T>;
+    fn make_i64(self: &Self, value: i64) -> Self.Item<i64>;
+}
+export struct Box2 {}
+export struct Pair<T> { value: T; }
+impl Maker for Box2 {
+    type Item<T> = Pair<T>;
+    fn make_i64(self: &Box2, value: i64) -> Pair<i64> effect pure {
+        return Pair { value: value };
+    }
+}
+export fn make_one<T: Maker>(maker: &T, value: i64) -> T.Item<i64> {
+    return maker.make_i64(value);
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.gat;
+export fn main() -> i64 {
+    let maker = lib.gat.Box2 {};
+    let pair = lib.gat.make_one(&maker, 7i64);
+    print(pair.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("gatproj");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "7\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_gat.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let maker = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Maker")
+        .expect("Maker interface");
+    assert_eq!(
+        maker["associated_type_params"],
+        serde_json::json!([["Item", ["T"]]])
+    );
+    assert_eq!(maker["associated_types"], serde_json::json!([["Item", []]]));
+}
+
+#[test]
 fn cross_module_trait_coherence_and_specialization() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

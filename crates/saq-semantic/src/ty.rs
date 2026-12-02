@@ -185,6 +185,12 @@ pub enum Ty {
     Range(Box<Ty>),
     /// A generic type parameter inside a template (`T`).
     Param(String),
+    /// An associated-type projection with type arguments, e.g. `T.Item<U>`.
+    Assoc {
+        base: Box<Ty>,
+        name: String,
+        args: Vec<Ty>,
+    },
     /// A fresh inference variable.
     Infer(u32),
     /// Diverging expression.
@@ -274,7 +280,8 @@ impl Ty {
             | Self::Gc(_)
             | Self::Task(_)
             | Self::Infer(_)
-            | Self::Param(_) => false,
+            | Self::Param(_)
+            | Self::Assoc { .. } => false,
         }
     }
 
@@ -298,6 +305,9 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_infer(),
             Self::Ref { inner, .. } => inner.contains_infer(),
+            Self::Assoc { base, args, .. } => {
+                base.contains_infer() || args.iter().any(Self::contains_infer)
+            }
             Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 params.iter().any(Self::contains_infer) || ret.contains_infer()
             }
@@ -319,6 +329,9 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_param(),
             Self::Ref { inner, .. } => inner.contains_param(),
+            Self::Assoc { base, args, .. } => {
+                base.contains_param() || args.iter().any(Self::contains_param)
+            }
             Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 params.iter().any(Self::contains_param) || ret.contains_param()
             }
@@ -380,6 +393,33 @@ impl Ty {
             },
             Self::Task(element) => Self::Task(Box::new(element.substitute(subst))),
             Self::Range(element) => Self::Range(Box::new(element.substitute(subst))),
+            Self::Assoc { base, name, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| arg.substitute(subst))
+                    .collect::<Vec<_>>();
+                let key = match base.as_ref() {
+                    Self::Param(base_name) => format!("{base_name}.{name}"),
+                    other => format!("{other}.{name}"),
+                };
+                if let Some(template) = subst.assoc.get(&key) {
+                    let mut local = subst.clone();
+                    for (param, arg) in template.params.iter().zip(&args) {
+                        local.types.insert(param.clone(), arg.clone());
+                    }
+                    return template.value.substitute(&local);
+                }
+                if args.is_empty() {
+                    if let Some(ty) = subst.types.get(&key) {
+                        return ty.clone();
+                    }
+                }
+                Self::Assoc {
+                    base: Box::new(base.substitute(subst)),
+                    name: name.clone(),
+                    args,
+                }
+            }
             Self::Param(name) => subst
                 .types
                 .get(name)
@@ -413,6 +453,12 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.collect_params(out),
             Self::Ref { inner, .. } => inner.collect_params(out),
+            Self::Assoc { base, args, .. } => {
+                base.collect_params(out);
+                for arg in args {
+                    arg.collect_params(out);
+                }
+            }
             Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 for param in params {
                     param.collect_params(out);
@@ -518,6 +564,20 @@ impl fmt::Display for Ty {
             Self::Task(inner) => write!(f, "Task<{inner}>"),
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::Param(name) => f.write_str(name),
+            Self::Assoc { base, name, args } => {
+                write!(f, "{base}.{name}")?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (index, arg) in args.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    write!(f, ">")?;
+                }
+                Ok(())
+            }
             Self::Infer(id) => write!(f, "?{id}"),
             Self::Never => f.write_str("!"),
             Self::Error => f.write_str("<error>"),
@@ -525,16 +585,26 @@ impl fmt::Display for Ty {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssocTemplate {
+    pub params: Vec<String>,
+    pub value: Ty,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Subst {
     pub types: BTreeMap<String, Ty>,
     pub consts: BTreeMap<String, u64>,
     pub lifetimes: BTreeMap<String, String>,
+    pub assoc: BTreeMap<String, AssocTemplate>,
 }
 
 impl Subst {
     pub fn is_empty(&self) -> bool {
-        self.types.is_empty() && self.consts.is_empty() && self.lifetimes.is_empty()
+        self.types.is_empty()
+            && self.consts.is_empty()
+            && self.lifetimes.is_empty()
+            && self.assoc.is_empty()
     }
 
     pub fn with_type(name: impl Into<String>, ty: Ty) -> Self {
@@ -552,6 +622,15 @@ impl Subst {
         }
         for (name, value) in &other.lifetimes {
             self.lifetimes.insert(name.clone(), value.clone());
+        }
+        for (name, template) in &other.assoc {
+            self.assoc.insert(
+                name.clone(),
+                AssocTemplate {
+                    params: template.params.clone(),
+                    value: template.value.substitute(self),
+                },
+            );
         }
     }
 }
@@ -646,6 +725,23 @@ impl Inference {
                     && a_path.args.len() == b_path.args.len() =>
             {
                 self.unify_all(&a_path.args, &b_path.args)
+            }
+            (
+                Ty::Assoc {
+                    base: a_base,
+                    name: a_name,
+                    args: a_args,
+                },
+                Ty::Assoc {
+                    base: b_base,
+                    name: b_name,
+                    args: b_args,
+                },
+            ) if a_name == b_name && a_args.len() == b_args.len() => {
+                if let UnifyResult::Error(message) = self.unify(a_base, b_base) {
+                    return UnifyResult::Error(message);
+                }
+                self.unify_all(a_args, b_args)
             }
             (Ty::Array(a_el, a_len), Ty::Array(b_el, b_len)) if a_len == b_len => {
                 self.unify(a_el, b_el)

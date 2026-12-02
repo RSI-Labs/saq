@@ -62,6 +62,12 @@ union-find-style table with occurs check.
 - Generic projections `T.Item` are represented as `Param("T.Item")` and mapped
   at instantiation by consulting the concrete impl of every trait in the bound
   closure (`add_associated_type_subst`).
+- GAT projections `T.Item<U>` use `Ty::Assoc { base, name, args }`. Impl values
+  retain their own type generics; `Subst.assoc` stores parameterized templates
+  and applies `Item<U> = Pair<U>` during generic substitution. Trait interface
+  metadata exposes those parameters as `associated_type_params`.
+- Associated-type generic arity is checked against the trait declaration
+  (`S058`); non-type GAT parameters report `S059`.
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
   and erased dictionaries include supertrait method pointers.

@@ -4726,7 +4726,7 @@ impl<'a> FunctionChecker<'a> {
                 let Some(associated_bounds) = trait_def.associated_types.get(associated) else {
                     continue;
                 };
-                for associated_bound in associated_bounds {
+                for associated_bound in &associated_bounds.bounds {
                     for id in trait_closure(&self.ctx.hir, associated_bound) {
                         if !bounds.contains(&id) {
                             bounds.push(id);
@@ -5262,10 +5262,26 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
             subst
                 .types
                 .insert("Self".into(), implementation.self_ty.clone());
-            for (name, ty) in &implementation.associated_types {
-                subst
-                    .types
-                    .insert(format!("Self.{name}"), ty.substitute(&subst));
+            for (name, value) in &implementation.associated_types {
+                let params = value
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .map(|generic| generic.name.clone())
+                    .collect::<Vec<_>>();
+                if params.is_empty() {
+                    subst
+                        .types
+                        .insert(format!("Self.{name}"), value.ty.substitute(&subst));
+                } else {
+                    subst.assoc.insert(
+                        format!("Self.{name}"),
+                        crate::ty::AssocTemplate {
+                            params,
+                            value: value.ty.substitute(&subst),
+                        },
+                    );
+                }
             }
             for (index, (actual, expected)) in
                 function.params.iter().zip(&method.params).enumerate()
