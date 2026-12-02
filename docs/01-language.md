@@ -236,8 +236,12 @@ match status {
   impl<T> Describe for T { fn describe(self: &T) -> i64 { return 1; } }
   impl Describe for i64 { fn describe(self: &i64) -> i64 { return 42; } }
   ```
-  Static method lookup and vtable construction choose the most specific
-  matching impl. Equal-specificity overlapping impls report `T094`.
+  Static method lookup and vtable construction choose the unique maximal impl
+  by structural subsumption, not declaration order. Impl pairs are unified to
+  detect overlap: strictly more-specific impls are allowed, while equivalent or
+  incomparable overlaps report `S057` during whole-program coherence checking.
+  This negative reasoning also prevents a blanket impl from being selected when
+  a concrete specialization applies.
 - Supertrait trait objects can be upcast when the target trait slice is
   contiguous in the source vtable:
   ```saq

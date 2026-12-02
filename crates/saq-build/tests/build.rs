@@ -440,6 +440,94 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_trait_coherence_and_specialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "coherent"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/shapes.saq"),
+        r#"module lib.shapes;
+export trait Pick {
+    fn pick(self: &Self) -> i64;
+}
+export struct Pair<A, B> { left: A; right: B; }
+impl<A, B> Pick for Pair<A, B> {
+    fn pick(self: &Pair<A, B>) -> i64 effect pure { return 1; }
+}
+impl<T> Pick for Pair<T, T> {
+    fn pick(self: &Pair<T, T>) -> i64 effect pure { return 2; }
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.shapes;
+export fn main() -> i64 {
+    let pair = lib.shapes.Pair { left: 1i64, right: 2i64 };
+    print(pair.pick());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("coherent");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "2\n");
+
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_root = bad_dir.path();
+    write(
+        &bad_root.join("saq.toml"),
+        r#"[package]
+name = "incoherent"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &bad_root.join("src/shapes.saq"),
+        r#"module lib.shapes;
+export trait Pick {
+    fn pick(self: &Self) -> i64;
+}
+export struct Pair<A, B> { left: A; right: B; }
+impl<T> Pick for Pair<T, i64> {
+    fn pick(self: &Pair<T, i64>) -> i64 effect pure { return 1; }
+}
+impl<U> Pick for Pair<U, U> {
+    fn pick(self: &Pair<U, U>) -> i64 effect pure { return 2; }
+}
+"#,
+    );
+    write(
+        &bad_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.shapes;
+export fn main() -> i64 { return 0; }
+"#,
+    );
+    let mut bad_project = Project::load(bad_root).unwrap();
+    let result = bad_project.build(Some(bad_root.join("incoherent")), &local_options(bad_root));
+    assert!(result.has_errors());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "S057"),
+        "missing coherence diagnostic (S057): {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn erased_generic_root_maps_keep_gc_values_alive() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

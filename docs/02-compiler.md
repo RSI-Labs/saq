@@ -137,8 +137,11 @@ Vtable layout/slot lookup still uses the trait-id sequence, while dynamic method
 calls substitute the corresponding `DynTrait::lifetimes` into trait method
 signatures before type/NLL checking. Casting `&T` to `dyn Trait<'a>` preserves
 the underlying loan, so dynamic method results participate in NLL. Impl lookup
-uses `impl_specificity` so concrete impls win over blanket `impl<T> ... for T`;
-method lookup reports `T094` for equal-specificity matches. Supertrait
+uses structural subsumption: an impl whose self type can instantiate another
+impl's pattern is strictly more specific. Whole-program coherence unifies every
+pair of same-trait self types; equivalent or incomparable overlaps report
+`S057`, while strict specialization chains are accepted. Maximal-impl selection
+is deterministic and independent of module/declaration order. Supertrait
 trait-object upcasts re-use a contiguous vtables sub-slice: the data pointer is
 unchanged and the target vtable pointer is a GEP into the source vtable at the
 target trait's slot offset. Non-contiguous/downcast operations are rejected. Repeat/arity mismatches are rejected

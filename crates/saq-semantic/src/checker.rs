@@ -3943,37 +3943,21 @@ impl<'a> FunctionChecker<'a> {
 
         // Inherent or trait impl method lookup.
         let mut found: Option<(FunctionId, Subst)> = None;
-        if let Some((implementation, subst)) = self.ctx.hir.find_inherent_impl(&base_ty) {
+        if let Some((implementation, subst)) = self
+            .ctx
+            .hir
+            .find_inherent_method_impl(method_name, &base_ty)
+        {
             if let Some(id) = implementation.methods.get(method_name) {
                 found = Some((id.clone(), subst));
             }
         }
         if found.is_none() {
-            let mut best_score: Option<usize> = None;
-            for implementation in &self.ctx.hir.impls {
-                if implementation.trait_id.is_none() {
-                    continue;
-                }
-                if !implementation.methods.contains_key(method_name) {
-                    continue;
-                }
-                if let Some(subst) = crate::hir::match_type(&implementation.self_ty, &base_ty) {
-                    let score = crate::hir::impl_specificity(&implementation.self_ty);
-                    match best_score {
-                        Some(best) if score == best => {
-                            self.error(
-                                "T094",
-                                format!("ambiguous method `{method_name}` for `{base_ty}`"),
-                                span,
-                            );
-                            break;
-                        }
-                        Some(best) if score < best => {}
-                        _ => {
-                            best_score = Some(score);
-                            found = Some((implementation.methods[method_name].clone(), subst));
-                        }
-                    }
+            if let Some((implementation, subst)) =
+                self.ctx.hir.find_method_impl(method_name, &base_ty)
+            {
+                if implementation.trait_id.is_some() {
+                    found = Some((implementation.methods[method_name].clone(), subst));
                 }
             }
         }
@@ -4087,17 +4071,16 @@ impl<'a> FunctionChecker<'a> {
         let (implementation, subst) = self
             .ctx
             .hir
-            .find_inherent_impl(type_ty)
+            .find_inherent_method_impl(method_name, type_ty)
             .map(|(implementation, subst)| (implementation.clone(), subst))
             .unwrap_or_else(|| {
-                // Fall back to any trait impl with a matching method.
-                for implementation in &self.ctx.hir.impls {
-                    if implementation.methods.contains_key(method_name) {
-                        if let Some(subst) =
-                            crate::hir::match_type(&implementation.self_ty, type_ty)
-                        {
-                            return (implementation.clone(), subst);
-                        }
+                // Fall back to the deterministic maximal trait impl with a
+                // matching associated method.
+                if let Some((implementation, subst)) =
+                    self.ctx.hir.find_method_impl(method_name, type_ty)
+                {
+                    if implementation.trait_id.is_some() {
+                        return (implementation.clone(), subst);
                     }
                 }
                 (

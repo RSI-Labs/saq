@@ -93,45 +93,76 @@ impl HirProgram {
         self.traits.get(id)
     }
 
-    /// Find an impl of `trait_id` for `self_ty`, returning the impl and the
-    /// substitution required to make the impl's self type equal to `self_ty`.
+    /// Find the maximal impl of `trait_id` for `self_ty`.
+    ///
+    /// Coherence guarantees overlapping impls form a strict specialization
+    /// chain. The tie-break by `impl_order_key` makes selection independent of
+    /// module/declaration order even if an invalid program bypasses coherence.
     pub fn find_impl(&self, trait_id: &str, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
-        let mut best: Option<(&HirImpl, Subst, usize)> = None;
-        for implementation in &self.impls {
-            if implementation.trait_id.as_deref() != Some(trait_id) {
-                continue;
-            }
-            if let Some(subst) = match_type(&implementation.self_ty, self_ty) {
-                let score = impl_specificity(&implementation.self_ty);
-                if best
-                    .as_ref()
-                    .map(|(_, _, best_score)| score > *best_score)
-                    .unwrap_or(true)
-                {
-                    best = Some((implementation, subst, score));
-                }
-            }
-        }
-        best.map(|(implementation, subst, _)| (implementation, subst))
+        self.find_best_impl(
+            |implementation| implementation.trait_id.as_deref() == Some(trait_id),
+            self_ty,
+        )
     }
 
     pub fn find_inherent_impl(&self, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
-        let mut best: Option<(&HirImpl, Subst, usize)> = None;
-        for implementation in &self.impls {
-            if implementation.trait_id.is_none() {
-                if let Some(subst) = match_type(&implementation.self_ty, self_ty) {
-                    let score = impl_specificity(&implementation.self_ty);
-                    if best
-                        .as_ref()
-                        .map(|(_, _, best_score)| score > *best_score)
-                        .unwrap_or(true)
-                    {
-                        best = Some((implementation, subst, score));
-                    }
-                }
+        self.find_best_impl(|implementation| implementation.trait_id.is_none(), self_ty)
+    }
+
+    pub fn find_method_impl(&self, method: &str, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
+        self.find_best_impl(
+            |implementation| implementation.methods.contains_key(method),
+            self_ty,
+        )
+    }
+
+    pub fn find_inherent_method_impl(
+        &self,
+        method: &str,
+        self_ty: &Ty,
+    ) -> Option<(&HirImpl, Subst)> {
+        self.find_best_impl(
+            |implementation| {
+                implementation.trait_id.is_none() && implementation.methods.contains_key(method)
+            },
+            self_ty,
+        )
+    }
+
+    fn find_best_impl<F>(&self, predicate: F, self_ty: &Ty) -> Option<(&HirImpl, Subst)>
+    where
+        F: Fn(&HirImpl) -> bool,
+    {
+        let candidates = self
+            .impls
+            .iter()
+            .filter(|implementation| predicate(implementation))
+            .filter_map(|implementation| {
+                match_type(&implementation.self_ty, self_ty).map(|subst| (implementation, subst))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut maximal = Vec::new();
+        for (index, (candidate, _)) in candidates.iter().enumerate() {
+            let dominated = candidates
+                .iter()
+                .enumerate()
+                .any(|(other_index, (other, _))| {
+                    other_index != index
+                        && impl_strictly_more_specific(&other.self_ty, &candidate.self_ty)
+                });
+            if !dominated {
+                maximal.push(index);
             }
         }
-        best.map(|(implementation, subst, _)| (implementation, subst))
+        if maximal.is_empty() {
+            maximal.extend(0..candidates.len());
+        }
+        maximal.sort_by_key(|index| impl_order_key(candidates[*index].0));
+        let (implementation, subst) = &candidates[maximal[0]];
+        Some((*implementation, subst.clone()))
     }
 
     pub fn resolve_method(&self, self_ty: &Ty, name: &str) -> Option<(FunctionId, Subst, bool)> {
@@ -150,7 +181,7 @@ impl HirProgram {
                 }
             }
         }
-        if let Some((implementation, subst)) = self.find_inherent_impl(self_ty) {
+        if let Some((implementation, subst)) = self.find_inherent_method_impl(name, self_ty) {
             if let Some(id) = implementation.methods.get(name) {
                 return Some((id.clone(), subst, true));
             }
@@ -181,30 +212,319 @@ fn known_traits(self_ty: &Ty, program: &HirProgram) -> Vec<String> {
     }
 }
 
-/// A coarse specificity score used to prefer concrete impls over blanket
-/// generic impls (`impl Trait for i64` beats `impl<T> Trait for T`).
-pub fn impl_specificity(ty: &Ty) -> usize {
+/// `specific` is at least as specific as `general`: every instance of
+/// `specific` can be obtained by instantiating `general`'s parameters.
+pub fn impl_more_specific(specific: &Ty, general: &Ty) -> bool {
+    match_type(general, specific).is_some()
+}
+
+pub fn impl_strictly_more_specific(specific: &Ty, general: &Ty) -> bool {
+    impl_more_specific(specific, general) && !impl_more_specific(general, specific)
+}
+
+/// Deterministic ordering key for impls that match the same concrete type.
+pub fn impl_order_key(implementation: &HirImpl) -> String {
+    let methods = implementation.methods.keys().cloned().collect::<Vec<_>>();
+    format!(
+        "{}|{}|{:?}|{:?}",
+        implementation.module,
+        implementation.trait_id.as_deref().unwrap_or(""),
+        implementation.self_ty,
+        methods
+    )
+}
+
+/// Whether two impl self-type patterns can be instantiated to the same type.
+/// Parameters from each side are independent, so repeated variables are
+/// checked within each pattern.
+pub fn impl_patterns_overlap(left: &Ty, right: &Ty) -> bool {
+    let left = abstract_impl_pattern(left, 0);
+    let right = abstract_impl_pattern(right, 1);
+    let mut subst = BTreeMap::new();
+    let mut consts = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    unify_impl_patterns(&left, &right, &mut subst, &mut consts, &mut aliases, 0)
+}
+
+fn abstract_impl_pattern(ty: &Ty, side: u8) -> Ty {
+    let variable = |name: &str| format!("\0{side}:{name}");
     match ty {
-        Ty::Param(_) | Ty::Infer(_) => 0,
-        Ty::Error => 1,
+        Ty::Param(name) => Ty::Param(variable(name)),
+        Ty::Infer(id) => Ty::Param(variable(&format!("?{id}"))),
+        Ty::Struct(path) => Ty::Struct(TypePath {
+            module: path.module.clone(),
+            name: path.name.clone(),
+            lifetimes: path.lifetimes.clone(),
+            args: path
+                .args
+                .iter()
+                .map(|arg| abstract_impl_pattern(arg, side))
+                .collect(),
+        }),
+        Ty::Enum(path) => Ty::Enum(TypePath {
+            module: path.module.clone(),
+            name: path.name.clone(),
+            lifetimes: path.lifetimes.clone(),
+            args: path
+                .args
+                .iter()
+                .map(|arg| abstract_impl_pattern(arg, side))
+                .collect(),
+        }),
+        Ty::Array(element, size) => Ty::Array(
+            Box::new(abstract_impl_pattern(element, side)),
+            match size {
+                ArraySize::Const(value) => ArraySize::Const(*value),
+                ArraySize::Param(name) => ArraySize::Param(variable(name)),
+            },
+        ),
+        Ty::Slice(element) => Ty::Slice(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Ref {
+            mutable,
+            lifetime,
+            inner,
+        } => Ty::Ref {
+            mutable: *mutable,
+            lifetime: lifetime.clone(),
+            inner: Box::new(abstract_impl_pattern(inner, side)),
+        },
+        Ty::Ptr(element) => Ty::Ptr(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Rc(element) => Ty::Rc(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Gc(element) => Ty::Gc(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Task(element) => Ty::Task(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Range(element) => Ty::Range(Box::new(abstract_impl_pattern(element, side))),
+        Ty::Fn {
+            binders,
+            params,
+            ret,
+        } => Ty::Fn {
+            binders: binders.clone(),
+            params: params
+                .iter()
+                .map(|param| abstract_impl_pattern(param, side))
+                .collect(),
+            ret: Box::new(abstract_impl_pattern(ret, side)),
+        },
+        Ty::Closure { params, ret } => Ty::Closure {
+            params: params
+                .iter()
+                .map(|param| abstract_impl_pattern(param, side))
+                .collect(),
+            ret: Box::new(abstract_impl_pattern(ret, side)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn resolve_pattern_type(ty: &Ty, subst: &BTreeMap<String, Ty>, depth: usize) -> Ty {
+    if depth > 64 {
+        return ty.clone();
+    }
+    if let Ty::Param(name) = ty {
+        if let Some(bound) = subst.get(name) {
+            return resolve_pattern_type(bound, subst, depth + 1);
+        }
+    }
+    ty.clone()
+}
+
+fn pattern_occurs(name: &str, ty: &Ty, subst: &BTreeMap<String, Ty>, depth: usize) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    match ty {
+        Ty::Param(other) => {
+            other == name
+                || subst
+                    .get(other)
+                    .map(|bound| pattern_occurs(name, bound, subst, depth + 1))
+                    .unwrap_or(false)
+        }
+        Ty::Struct(path) | Ty::Enum(path) => path
+            .args
+            .iter()
+            .any(|arg| pattern_occurs(name, arg, subst, depth + 1)),
         Ty::Array(element, size) => {
-            1 + impl_specificity(element)
-                + match size {
-                    ArraySize::Const(_) => 10,
-                    ArraySize::Param(_) => 0,
-                }
+            pattern_occurs(name, element, subst, depth + 1)
+                || matches!(size, ArraySize::Param(other) if other == name)
         }
-        Ty::Slice(element) | Ty::Ptr(element) | Ty::Task(element) | Ty::Range(element) => {
-            1 + impl_specificity(element)
-        }
-        Ty::Ref { inner, .. } => 1 + impl_specificity(inner),
-        Ty::Struct(path) | Ty::Enum(path) => {
-            100 + path.args.iter().map(impl_specificity).sum::<usize>()
-        }
+        Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Rc(element)
+        | Ty::Gc(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => pattern_occurs(name, element, subst, depth + 1),
+        Ty::Ref { inner, .. } => pattern_occurs(name, inner, subst, depth + 1),
         Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
-            1 + params.iter().map(impl_specificity).sum::<usize>() + impl_specificity(ret)
+            params
+                .iter()
+                .any(|param| pattern_occurs(name, param, subst, depth + 1))
+                || pattern_occurs(name, ret, subst, depth + 1)
         }
-        _ => 100,
+        _ => false,
+    }
+}
+
+fn bind_pattern_variable(name: &str, ty: &Ty, subst: &mut BTreeMap<String, Ty>) -> bool {
+    if let Ty::Param(other) = ty {
+        if other == name {
+            return true;
+        }
+    }
+    if pattern_occurs(name, ty, subst, 0) {
+        return false;
+    }
+    subst.insert(name.to_string(), ty.clone());
+    true
+}
+
+fn resolve_const_alias(name: &str, aliases: &BTreeMap<String, String>) -> String {
+    let mut current = name.to_string();
+    for _ in 0..64 {
+        let Some(next) = aliases.get(&current) else {
+            break;
+        };
+        if *next == current {
+            break;
+        }
+        current = next.clone();
+    }
+    current
+}
+
+fn set_const_value(
+    name: &str,
+    value: u64,
+    consts: &mut BTreeMap<String, u64>,
+    aliases: &BTreeMap<String, String>,
+) -> bool {
+    let name = resolve_const_alias(name, aliases);
+    match consts.get(&name) {
+        Some(existing) => *existing == value,
+        None => {
+            consts.insert(name, value);
+            true
+        }
+    }
+}
+
+fn unify_const_variables(
+    left: &str,
+    right: &str,
+    consts: &BTreeMap<String, u64>,
+    aliases: &mut BTreeMap<String, String>,
+) -> bool {
+    let left = resolve_const_alias(left, aliases);
+    let right = resolve_const_alias(right, aliases);
+    if left == right {
+        return true;
+    }
+    if let Some(value) = consts.get(&left) {
+        if let Some(other) = consts.get(&right) {
+            return value == other;
+        }
+        aliases.insert(right, left);
+        return true;
+    }
+    if consts.contains_key(&right) {
+        aliases.insert(left, right);
+        return true;
+    }
+    aliases.insert(left, right);
+    true
+}
+
+fn unify_impl_patterns(
+    left: &Ty,
+    right: &Ty,
+    subst: &mut BTreeMap<String, Ty>,
+    consts: &mut BTreeMap<String, u64>,
+    aliases: &mut BTreeMap<String, String>,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let left = resolve_pattern_type(left, subst, depth);
+    let right = resolve_pattern_type(right, subst, depth);
+    match (&left, &right) {
+        (Ty::Param(name), _) => bind_pattern_variable(name, &right, subst),
+        (_, Ty::Param(name)) => bind_pattern_variable(name, &left, subst),
+        (Ty::Struct(a), Ty::Struct(b)) | (Ty::Enum(a), Ty::Enum(b))
+            if a.module == b.module && a.name == b.name && a.args.len() == b.args.len() =>
+        {
+            a.args
+                .iter()
+                .zip(&b.args)
+                .all(|(a, b)| unify_impl_patterns(a, b, subst, consts, aliases, depth + 1))
+        }
+        (Ty::Array(a_el, a_len), Ty::Array(b_el, b_len)) => {
+            let sizes = match (a_len, b_len) {
+                (ArraySize::Const(a), ArraySize::Const(b)) => a == b,
+                (ArraySize::Param(a), ArraySize::Const(b)) => {
+                    set_const_value(a, *b, consts, aliases)
+                }
+                (ArraySize::Const(a), ArraySize::Param(b)) => {
+                    set_const_value(b, *a, consts, aliases)
+                }
+                (ArraySize::Param(a), ArraySize::Param(b)) => {
+                    unify_const_variables(a, b, consts, aliases)
+                }
+            };
+            sizes && unify_impl_patterns(a_el, b_el, subst, consts, aliases, depth + 1)
+        }
+        (Ty::Slice(a), Ty::Slice(b))
+        | (Ty::Ptr(a), Ty::Ptr(b))
+        | (Ty::Rc(a), Ty::Rc(b))
+        | (Ty::Gc(a), Ty::Gc(b))
+        | (Ty::Task(a), Ty::Task(b))
+        | (Ty::Range(a), Ty::Range(b)) => {
+            unify_impl_patterns(a, b, subst, consts, aliases, depth + 1)
+        }
+        (
+            Ty::Ref {
+                mutable: a_mut,
+                inner: a_inner,
+                ..
+            },
+            Ty::Ref {
+                mutable: b_mut,
+                inner: b_inner,
+                ..
+            },
+        ) => {
+            a_mut == b_mut
+                && unify_impl_patterns(a_inner, b_inner, subst, consts, aliases, depth + 1)
+        }
+        (
+            Ty::Fn {
+                params: a_params,
+                ret: a_ret,
+                ..
+            },
+            Ty::Fn {
+                params: b_params,
+                ret: b_ret,
+                ..
+            },
+        )
+        | (
+            Ty::Closure {
+                params: a_params,
+                ret: a_ret,
+            },
+            Ty::Closure {
+                params: b_params,
+                ret: b_ret,
+            },
+        ) if a_params.len() == b_params.len() => {
+            a_params
+                .iter()
+                .zip(b_params)
+                .all(|(a, b)| unify_impl_patterns(a, b, subst, consts, aliases, depth + 1))
+                && unify_impl_patterns(a_ret, b_ret, subst, consts, aliases, depth + 1)
+        }
+        _ => left == right,
     }
 }
 

@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 53 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 54 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 54 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 55 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -75,6 +75,14 @@ and keeps a rooted `Gc<i64>` alive across relocation to confirm handle stability
 and allocation-balance cleanup. The same executable is also run with
 `SAQ_GC_MARKERS=1` to validate the single-marker fallback.
 
+Trait coherence coverage (`trait_coherence.saq` and the build integration
+`cross_module_trait_coherence_and_specialization`) selects a three-level
+specialization chain (`Pair<A,B>` -> `Pair<T,T>` -> `Pair<i64,i64>`) from a
+consumer module and checks deterministic maximal-impl selection without relying
+on declaration order. Negative cases cover equivalent blanket impls and
+incomparable `Pair<T,i64>` / `Pair<U,U>` overlaps, both reporting `S057`
+across the whole program.
+
 Erased generic root-map coverage (`erased_generic_root_maps_keep_gc_values_alive`)
 builds a cross-module `identity_after_collect<T>` and
 `consume_after_collect<T>`. It passes a `Gc<i64>` and a `Holder { handle:
@@ -86,7 +94,7 @@ baseline and `gc_live() == 0`.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 87 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 89 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -97,7 +105,7 @@ baseline and `gc_live() == 0`.
   type-argument lifetime-bound failures (`B015`), duplicate higher-ranked
   binders (`S053`), malformed higher-ranked types (`P025`), unknown trait-bound
   lifetimes (`S054`), trait lifetime-argument arity (`S055`), ambiguous
-  specialized impls (`T094`), invalid trait-object downcasts (`T065`), malformed
+  equivalent/incomparable impl overlaps (`S057`), invalid trait-object downcasts (`T065`), malformed
   `Rc<T>` arity (`S056`), smart-pointer intrinsic mismatches (`T128`), and
   use-after-move of `Rc<T>` (`B001`);
 - non-exhaustive match;
@@ -212,10 +220,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (53 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
-| build | 3 unit + 17 integration |
+| driver | native conformance (54 programs + @test file, via `saq test`) + errors (89 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
+| build | 3 unit + 18 integration |
 | server | 12 integration |
-| **Total test functions** | 109 Rust test functions (108 passed, 1 native-conformance runner ignored) + 54 native conformance programs + 87 diagnostic cases + fuzz |
+| **Total test functions** | 110 Rust test functions (109 passed, 1 native-conformance runner ignored) + 55 native conformance programs + 89 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

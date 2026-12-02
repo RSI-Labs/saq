@@ -68,9 +68,9 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- General specialization coherence/negative reasoning, non-contiguous trait-set
-  upcasting, higher-kinded/associated-type trait parameters, and whole-program
-  loan/lifetime propagation across external crate boundaries.
+- Non-contiguous trait-set upcasting, higher-kinded/associated-type trait
+  parameters, and whole-program loan/lifetime propagation across external crate
+  boundaries.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

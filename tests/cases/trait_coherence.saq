@@ -1,0 +1,55 @@
+// expect: 3
+// expect: 2
+// expect: 1
+// expect: 4
+// expect: 5
+module test.trait_coherence;
+
+trait Pick {
+    fn pick(self: &Self) -> i64;
+}
+
+struct Pair<A, B> { left: A; right: B; }
+
+impl<A, B> Pick for Pair<A, B> {
+    fn pick(self: &Pair<A, B>) -> i64 effect pure { return 1; }
+}
+
+impl<T> Pick for Pair<T, T> {
+    fn pick(self: &Pair<T, T>) -> i64 effect pure { return 2; }
+}
+
+impl Pick for Pair<i64, i64> {
+    fn pick(self: &Pair<i64, i64>) -> i64 effect pure { return 3; }
+}
+
+trait Exact {
+    fn exact(self: &Self) -> i64;
+}
+
+impl Exact for Pair<i64, bool> {
+    fn exact(self: &Pair<i64, bool>) -> i64 effect pure { return 4; }
+}
+
+impl Exact for Pair<bool, i64> {
+    fn exact(self: &Pair<bool, i64>) -> i64 effect pure { return 5; }
+}
+
+fn main() -> i64 {
+    let concrete = Pair { left: 1i64, right: 2i64 };
+    print(concrete.pick());
+    print("\n");
+    let paired = Pair { left: true, right: false };
+    print(paired.pick());
+    print("\n");
+    let blanket = Pair { left: 1i64, right: true };
+    print(blanket.pick());
+    print("\n");
+    let exact_left = Pair { left: 1i64, right: true };
+    print(exact_left.exact());
+    print("\n");
+    let exact_right = Pair { left: true, right: 1i64 };
+    print(exact_right.exact());
+    print("\n");
+    return 0;
+}

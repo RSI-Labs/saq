@@ -578,6 +578,7 @@ impl ProgramContext {
         for (index, (decl, module)) in impls.iter().zip(&impl_modules).enumerate() {
             self.build_impl(index, module, decl);
         }
+        self.check_impl_coherence();
 
         let implementations = self.hir.impls.clone();
         for implementation in &implementations {
@@ -747,6 +748,74 @@ impl ProgramContext {
                 .and_then(|module| module.path.clone()),
         };
         self.hir.functions.insert(id.to_string(), function);
+    }
+
+    fn check_impl_coherence(&mut self) {
+        let implementations = self.hir.impls.clone();
+        for (index, left) in implementations.iter().enumerate() {
+            let Some(left_trait) = left.trait_id.as_deref() else {
+                continue;
+            };
+            for right in implementations.iter().skip(index + 1) {
+                if right.trait_id.as_deref() != Some(left_trait) {
+                    continue;
+                }
+                // Exact duplicates are already reported as S038 during build.
+                if left.self_ty == right.self_ty {
+                    continue;
+                }
+                if !impl_patterns_overlap(&left.self_ty, &right.self_ty) {
+                    continue;
+                }
+                let left_more = impl_more_specific(&left.self_ty, &right.self_ty);
+                let right_more = impl_more_specific(&right.self_ty, &left.self_ty);
+                if left_more && right_more {
+                    let trait_name = self
+                        .hir
+                        .traits
+                        .get(left_trait)
+                        .map(|definition| definition.name.clone())
+                        .unwrap_or_else(|| left_trait.to_string());
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "S057",
+                            format!(
+                                "equivalent implementations of trait `{trait_name}` for `{}` and `{}`",
+                                left.self_ty, right.self_ty
+                            ),
+                        )
+                        .at(right.span)
+                        .note_line(format!(
+                            "first implementation is in module `{}`",
+                            left.module
+                        ))
+                        .help("rename or remove one implementation; type parameters are alpha-equivalent"),
+                    );
+                } else if !left_more && !right_more {
+                    let trait_name = self
+                        .hir
+                        .traits
+                        .get(left_trait)
+                        .map(|definition| definition.name.clone())
+                        .unwrap_or_else(|| left_trait.to_string());
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "S057",
+                            format!(
+                                "overlapping implementations of trait `{trait_name}` for `{}` and `{}` have no unique specialization",
+                                left.self_ty, right.self_ty
+                            ),
+                        )
+                        .at(right.span)
+                        .note_line(format!(
+                            "first implementation is in module `{}`",
+                            left.module
+                        ))
+                        .help("make one self type strictly more specific, or make the impls disjoint"),
+                    );
+                }
+            }
+        }
     }
 
     fn build_impl(&mut self, index: usize, module: &str, decl: &ImplDecl) {
