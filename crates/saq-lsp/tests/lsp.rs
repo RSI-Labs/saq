@@ -319,7 +319,8 @@ fn definition_over_json_rpc_framing() {
     let messages = [
         json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri(&main_path),"text":main}}}),
         json!({"jsonrpc":"2.0","id":9,"method":"textDocument/definition","params":{"textDocument":{"uri":uri(&main_path)},"position":{"line":line,"character":character}}}),
-        json!({"jsonrpc":"2.0","id":10,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","id":10,"method":"textDocument/rename","params":{"textDocument":{"uri":uri(&main_path)},"position":{"line":line,"character":character},"newName":"renamed"}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"shutdown"}),
         json!({"jsonrpc":"2.0","method":"exit"}),
     ];
     let mut input = Vec::new();
@@ -334,4 +335,86 @@ fn definition_over_json_rpc_framing() {
     let text = String::from_utf8(output).unwrap();
     assert!(text.contains("lib.saq"), "{text}");
     assert!(text.contains("\"id\":9"), "{text}");
+    assert!(text.contains("\"newText\":\"renamed\""), "{text}");
+}
+
+#[test]
+fn rename_local_and_cross_module_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = r#"module lib.sym;
+export fn helper(value: i64) -> i64 effect pure {
+    return value;
+}
+"#;
+    let main = r#"module app.main;
+import lib.sym;
+fn local_helper(value: i64) -> i64 effect pure {
+    return value + 1;
+}
+export fn main() -> i64 {
+    let a = lib.sym.helper(7i64);
+    let b = local_helper(1i64);
+    return a + b;
+}
+"#;
+    write_project(root, lib, main);
+    let main_path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let lib_path = std::fs::canonicalize(root.join("src/lib.saq")).unwrap();
+    let mut server = LspServer::new(root);
+    server.handle(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri(&main_path), "text": main}}
+    }));
+
+    let (helper_line, helper_character) = position_of(main, "helper(7i64)");
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": helper_line, "character": helper_character},
+            "newName": "renamed_helper"
+        }
+    }));
+    let changes = response[0]["result"]["changes"].as_object().unwrap();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    for path in [&main_path, &lib_path] {
+        let edits = changes[&uri(path)].as_array().unwrap();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0]["newText"], "renamed_helper");
+    }
+    assert_eq!(
+        changes[&uri(&lib_path)][0]["range"]["start"],
+        json!({"line": 1, "character": position_of(lib, "helper(value").1})
+    );
+
+    let (local_line, local_character) = position_of(main, "local_helper(1i64)");
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": local_line, "character": local_character},
+            "newName": "renamed_local"
+        }
+    }));
+    let changes = response[0]["result"]["changes"].as_object().unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[&uri(&main_path)].as_array().unwrap().len(), 2);
+
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": helper_line, "character": helper_character},
+            "newName": "fn"
+        }
+    }));
+    assert_eq!(response[0]["error"]["code"], -32602, "{response:?}");
 }

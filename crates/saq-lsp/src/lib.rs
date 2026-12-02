@@ -39,6 +39,7 @@ impl LspServer {
                         "textDocumentSync": 1,
                         "definitionProvider": true,
                         "hoverProvider": true,
+                        "renameProvider": true,
                         "completionProvider": {"triggerCharacters": [".", ":" ]}
                     }
                 }
@@ -113,6 +114,35 @@ impl LspServer {
                     })
                     .unwrap_or(Value::Null);
                 vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
+            }
+            "textDocument/rename" => {
+                if let Some(new_name) = message
+                    .pointer("/params/newName")
+                    .and_then(Value::as_str)
+                    .filter(|new_name| is_valid_identifier(new_name))
+                {
+                    let result = self
+                        .rename_edits(message, new_name)
+                        .map(|changes| {
+                            let changes = changes
+                                .into_iter()
+                                .map(|(path, edits)| (path_to_uri(&path), Value::Array(edits)))
+                                .collect::<serde_json::Map<String, Value>>();
+                            json!({"changes": changes})
+                        })
+                        .unwrap_or(Value::Null);
+                    vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
+                } else {
+                    let new_name = message
+                        .pointer("/params/newName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32602, "message": format!("invalid identifier `{new_name}`")}
+                    })]
+                }
             }
             "textDocument/completion" => {
                 let items = self
@@ -277,10 +307,48 @@ impl LspServer {
             path: target.0.path.clone(),
             source: target.0.source.clone(),
             module: target.0.module.clone(),
+            name: target.1.name.clone(),
+            exported: target.1.exported,
             span: target.1.span,
             signature: target.1.signature.clone(),
             kind: target.1.kind.clone(),
         })
+    }
+
+    fn rename_edits(
+        &self,
+        message: &Value,
+        new_name: &str,
+    ) -> Option<BTreeMap<PathBuf, Vec<Value>>> {
+        let target = self.definition_target(message)?;
+        let old_name = target.name;
+        let mut changes: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
+        for source in self.symbol_sources() {
+            let affected = source.module == target.module
+                || (target.exported
+                    && source.imports.iter().any(|module| module == &target.module));
+            if !affected {
+                continue;
+            }
+            let mut edits = Vec::new();
+            for token in lex(&source.source).tokens {
+                if let TokenKind::Ident(name) = &token.kind {
+                    if name == &old_name {
+                        edits.push(json!({
+                            "range": {
+                                "start": position(&source.source, token.span.start),
+                                "end": position(&source.source, token.span.end)
+                            },
+                            "newText": new_name
+                        }));
+                    }
+                }
+            }
+            if !edits.is_empty() {
+                changes.insert(source.path, edits);
+            }
+        }
+        (!changes.is_empty()).then_some(changes)
     }
 
     fn symbol_sources(&self) -> Vec<SourceSymbols> {
@@ -448,6 +516,8 @@ struct SymbolTarget {
     path: PathBuf,
     source: String,
     module: String,
+    name: String,
+    exported: bool,
     span: saq_common::Span,
     signature: String,
     kind: String,
@@ -591,6 +661,14 @@ fn offset_from_position(source: &str, line: usize, character: usize) -> usize {
         offset += current.len();
     }
     source.len()
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let output = lex(name);
+    output.errors.is_empty()
+        && output.tokens.len() == 2
+        && matches!(&output.tokens[0].kind, TokenKind::Ident(ident) if ident == name)
+        && matches!(output.tokens[1].kind, TokenKind::Eof)
 }
 
 fn normalize_signature(signature: &str) -> String {
