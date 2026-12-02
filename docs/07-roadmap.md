@@ -71,13 +71,16 @@ policy, not the local resolution/download/vendor path.
 - Relational step invariants coupling multiple updated locals (difference
   bounds/symbolic offsets) beyond per-local constant bounds.
 - Richer formatter options and LSP document symbols.
+- Public hosted registry operations, root-signed global key rotation/revocation
+  and key transparency beyond pinned multi-region key rings.
 - Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
   runtime port, x86-64 MSVC ABI lowering and Zig/MinGW PE cross-link are
   implemented and tested).
 - Full SMT/theorem-prover contract verification beyond the built-in static
   abstract interpreter (nonlinear arithmetic, quantified invariants, heap
   predicates).
-- Cross-compiler-version binary sharing outside the stable interface boundary.
+- Cross-version sharing beyond the stable interface/ABI boundary (e.g. generic
+  layout or async-state-machine changes) and key rotation/revocation policy.
 
 ## Roadmap
 

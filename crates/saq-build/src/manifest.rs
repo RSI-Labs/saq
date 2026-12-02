@@ -42,6 +42,10 @@ pub struct RegistrySettings {
     /// carry a valid detached signature.
     #[serde(default)]
     pub public_key: Option<String>,
+    /// Additional trusted registry keys for multi-region key distribution.
+    /// Bundles carry a `key_id` in the index; only pinned keys are trusted.
+    #[serde(default)]
+    pub trusted_keys: Vec<RegistryKey>,
     /// Optional CA certificate PEM for HTTPS registries.
     #[serde(default)]
     pub ca_cert: Option<String>,
@@ -56,6 +60,12 @@ pub struct RegistrySettings {
     pub vendor: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistryKey {
+    pub id: String,
+    pub public_key: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BuildSettings {
     #[serde(default)]
@@ -68,6 +78,9 @@ pub struct BuildSettings {
     pub allowed_effects: Vec<String>,
     #[serde(default)]
     pub denied_effects: Vec<String>,
+    /// Opt in to cross-compiler-version object reuse for the stable ABI.
+    #[serde(default)]
+    pub shared_abi: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

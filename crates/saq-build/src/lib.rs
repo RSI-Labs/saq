@@ -442,6 +442,7 @@ impl Project {
             .unwrap_or_else(Target::host);
         options.allowed_effects = self.build.allowed_effects.clone();
         options.denied_effects = self.build.denied_effects.clone();
+        options.shared_abi = self.build.shared_abi;
         options
     }
 
@@ -881,6 +882,17 @@ impl Project {
                 })
             })
             .collect();
+        let mut required_capabilities = vec![
+            "native".to_string(),
+            "compile".to_string(),
+            format!("target:{}", options.target.triple),
+            format!("os:{}", options.target.os),
+            format!("arch:{}", options.target.arch),
+            format!("abi:{}", saq_common::ABI_VERSION),
+        ];
+        if !options.shared_abi {
+            required_capabilities.push(format!("compiler:{}", saq_common::compiler_version()));
+        }
         RemoteCompileAction {
             key: String::new(),
             module: module.to_string(),
@@ -891,14 +903,7 @@ impl Project {
             dependencies: dependencies.to_vec(),
             compiler_version: saq_common::compiler_version().into(),
             priority: 0,
-            required_capabilities: vec![
-                "native".into(),
-                "compile".into(),
-                format!("target:{}", options.target.triple),
-                format!("os:{}", options.target.os),
-                format!("arch:{}", options.target.arch),
-                format!("compiler:{}", saq_common::compiler_version()),
-            ],
+            required_capabilities,
             resource_cost: 1,
         }
     }
@@ -978,6 +983,14 @@ fn execute_remote_action(
     }
 }
 
+fn compiler_fingerprint(options: &CompileOptions) -> String {
+    if options.shared_abi {
+        format!("abi:{}", saq_common::ABI_VERSION)
+    } else {
+        saq_common::compiler_version().to_string()
+    }
+}
+
 fn module_action_key(
     module: &str,
     source_hash: &str,
@@ -987,7 +1000,7 @@ fn module_action_key(
 ) -> String {
     let mut parts = vec![
         "saq-module-v1".to_string(),
-        saq_common::compiler_version().to_string(),
+        compiler_fingerprint(options),
         module.to_string(),
         source_hash.to_string(),
         interface_hash.to_string(),
@@ -1117,6 +1130,21 @@ mod unit_tests {
         let a = module_action_key("m", "a", "i", &[], &options);
         let b = module_action_key("m", "b", "i", &[], &options);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn shared_abi_uses_stable_compiler_fingerprint() {
+        let mut options = CompileOptions::default();
+        options.shared_abi = true;
+        assert_eq!(
+            compiler_fingerprint(&options),
+            format!("abi:{}", saq_common::ABI_VERSION)
+        );
+        options.shared_abi = false;
+        assert_eq!(
+            compiler_fingerprint(&options),
+            saq_common::compiler_version()
+        );
     }
 
     #[test]

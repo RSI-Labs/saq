@@ -4754,3 +4754,157 @@ export fn main() -> i64 { return lib.math.answer(); }
     );
     handle.stop();
 }
+
+#[test]
+fn multi_region_registry_key_distribution_and_failover() {
+    let rng = SystemRandom::new();
+    let us_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let us_key = Ed25519KeyPair::from_pkcs8(us_pkcs8.as_ref()).unwrap();
+    let eu_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let eu_key = Ed25519KeyPair::from_pkcs8(eu_pkcs8.as_ref()).unwrap();
+    let us_public = hex_encode(us_key.public_key().as_ref());
+    let eu_public = hex_encode(eu_key.public_key().as_ref());
+
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_registry = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let registry_dir = tempfile::tempdir().unwrap();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let registry_addr = reserved.local_addr().unwrap().to_string();
+    drop(reserved);
+    let registry_url = format!("http://{registry_addr}");
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = registry_addr.clone();
+    config.root = registry_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config.registry_keys = vec![
+        saq_server::RegistryKeyConfig {
+            id: "us-2026".into(),
+            public_key: us_public.clone(),
+        },
+        saq_server::RegistryKeyConfig {
+            id: "eu-2026".into(),
+            public_key: eu_public.clone(),
+        },
+    ];
+    config.registry_regions = [
+        ("us".to_string(), vec![dead_registry.clone()]),
+        ("eu".to_string(), vec![registry_url.clone()]),
+    ]
+    .into_iter()
+    .collect();
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr.to_string();
+    let handle = server.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let discovery = registry_request(&addr, "GET", "/v1/discovery", None);
+    let discovery = String::from_utf8_lossy(&discovery);
+    assert!(discovery.contains("eu-2026"), "{discovery}");
+    assert!(discovery.contains("us"), "{discovery}");
+    let keys = registry_request(&addr, "GET", "/v1/keys", None);
+    let keys = String::from_utf8_lossy(&keys);
+    assert!(keys.contains("eu-2026"), "{keys}");
+    assert!(keys.contains(&eu_public), "{keys}");
+
+    for (version, key, key_id) in [("1.0.0", &eu_key, "eu-2026"), ("1.0.1", &us_key, "us-2026")] {
+        let bundle = PackageBundle {
+            name: "mathlib".into(),
+            version: version.into(),
+            files: [
+                (
+                    "saq.toml".to_string(),
+                    format!("[package]\nname = \"mathlib\"\nversion = \"{version}\"\n"),
+                ),
+                (
+                    "src/math.saq".to_string(),
+                    "module lib.math;\nexport fn answer() -> i64 effect pure { return 42; }\n"
+                        .to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let bytes = bundle.encode().unwrap();
+        let signature = hex_encode(key.sign(&bytes).as_ref());
+        saq_build::registry::publish_bundle_with_key(
+            &registry_url,
+            &bytes,
+            &signature,
+            key_id,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    write(
+        &root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[registry]
+url = "{dead_registry}"
+mirrors = ["{registry_url}"]
+trusted_keys = [{{ id = "eu-2026", public_key = "{eu_public}" }}]
+
+[dependencies]
+mathlib = {{ version = "=1.0.0" }}
+"#
+        ),
+    );
+    write(
+        &root.join("src/main.saq"),
+        "module app.main;\nimport lib.math;\nexport fn main() -> i64 { print(lib.math.answer()); print(\"\\n\"); return 0; }\n",
+    );
+    let mut project = Project::load(root).unwrap();
+    assert_eq!(project.resolved_packages.len(), 1);
+    assert_eq!(project.resolved_packages[0].key_id, "eu-2026");
+    let executable = root.join("app");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    let untrusted = tempfile::tempdir().unwrap();
+    let untrusted_root = untrusted.path();
+    write(
+        &untrusted_root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+entry = "src/main.saq"
+
+[registry]
+url = "{registry_url}"
+trusted_keys = [{{ id = "eu-2026", public_key = "{eu_public}" }}]
+
+[dependencies]
+mathlib = {{ version = "=1.0.1" }}
+"#
+        ),
+    );
+    write(
+        &untrusted_root.join("src/main.saq"),
+        "module app.main;\nimport lib.math;\nexport fn main() -> i64 { return lib.math.answer(); }\n",
+    );
+    let error = match Project::load(untrusted_root) {
+        Ok(_) => panic!("untrusted region key should be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B116" && diagnostic.message.contains("us-2026")),
+        "{error:?}"
+    );
+    handle.stop();
+}

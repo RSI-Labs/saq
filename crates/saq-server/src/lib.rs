@@ -50,6 +50,18 @@ pub struct ServerConfig {
     /// Mirrors advertised by `GET /v1/discovery`.
     #[serde(default)]
     pub registry_mirrors: Vec<String>,
+    /// Public keys associated with registry regions/key IDs.
+    #[serde(default)]
+    pub registry_keys: Vec<RegistryKeyConfig>,
+    /// Region name to ordered mirror URLs.
+    #[serde(default)]
+    pub registry_regions: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryKeyConfig {
+    pub id: String,
+    pub public_key: String,
 }
 
 fn default_cache_size() -> u64 {
@@ -88,6 +100,8 @@ impl Default for ServerConfig {
             tls_key: None,
             auth_token: None,
             registry_mirrors: Vec::new(),
+            registry_keys: Vec::new(),
+            registry_regions: BTreeMap::new(),
         }
     }
 }
@@ -136,6 +150,8 @@ pub struct PackageVersion {
     pub checksum: String,
     #[serde(default)]
     pub signature: String,
+    #[serde(default)]
+    pub key_id: String,
     #[serde(default)]
     pub yanked: bool,
 }
@@ -371,6 +387,17 @@ impl Manager {
         bundle: &[u8],
         signature: &str,
     ) -> Result<PackageVersion, String> {
+        self.publish_package_with_key(name, version, bundle, signature, "")
+    }
+
+    pub fn publish_package_with_key(
+        &mut self,
+        name: &str,
+        version: &str,
+        bundle: &[u8],
+        signature: &str,
+        key_id: &str,
+    ) -> Result<PackageVersion, String> {
         let name =
             safe_package_component(name).ok_or_else(|| "invalid package name".to_string())?;
         let version =
@@ -401,6 +428,7 @@ impl Manager {
             version: version.to_string(),
             checksum: hash_bytes(bundle),
             signature: signature.to_string(),
+            key_id: key_id.to_string(),
             yanked: false,
         };
         let metadata = serde_json::to_vec_pretty(&package).map_err(|error| error.to_string())?;
@@ -1442,7 +1470,19 @@ fn route(
                 "version": "0.1.0",
                 "registry": state.state.config.bind,
                 "mirrors": state.state.config.registry_mirrors,
+                "regions": state.state.config.registry_regions,
+                "keys": state.state.config.registry_keys,
                 "ttl_seconds": 30,
+            }),
+        );
+    }
+    if method == "GET" && path == "/v1/keys" {
+        return Response::Json(
+            200,
+            serde_json::json!({
+                "service": "saq-registry",
+                "regions": state.state.config.registry_regions,
+                "keys": state.state.config.registry_keys,
             }),
         );
     }
@@ -1465,7 +1505,17 @@ fn route(
             .get("signature")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        return match state.publish_package(name, version, bundle.as_bytes(), signature) {
+        let key_id = value
+            .get("key_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        return match state.publish_package_with_key(
+            name,
+            version,
+            bundle.as_bytes(),
+            signature,
+            key_id,
+        ) {
             Ok(package) => Response::Json(200, serde_json::json!({"package": package})),
             Err(error) => Response::Json(400, serde_json::json!({"error": error})),
         };

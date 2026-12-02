@@ -1414,7 +1414,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 19,
+            abi_version: saq_common::ABI_VERSION,
         }
     }
 
@@ -1625,9 +1625,15 @@ impl ModuleInterface {
     }
 
     pub fn hash(&self) -> String {
-        let mut map = BTreeMap::new();
-        map.insert("interface", self.to_json());
-        saq_common::hash_bytes(self.to_json().as_bytes())
+        // The compiler version is diagnostic metadata, not part of the stable
+        // ABI hash. Excluding it lets ABI-compatible interfaces and objects be
+        // reused across compiler releases (`shared_abi`).
+        let mut value = serde_json::to_value(self).expect("interface serialization");
+        if let serde_json::Value::Object(map) = &mut value {
+            map.remove("compiler_version");
+        }
+        let canonical = serde_json::to_vec(&value).expect("interface serialization");
+        saq_common::hash_bytes(&canonical)
     }
 }
 

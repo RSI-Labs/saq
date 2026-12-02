@@ -359,7 +359,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 188 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 191 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -388,13 +388,13 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 24 lifetime-interface cross-module tests + 3 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
-| build | 3 unit + 47 integration |
+| build | 3 unit + 48 integration + 1 cross-version integration |
 | server | 12 integration |
 | fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
 | lsp | 7 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 4 (fmt, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 189 Rust test functions (188 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 192 Rust test functions (191 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
@@ -414,6 +414,16 @@ feeds the generated IR to `clang -target x86_64-pc-windows-msvc -c` to verify
 COFF object emission, and cross-links a PE executable with the `_WIN32` runtime
 via Zig/MinGW. `scripts/windows-cross-check.sh` is the repeatable CI path; the
 native process-exit intrinsic is verified by `runtime_exit.rs`.
+
+Registry distribution coverage (`multi_region_registry_key_distribution_and_failover`)
+starts a regional registry with `registry_keys`/`registry_regions`, checks
+`GET /v1/discovery` and `GET /v1/keys`, publishes packages signed by different
+region keys, verifies the client selects the trusted `key_id`, and fails with
+`B116` when a package is signed by an untrusted region key. The existing
+discovery/health/TLS tests continue to cover mirror failover. Cross-version
+coverage (`cross_version.rs`) pins the stable ABI, executes a remote action
+tagged with an older compiler version when `shared_abi` is enabled, and verifies
+that the same action is rejected without the opt-in.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

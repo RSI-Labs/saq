@@ -70,6 +70,7 @@ pub struct ResolvedPackage {
     pub source: String,
     pub checksum: String,
     pub signature: String,
+    pub key_id: String,
     pub root: PathBuf,
     pub manifest: Manifest,
 }
@@ -95,6 +96,8 @@ pub struct LockPackage {
     #[serde(default)]
     pub signature: String,
     #[serde(default)]
+    pub key_id: String,
+    #[serde(default)]
     pub requirements: Vec<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
@@ -115,6 +118,8 @@ struct IndexVersion {
     #[serde(default)]
     signature: String,
     #[serde(default)]
+    key_id: String,
+    #[serde(default)]
     yanked: bool,
 }
 
@@ -133,6 +138,7 @@ struct Candidate {
     version: Version,
     checksum: String,
     signature: String,
+    key_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +161,8 @@ struct PackageMarker {
     name: String,
     version: String,
     checksum: String,
+    #[serde(default)]
+    key_id: String,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +192,9 @@ struct RegistryTransport {
     mirrors: Vec<String>,
     ca_cert: Option<PathBuf>,
     token: Option<String>,
+    trusted_keys: BTreeMap<String, String>,
+    discovered_keys: RefCell<BTreeMap<String, String>>,
+    regions: RefCell<Vec<String>>,
     health: RefCell<BTreeMap<String, SourceHealth>>,
     discovered: RefCell<BTreeMap<String, DiscoveryCache>>,
 }
@@ -223,6 +234,30 @@ impl RegistryTransport {
                 })
             })
             .filter(|token| !token.is_empty());
+        let mut trusted_keys = BTreeMap::new();
+        for key in &manifest.registry.trusted_keys {
+            if key.id.trim().is_empty() || key.public_key.trim().is_empty() {
+                return Err("registry trusted key requires non-empty id and public_key".into());
+            }
+            if let Some(existing) = trusted_keys.insert(key.id.clone(), key.public_key.clone()) {
+                if existing != key.public_key {
+                    return Err(format!(
+                        "registry trusted key id `{}` is configured with conflicting keys",
+                        key.id
+                    ));
+                }
+            }
+        }
+        if let Some(public_key) = manifest
+            .registry
+            .public_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        {
+            trusted_keys
+                .entry("default".to_string())
+                .or_insert_with(|| public_key.to_string());
+        }
         let mut mirrors = manifest
             .registry
             .mirrors
@@ -235,6 +270,9 @@ impl RegistryTransport {
             mirrors,
             ca_cert,
             token,
+            trusted_keys,
+            discovered_keys: RefCell::new(BTreeMap::new()),
+            regions: RefCell::new(Vec::new()),
             health: RefCell::new(BTreeMap::new()),
             discovered: RefCell::new(BTreeMap::new()),
         })
@@ -297,6 +335,27 @@ impl RegistryTransport {
                                 discovered.push(mirror);
                             }
                         }
+                        for key in document.keys {
+                            if !key.id.is_empty() && !key.public_key.is_empty() {
+                                self.discovered_keys
+                                    .borrow_mut()
+                                    .insert(key.id, key.public_key);
+                            }
+                        }
+                        let mut regions = self.regions.borrow_mut();
+                        for mirrors in document.regions.values() {
+                            for mirror in mirrors {
+                                let mirror = mirror.trim_end_matches('/').to_string();
+                                if !mirror.is_empty()
+                                    && (mirror.starts_with("http://")
+                                        || mirror.starts_with("https://")
+                                        || !mirror.contains("://"))
+                                    && !regions.contains(&mirror)
+                                {
+                                    regions.push(mirror);
+                                }
+                            }
+                        }
                     }
                     break;
                 }
@@ -331,6 +390,11 @@ impl RegistryTransport {
                 }
             }
         }
+        for mirror in self.regions.borrow().iter() {
+            if !sources.contains(mirror) {
+                sources.push(mirror.clone());
+            }
+        }
         let health = self.health.borrow();
         let now = Instant::now();
         sources.sort_by_key(|source| {
@@ -353,8 +417,18 @@ impl RegistryTransport {
 struct DiscoveryDocument {
     #[serde(default)]
     mirrors: Vec<String>,
+    #[serde(default)]
+    regions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    keys: Vec<DiscoveryKey>,
     #[serde(default = "default_discovery_ttl")]
     ttl_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoveryKey {
+    id: String,
+    public_key: String,
 }
 
 fn default_discovery_ttl() -> u64 {
@@ -504,6 +578,7 @@ fn build_lockfile(packages: &[ResolvedPackage]) -> Lockfile {
                 source: package.source.clone(),
                 checksum: package.checksum.clone(),
                 signature: package.signature.clone(),
+                key_id: package.key_id.clone(),
                 requirements,
                 dependencies,
             }
@@ -862,6 +937,7 @@ fn choose_package(
                 version,
                 checksum: entry.checksum,
                 signature: entry.signature,
+                key_id: entry.key_id,
             });
         }
         candidates.sort_by(|a, b| a.version.cmp(&b.version));
@@ -909,6 +985,7 @@ fn choose_package(
         source,
         &selected.checksum,
         &selected.signature,
+        &selected.key_id,
         public_key,
         transport,
     )
@@ -923,20 +1000,21 @@ fn materialize_package(
     source: &str,
     checksum: &str,
     signature: &str,
+    key_id: &str,
     public_key: Option<&str>,
     transport: &RegistryTransport,
 ) -> Result<(ResolvedPackage, bool, bool), String> {
     let directory_name = format!("{name}-{version}");
     let vendor = paths.vendor_dir.join(&directory_name);
-    if let Some(package) =
-        materialized_package(&vendor, name, version, checksum, signature, source, false)?
-    {
+    if let Some(package) = materialized_package(
+        &vendor, name, version, checksum, signature, key_id, source, false,
+    )? {
         return Ok((package, false, true));
     }
     let cached = paths.packages_dir.join(&directory_name);
-    if let Some(package) =
-        materialized_package(&cached, name, version, checksum, signature, source, true)?
-    {
+    if let Some(package) = materialized_package(
+        &cached, name, version, checksum, signature, key_id, source, true,
+    )? {
         return Ok((package, false, true));
     }
 
@@ -964,7 +1042,7 @@ fn materialize_package(
             "bundle checksum mismatch for `{name}` {version}: expected {checksum}, got {actual}"
         ));
     }
-    verify_signature(&bytes, signature, public_key)?;
+    verify_signature(&bytes, signature, key_id, public_key, transport)?;
     let bundle = PackageBundle::decode(&bytes)?;
     if bundle.name != name || bundle.version != version {
         return Err(format!(
@@ -972,7 +1050,14 @@ fn materialize_package(
             bundle.name, bundle.version
         ));
     }
-    let package = write_bundle(&paths.packages_dir, &bundle, checksum, signature, source)?;
+    let package = write_bundle(
+        &paths.packages_dir,
+        &bundle,
+        checksum,
+        signature,
+        key_id,
+        source,
+    )?;
     Ok((package, downloaded, false))
 }
 
@@ -982,6 +1067,7 @@ fn materialized_package(
     version: &str,
     checksum: &str,
     signature: &str,
+    key_id: &str,
     source: &str,
     require_marker: bool,
 ) -> Result<Option<ResolvedPackage>, String> {
@@ -994,7 +1080,11 @@ fn materialized_package(
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .ok_or_else(|| format!("invalid package marker {}", marker_path.display()))?;
-        if marker.name != name || marker.version != version || marker.checksum != checksum {
+        if marker.name != name
+            || marker.version != version
+            || marker.checksum != checksum
+            || (!key_id.is_empty() && !marker.key_id.is_empty() && marker.key_id != key_id)
+        {
             return Ok(None);
         }
     } else if require_marker {
@@ -1011,6 +1101,7 @@ fn materialized_package(
         source: source.to_string(),
         checksum: checksum.to_string(),
         signature: signature.to_string(),
+        key_id: key_id.to_string(),
         root: directory.to_path_buf(),
         manifest,
     }))
@@ -1021,6 +1112,7 @@ fn write_bundle(
     bundle: &PackageBundle,
     checksum: &str,
     signature: &str,
+    key_id: &str,
     source: &str,
 ) -> Result<ResolvedPackage, String> {
     let manifest_text = bundle
@@ -1048,6 +1140,7 @@ fn write_bundle(
         name: bundle.name.clone(),
         version: bundle.version.clone(),
         checksum: checksum.to_string(),
+        key_id: key_id.to_string(),
     };
     let marker_text = serde_json::to_vec_pretty(&marker).map_err(|error| error.to_string())?;
     fs::write(directory.join(".saq-package.json"), marker_text)
@@ -1058,6 +1151,7 @@ fn write_bundle(
         source: source.to_string(),
         checksum: checksum.to_string(),
         signature: signature.to_string(),
+        key_id: key_id.to_string(),
         root: directory,
         manifest,
     })
@@ -1078,19 +1172,63 @@ fn safe_relative_path(path: &str) -> Result<PathBuf, String> {
     Ok(candidate.to_path_buf())
 }
 
-fn verify_signature(bytes: &[u8], signature: &str, public_key: Option<&str>) -> Result<(), String> {
-    let Some(public_key) = public_key.filter(|key| !key.is_empty()) else {
-        return Ok(());
-    };
+fn verify_signature(
+    bytes: &[u8],
+    signature: &str,
+    key_id: &str,
+    public_key: Option<&str>,
+    transport: &RegistryTransport,
+) -> Result<(), String> {
     if signature.is_empty() {
-        return Err("registry bundle has no signature but a public key is configured".into());
+        if public_key.is_some() || !transport.trusted_keys.is_empty() {
+            return Err("registry bundle has no signature but a trusted key is configured".into());
+        }
+        return Ok(());
     }
-    let key =
-        hex_decode(public_key).map_err(|error| format!("invalid registry public key: {error}"))?;
     let signature = hex_decode(signature).map_err(|error| format!("invalid signature: {error}"))?;
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(bytes, &signature)
-        .map_err(|_| "registry bundle signature verification failed".to_string())
+    let mut candidates = Vec::new();
+    if !key_id.is_empty() {
+        if let Some(key) = transport.trusted_keys.get(key_id) {
+            candidates.push(key.clone());
+        }
+        if let Some(key) = transport.discovered_keys.borrow().get(key_id) {
+            if transport
+                .trusted_keys
+                .values()
+                .any(|trusted| trusted == key)
+            {
+                candidates.push(key.clone());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(key) = public_key.filter(|key| !key.is_empty()) {
+            candidates.push(key.to_string());
+        }
+        for key in transport.trusted_keys.values() {
+            if !candidates.contains(key) {
+                candidates.push(key.clone());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut last_error = "registry bundle signature verification failed".to_string();
+    for key in candidates {
+        let key =
+            hex_decode(&key).map_err(|error| format!("invalid registry public key: {error}"))?;
+        if UnparsedPublicKey::new(&ED25519, key)
+            .verify(bytes, &signature)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if !key_id.is_empty() {
+            last_error = format!("registry bundle signature does not match key `{key_id}`");
+        }
+    }
+    Err(last_error)
 }
 
 fn try_lock_reuse(
@@ -1164,6 +1302,7 @@ fn try_lock_reuse(
             &package.source,
             &package.checksum,
             &package.signature,
+            &package.key_id,
             public_key,
             transport,
         ) {
@@ -1454,13 +1593,24 @@ pub fn publish_package_dir(
     token: Option<String>,
     ca_cert: Option<PathBuf>,
 ) -> Result<PublishOutcome, String> {
+    publish_package_dir_with_key(directory, registry, key_file, "", token, ca_cert)
+}
+
+pub fn publish_package_dir_with_key(
+    directory: &Path,
+    registry: &str,
+    key_file: &Path,
+    key_id: &str,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> Result<PublishOutcome, String> {
     let bundle = bundle_from_directory(directory)?;
     let key_bytes = fs::read(key_file).map_err(|error| error.to_string())?;
     let key = Ed25519KeyPair::from_pkcs8(&key_bytes)
         .map_err(|error| format!("invalid PKCS#8 Ed25519 key: {error}"))?;
     let bytes = bundle.encode()?;
     let signature = hex_encode(key.sign(&bytes).as_ref());
-    publish_bundle(registry, &bytes, &signature, token, ca_cert)?;
+    publish_bundle_with_key(registry, &bytes, &signature, key_id, token, ca_cert)?;
     Ok(PublishOutcome {
         name: bundle.name,
         version: bundle.version,
@@ -1475,6 +1625,17 @@ pub fn publish_bundle(
     token: Option<String>,
     ca_cert: Option<PathBuf>,
 ) -> Result<(), String> {
+    publish_bundle_with_key(registry, bundle_bytes, signature, "", token, ca_cert)
+}
+
+pub fn publish_bundle_with_key(
+    registry: &str,
+    bundle_bytes: &[u8],
+    signature: &str,
+    key_id: &str,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> Result<(), String> {
     let bundle = PackageBundle::decode(bundle_bytes)?;
     let bundle_text =
         String::from_utf8(bundle_bytes.to_vec()).map_err(|error| error.to_string())?;
@@ -1483,12 +1644,16 @@ pub fn publish_bundle(
         "version": bundle.version,
         "bundle": bundle_text,
         "signature": signature,
+        "key_id": key_id,
     })
     .to_string();
     let transport = RegistryTransport {
         mirrors: Vec::new(),
         ca_cert,
         token,
+        trusted_keys: BTreeMap::new(),
+        discovered_keys: RefCell::new(BTreeMap::new()),
+        regions: RefCell::new(Vec::new()),
         health: RefCell::new(BTreeMap::new()),
         discovered: RefCell::new(BTreeMap::new()),
     };

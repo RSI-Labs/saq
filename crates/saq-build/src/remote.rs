@@ -41,6 +41,7 @@ impl WorkerOptions {
                 format!("os:{}", target.os),
                 format!("arch:{}", target.arch),
                 format!("compiler:{}", saq_common::compiler_version()),
+                format!("abi:{}", saq_common::ABI_VERSION),
             ],
             poll_interval: Duration::from_millis(50),
             max_actions: None,
@@ -54,7 +55,7 @@ impl WorkerOptions {
 
 /// Compile one remote action and return the object bytes.
 pub fn execute_action(action: &RemoteCompileAction, work_dir: &Path) -> Result<Vec<u8>, String> {
-    if action.compiler_version != saq_common::compiler_version() {
+    if action.compiler_version != saq_common::compiler_version() && !action.options.shared_abi {
         return Err(format!(
             "action was produced by compiler `{}`, worker has `{}`",
             action.compiler_version,

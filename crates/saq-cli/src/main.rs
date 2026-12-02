@@ -106,6 +106,9 @@ enum Command {
         registry: String,
         #[arg(long)]
         key: PathBuf,
+        /// Region key id recorded in the package index (for multi-region rings).
+        #[arg(long)]
+        key_id: Option<String>,
         #[arg(long, env = "SAQ_REGISTRY_TOKEN")]
         token: Option<String>,
         #[arg(long)]
@@ -371,10 +374,18 @@ fn main() {
             path,
             registry,
             key,
+            key_id,
             token,
             ca_cert,
         } => {
-            match saq_build::registry::publish_package_dir(&path, &registry, &key, token, ca_cert) {
+            match saq_build::registry::publish_package_dir_with_key(
+                &path,
+                &registry,
+                &key,
+                key_id.as_deref().unwrap_or(""),
+                token,
+                ca_cert,
+            ) {
                 Ok(outcome) => println!(
                     "published {} {} ({})",
                     outcome.name, outcome.version, outcome.checksum

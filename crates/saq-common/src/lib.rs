@@ -253,6 +253,11 @@ pub fn short_hash(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
+/// Stable module ABI version. Objects with the same interface hash and ABI
+/// version can be shared across compiler releases when cross-version sharing is
+/// explicitly enabled.
+pub const ABI_VERSION: u32 = 19;
+
 /// Compiler version string used in cache keys and ABI metadata.
 pub fn compiler_version() -> &'static str {
     option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0")
@@ -417,6 +422,10 @@ pub struct CompileOptions {
     /// Effect policy. Empty means every effect is allowed.
     pub allowed_effects: Vec<String>,
     pub denied_effects: Vec<String>,
+    /// When true, cache/remote keys use `ABI_VERSION` instead of the compiler
+    /// version, allowing ABI-compatible artifacts to be shared across releases.
+    #[serde(default)]
+    pub shared_abi: bool,
 }
 
 impl Default for CompileOptions {
@@ -430,6 +439,7 @@ impl Default for CompileOptions {
             module_roots: Vec::new(),
             allowed_effects: Vec::new(),
             denied_effects: Vec::new(),
+            shared_abi: false,
         }
     }
 }

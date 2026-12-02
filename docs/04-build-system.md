@@ -14,13 +14,18 @@ contracts = "runtime"        # runtime/static/off
 target = "arm64-apple-darwin" # optional; default host
 allowed_effects = []         # empty => all allowed
 denied_effects = []
+shared_abi = false           # opt in to cross-version object reuse (ABI_VERSION key)
 
 [registry]
 url = "https://127.0.0.1:7878"   # or SAQ_REGISTRY_URL
 mirrors = ["https://mirror:7878"] # ordered fallback index/download sources
 ca_cert = "ca.pem"                # private CA PEM for HTTPS (or SAQ_REGISTRY_CA)
 token_file = ".registry-token"    # bearer token file (or token_env)
-public_key = "..."                # optional Ed25519 public key (hex)
+public_key = "..."                # legacy single Ed25519 public key (hex)
+trusted_keys = [                  # multi-region pinned key ring
+  { id = "eu-2026", public_key = "..." },
+  { id = "us-2026", public_key = "..." },
+]
 vendor = "vendor"                 # optional, default vendor/
 
 [dependencies]
@@ -48,12 +53,18 @@ server, every request needs `Authorization: Bearer <token>`:
 
 - `GET /v1/packages/<name>` → `{name, versions:[{version, checksum, signature, yanked}]}`
 - `GET /v1/packages/<name>/<version>` → bundle bytes
-- `POST /v1/packages` → publish `{name, version, bundle, signature}`
+- `GET /v1/discovery` → mirrors, regions and region keys
+- `GET /v1/keys` → distributed `{regions, keys}`
+- `POST /v1/packages` → publish `{name, version, bundle, signature, key_id}`
 
 The client tries the configured `url` and each `mirrors` entry for both index
 and download requests. It also calls `/v1/discovery` on the primary or configured
-mirrors and merges advertised mirror URLs into the source set for the discovery
-TTL. Each source has in-process health state (failures, latency, cooldown):
+mirrors and merges advertised `mirrors` and named `regions` URLs into the source
+set for the discovery TTL. `GET /v1/keys` distributes `{id, public_key}` entries
+for regions; clients only trust keys pinned in `trusted_keys` (or the legacy
+`public_key`). Package indexes carry a `key_id`, and a bundle signed by an
+unpinned region key fails with `B116`. Each source has in-process health state
+(failures, latency, cooldown):
 failed endpoints are demoted, retried with exponential backoff/cooldown, and
 re-promoted after a success. Empty index responses from one mirror do not stop
 the search; the next source is queried. A mirror response is still checked against the
@@ -95,7 +106,7 @@ still matches and the package is available in the vendor tree, package cache or
 bundle cache, it avoids the index entirely. Missing/mismatched locks trigger a
 fresh semver resolution.
 
-`saq publish <dir> --registry <url> --key <pkcs8.der> [--token ...]
+`saq publish <dir> --registry <url> --key <pkcs8.der> [--key-id <region-key-id>] [--token ...]
 [--ca-cert ...]` builds a deterministic bundle from the package directory, signs
 it with an Ed25519 PKCS#8 key, and publishes over HTTPS/auth. `saq vendor` copies
 every resolved package to `vendor/<name>-<version>`.
@@ -168,7 +179,10 @@ Default global cache: `~/.saq/cache` (`SAQ_CACHE_DIR` overrides).
 ```
 
 `metadata.json` records module, source/interface/action hashes, object hash,
-optimization, target, contract mode and compiler version.
+optimization, target, contract mode and compiler version. With
+`shared_abi = true`, the compiler-version component is replaced by the stable
+module `ABI_VERSION`, so ABI-compatible objects can be reused across compiler
+releases; source/interface hashes and the remote interface check still apply.
 
 ## Compilation and reuse
 
@@ -271,8 +285,10 @@ HTTPS is enabled by setting `tls_cert`/`tls_key` in the server config. With
 `Authorization: Bearer <token>`. Clients use `--token`/`--ca-cert` (or
 `SAQ_SERVER_TOKEN`); the CA PEM is required for a private/self-signed test CA.
 
-A remote worker needs the same compiler version and a working `clang`; mismatched
-compiler versions, source hashes or interface hashes are rejected before upload.
+A remote worker needs a working `clang`. In strict mode it also needs the same
+compiler version; with `shared_abi = true`, an older-version action is accepted
+when its interface hash and ABI version match. Source hashes and interface
+hashes are always rechecked before upload.
 
 Security boundary: a worker runs the compiler and clang over source supplied by
 the submitting client. TLS protects transport and the bearer token gates the

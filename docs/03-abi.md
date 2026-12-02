@@ -40,8 +40,9 @@ machines, LLVM IR) never cross it.
 }
 ```
 
-The interface hash is `BLAKE3(canonical JSON)` and enters the action key of
-every dependent module.
+The interface hash is `BLAKE3(canonical JSON with compiler_version removed)` and
+enters the action key of every dependent module. It is therefore a stable ABI
+hash rather than a compiler-build fingerprint.
 
 ## Symbol naming
 
@@ -63,6 +64,10 @@ every dependent module.
   not enter the public ABI.
 - Private functions are still globally unique symbols because whole-program
   linking does not rely on source-level visibility.
+- `ABI_VERSION` (currently 19) is the cross-release contract. The default
+  action key includes the compiler version; `[build] shared_abi = true` switches
+  the key to `abi:<ABI_VERSION>` and lets remote workers accept older-version
+  actions when the interface hash matches.
 
 Symbols are deterministic for a given source/function ID and independent of
 optimization and target, so objects can be reused across build profiles.
@@ -256,8 +261,11 @@ need OS sandboxing; the interface is a contract, not a proof.
   body-inferred, path-, field-, constant-condition- and compound/non-boolean
   predicate-sensitive return sources, helper/trait/relational return predicates,
   associated type-constructor metadata, and lifetime contracts).
-- `compiler_version` records the producing compiler.
-- Action keys include compiler version and interface hash, so incompatible
-  artifacts are never mixed silently.
-- Cross-version linking is limited to the stable scalar/pointer boundary; the
-  full cross-version matrix is roadmap work.
+- `compiler_version` records the producing compiler but is excluded from the
+  stable interface hash.
+- Action keys include compiler version and interface hash by default, so
+  incompatible artifacts are never mixed silently. `[build] shared_abi = true`
+  replaces the compiler-version component with `abi:<ABI_VERSION>`.
+- Cross-version object/remote-action reuse is limited to matching interface
+  hashes and `ABI_VERSION`; broader layout/state-machine compatibility is
+  roadmap work.
