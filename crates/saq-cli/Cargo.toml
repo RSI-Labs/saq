@@ -14,6 +14,8 @@ saq-driver = { path = "../saq-driver" }
 saq-semantic = { path = "../saq-semantic" }
 saq-build = { path = "../saq-build" }
 saq-server = { path = "../saq-server" }
+saq-fmt = { path = "../saq-fmt" }
+saq-lsp = { path = "../saq-lsp" }
 clap.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "saq-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-lexer = { path = "../saq-lexer" }
+
+[dev-dependencies]
+saq-parser = { path = "../saq-parser" }

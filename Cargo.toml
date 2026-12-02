@@ -10,6 +10,8 @@ members = [
     "crates/saq-driver",
     "crates/saq-build",
     "crates/saq-server",
+    "crates/saq-fmt",
+    "crates/saq-lsp",
     "crates/saq-cli",
 ]
 

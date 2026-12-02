@@ -341,8 +341,8 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 100 passed, 0 failed, 1 ignored
-./target/debug/saq test .                    -> 33 passed, 0 failed
+cargo test --workspace -- --test-threads=1  -> 166 passed, 0 failed, 1 ignored
+./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
 
@@ -372,7 +372,17 @@ This verifies the full pipeline instead of stopping at IR generation.
 | driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 22 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
 | build | 3 unit + 45 integration |
 | server | 12 integration |
-| **Total test functions** | 159 Rust test functions (158 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
+| lsp | 3 (diagnostics, cross-module diagnostics, JSON-RPC framing) |
+| cli | 2 (fmt and lsp process tests) |
+| **Total test functions** | 167 Rust test functions (166 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+
+The formatter is token-based over `saq-lexer` spans and preserves doc comments.
+`saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
+parse round-trip and idempotence across every `tests/cases/*.saq` file.
+The LSP server supports full-document sync, diagnostics (including diagnostics
+from other project modules), and identifier/keyword completion; its tests drive
+the JSON-RPC framing through both the library and the `saq lsp` process.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -415,6 +415,8 @@ dependencies = [
  "saq-build",
  "saq-common",
  "saq-driver",
+ "saq-fmt",
+ "saq-lsp",
  "saq-semantic",
  "saq-server",
  "serde_json",
@@ -452,11 +454,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "saq-fmt"
+version = "0.1.0"
+dependencies = [
+ "saq-lexer",
+ "saq-parser",
+]
+
+[[package]]
 name = "saq-lexer"
 version = "0.1.0"
 dependencies = [
  "saq-common",
  "thiserror",
+]
+
+[[package]]
+name = "saq-lsp"
+version = "0.1.0"
+dependencies = [
+ "saq-build",
+ "saq-common",
+ "saq-driver",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

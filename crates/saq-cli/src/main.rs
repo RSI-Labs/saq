@@ -60,6 +60,18 @@ enum Command {
     Hir { file: PathBuf },
     /// Print stable module interface metadata (ABI view).
     Abi { file: PathBuf },
+    /// Format Saq source files in place (or check with --check).
+    Fmt {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Run an LSP diagnostics/completion server over stdin/stdout.
+    Lsp {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
     /// Run tests in tests/ and examples/.
     Test {
         #[arg(default_value = ".")]
@@ -128,6 +140,55 @@ fn options(opt: &str, contracts: &str) -> CompileOptions {
     options.contracts = ContractMode::parse(contracts).unwrap_or(ContractMode::Runtime);
     options.target = Target::host();
     options
+}
+
+fn format_path(path: &std::path::Path, check: bool) -> Result<(usize, usize), ()> {
+    fn collect(path: &std::path::Path, files: &mut Vec<PathBuf>) {
+        if path.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                collect(&entry.path(), files);
+            }
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("saq") {
+            files.push(path.to_path_buf());
+        }
+    }
+    let mut files = Vec::new();
+    collect(path, &mut files);
+    let mut changed = 0;
+    for file in &files {
+        let source = match std::fs::read_to_string(file) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("{}: {error}", file.display());
+                return Err(());
+            }
+        };
+        let formatted = match saq_fmt::format_source(&source) {
+            Ok(formatted) => formatted,
+            Err(errors) => {
+                for error in errors {
+                    eprintln!("{}: {error}", file.display());
+                }
+                return Err(());
+            }
+        };
+        if formatted == source {
+            continue;
+        }
+        changed += 1;
+        if check {
+            eprintln!("would reformat {}", file.display());
+        } else if let Err(error) = std::fs::write(file, formatted) {
+            eprintln!("{}: {error}", file.display());
+            return Err(());
+        }
+    }
+    Ok((changed, files.len()))
 }
 
 fn fail(diagnostics: &[saq_common::Diagnostic], units: &[SourceUnit]) -> ! {
@@ -463,6 +524,29 @@ fn main() {
                         &program, module, &inferred,
                     );
                 println!("{}", interface.to_json());
+            }
+        }
+        Command::Fmt { path, check } => match format_path(&path, check) {
+            Ok((changed, total)) => {
+                if check {
+                    if changed > 0 {
+                        eprintln!("{changed} of {total} file(s) need formatting");
+                        std::process::exit(1);
+                    }
+                    println!("{total} file(s) already formatted");
+                } else {
+                    println!("formatted {changed} of {total} file(s)");
+                }
+            }
+            Err(()) => std::process::exit(1),
+        },
+        Command::Lsp { root } => {
+            let mut server = saq_lsp::LspServer::new(root);
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            if let Err(error) = saq_lsp::serve(&mut server, stdin.lock(), &mut stdout) {
+                eprintln!("lsp: {error}");
+                std::process::exit(1);
             }
         }
         Command::Hir { file } => {
