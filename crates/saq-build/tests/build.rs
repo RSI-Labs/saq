@@ -1278,6 +1278,199 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_multihelper_and_break_loop_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "multihelper"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.multisym;
+export fn identity_flag(flag: bool) -> bool effect pure {
+    return flag;
+}
+export fn forward_flag(flag: bool) -> bool effect pure {
+    return identity_flag(flag);
+}
+export fn negate_flag(flag: bool) -> bool effect pure {
+    return !flag;
+}
+export fn forward_not(flag: bool) -> bool effect pure {
+    return negate_flag(flag);
+}
+export fn is_positive(count: i64) -> bool effect pure {
+    return count > 0;
+}
+export fn forward_positive(count: i64) -> bool effect pure {
+    return is_positive(count);
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.multisym;
+fn use_helper(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.multisym.forward_flag(flag) {
+        let selected = lib.multisym.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    if lib.multisym.forward_not(flag) {
+        let selected = lib.multisym.choose(flag, &mut first, &mut second);
+        *selected = 41;
+        first = 43;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_count_helper(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.multisym.forward_positive(count) {
+        let selected = lib.multisym.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_loop(flag: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 46;
+    first = 47;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn use_break(flag: bool, stop: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if stop {
+            break;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 48;
+    first = 49;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn use_continue(flag: bool, stop: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if stop {
+            continue;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 50;
+    first = 51;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_helper(true));
+    print("\n");
+    print(use_count_helper(1));
+    print("\n");
+    print(use_loop(true));
+    print("\n");
+    print(use_break(true, true));
+    print("\n");
+    print(use_continue(true, true));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("multihelper");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(
+        run(&executable),
+        "42\n40\n0\n45\n44\n0\n47\n46\n0\n49\n48\n0\n51\n50\n0\n"
+    );
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_multisym.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let function = |name: &str| {
+        interface["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|function| function["name"] == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("forward_flag")["return_predicate"],
+        serde_json::json!({"kind": "bool_param", "index": 0})
+    );
+    assert_eq!(
+        function("forward_not")["return_predicate"],
+        serde_json::json!({
+            "kind": "not",
+            "expr": {"kind": "bool_param", "index": 0}
+        })
+    );
+    assert_eq!(
+        function("forward_positive")["return_predicate"],
+        serde_json::json!({"kind": "compare", "index": 0, "op": "gt", "value": 0})
+    );
+}
+
+#[test]
 fn cross_module_helper_and_loop_predicate_reasoning() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

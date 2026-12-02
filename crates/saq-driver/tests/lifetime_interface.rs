@@ -1893,3 +1893,281 @@ fn main() -> i64 { return use_it(true); }
         result.diagnostics
     );
 }
+
+#[test]
+fn multihelper_and_break_continue_predicate_reasoning() {
+    let library = r#"module lib.multisym;
+export fn identity_flag(flag: bool) -> bool effect pure {
+    return flag;
+}
+export fn forward_flag(flag: bool) -> bool effect pure {
+    return identity_flag(flag);
+}
+export fn negate_flag(flag: bool) -> bool effect pure {
+    return !flag;
+}
+export fn forward_not(flag: bool) -> bool effect pure {
+    return negate_flag(flag);
+}
+export fn is_positive(count: i64) -> bool effect pure {
+    return count > 0;
+}
+export fn forward_positive(count: i64) -> bool effect pure {
+    return is_positive(count);
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.multisym;
+fn use_helper(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.multisym.forward_flag(flag) {
+        let selected = lib.multisym.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    if lib.multisym.forward_not(flag) {
+        let selected = lib.multisym.choose(flag, &mut first, &mut second);
+        *selected = 41;
+        first = 43;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_count_helper(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.multisym.forward_positive(count) {
+        let selected = lib.multisym.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_break(flag: bool, stop: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if stop {
+            break;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 48;
+    first = 49;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn use_continue(flag: bool, stop: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if stop {
+            continue;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 50;
+    first = 51;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_helper(true));
+    print("\n");
+    print(use_count_helper(1));
+    print("\n");
+    print(use_break(true, true));
+    print("\n");
+    print(use_continue(true, true));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.multisym").expect("library interface");
+    let forward_flag = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "forward_flag")
+        .expect("forward_flag interface");
+    assert_eq!(
+        forward_flag.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::BoolParam { index: 0 })
+    );
+    let forward_not = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "forward_not")
+        .expect("forward_not interface");
+    assert_eq!(
+        forward_not.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::Not {
+            expr: Box::new(saq_semantic::interface::PredicateSpec::BoolParam { index: 0 }),
+        })
+    );
+    let forward_positive = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "forward_positive")
+        .expect("forward_positive interface");
+    assert_eq!(
+        forward_positive.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::Compare {
+            index: 0,
+            op: "gt".to_string(),
+            value: 0,
+        })
+    );
+
+    let bad_helper = r#"module app.bad;
+import lib.multisym;
+fn use_it(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.multisym.forward_flag(flag) {
+        let selected = lib.multisym.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_helper),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "multi-level helper predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_break = r#"module app.bad;
+import lib.multisym;
+fn use_it(flag: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if flag {
+            break;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_break),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "break exit fact did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_continue = r#"module app.bad;
+import lib.multisym;
+fn use_it(flag: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+        if flag {
+            continue;
+        }
+    }
+    let selected = lib.multisym.choose(current, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_continue),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "continue exit fact did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}

@@ -110,9 +110,13 @@ union-find-style table with occurs check.
   summarizing their result as a predicate over parameters; call-site symbolic
   evaluation resolves helper calls (`identity_flag(flag)`,
   `is_positive(count)`) and applies the resulting facts to the caller's locals.
-  Loop bodies assume the loop condition true, and break-free loops add the
-  negated condition fact at the exit. Dynamic indices and assignments through
-  dereferences fall back to conservative root-origin unions.
+  Helper predicate summaries compose recursively through calls
+  (`forward_positive -> is_positive`). Loop bodies assume the loop condition
+  true. At loop exit, negated condition facts are intersected with every
+  `break` path snapshot; `continue` paths remain part of the loop back edge.
+  Assignments to bool/integer locals record constant facts for these
+  intersections. Dynamic indices and assignments through dereferences fall back
+  to conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

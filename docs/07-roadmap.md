@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Multi-level helper predicate composition and loop invariants across complex
-  break/continue control flow.
+- Loop invariants requiring fixed-point reasoning across multiple iterations,
+  and predicate summaries through trait/dynamic dispatch.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

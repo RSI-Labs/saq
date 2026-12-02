@@ -252,9 +252,14 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   Predicate facts flow through helper functions: `fn identity_flag(flag) -> bool
   { flag }` lets `if identity_flag(flag) { pick(flag, a, b) }` select `a`, and
   `fn is_positive(count) -> bool { count > 0 }` does the same for integer
-  predicates. Loop conditions contribute facts too: inside `while current { ... }`
-  the body knows `current == true`, and after a break-free loop the exit knows
-  the condition is false.
+  predicates. These summaries compose through multiple helpers
+  (`forward_flag -> identity_flag`, `forward_not -> negate_flag`,
+  `forward_positive -> is_positive`). Loop conditions contribute facts too:
+  inside `while current { ... }` the body knows `current == true`; at the exit,
+  the condition-false path is intersected with every `break` path, and
+  `continue` paths still lead to the condition check. A loop whose `break` paths
+  all establish `current = false` therefore proves `current == false` after the
+  loop.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }
