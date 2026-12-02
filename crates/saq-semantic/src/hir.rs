@@ -725,6 +725,9 @@ pub enum Intrinsic {
     GcCollectConcurrent,
     GcLive,
     GcMoves,
+    GcMarkers,
+    GcParallelCollections,
+    GcStress,
 }
 
 impl Intrinsic {
@@ -747,12 +750,15 @@ impl Intrinsic {
             | Intrinsic::RcClone
             | Intrinsic::GcNew
             | Intrinsic::GcCollect
-            | Intrinsic::GcCollectConcurrent => &["alloc"],
+            | Intrinsic::GcCollectConcurrent
+            | Intrinsic::GcStress => &["alloc"],
             Intrinsic::RcGet
             | Intrinsic::RcCount
             | Intrinsic::GcGet
             | Intrinsic::GcLive
-            | Intrinsic::GcMoves => &[],
+            | Intrinsic::GcMoves
+            | Intrinsic::GcMarkers
+            | Intrinsic::GcParallelCollections => &[],
         }
     }
 }

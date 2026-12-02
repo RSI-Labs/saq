@@ -226,6 +226,12 @@ impl<'a> Backend<'a> {
             ("saq_gc_live", "declare i64 @saq_gc_live()"),
             ("saq_gc_get", "declare ptr @saq_gc_get(ptr)"),
             ("saq_gc_moves", "declare i64 @saq_gc_moves()"),
+            ("saq_gc_markers", "declare i64 @saq_gc_markers()"),
+            (
+                "saq_gc_parallel_collections",
+                "declare i64 @saq_gc_parallel_collections()",
+            ),
+            ("saq_gc_stress", "declare i64 @saq_gc_stress(i64, i64)"),
             (
                 "saq_gc_collect_concurrent",
                 "declare i64 @saq_gc_collect_concurrent()",
@@ -5609,15 +5615,32 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             Intrinsic::GcCollect
             | Intrinsic::GcCollectConcurrent
             | Intrinsic::GcLive
-            | Intrinsic::GcMoves => {
+            | Intrinsic::GcMoves
+            | Intrinsic::GcMarkers
+            | Intrinsic::GcParallelCollections => {
                 let result = self.temp();
                 let function = match intrinsic {
                     Intrinsic::GcCollect => "saq_gc_collect",
                     Intrinsic::GcCollectConcurrent => "saq_gc_collect_concurrent",
                     Intrinsic::GcLive => "saq_gc_live",
+                    Intrinsic::GcMarkers => "saq_gc_markers",
+                    Intrinsic::GcParallelCollections => "saq_gc_parallel_collections",
                     _ => "saq_gc_moves",
                 };
                 self.emit(&format!("{result} = call i64 @{function}()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::GcStress => {
+                let threads = self.gen_expr(&args[0])?;
+                let iterations = self.gen_expr(&args[1])?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_gc_stress(i64 {}, i64 {})",
+                    threads.repr, iterations.repr
+                ));
                 Ok(Value {
                     repr: result,
                     ty: Ty::I64,

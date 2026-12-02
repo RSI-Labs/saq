@@ -3119,6 +3119,9 @@ impl<'a> FunctionChecker<'a> {
             "gc_collect_concurrent" => Intrinsic::GcCollectConcurrent,
             "gc_live" => Intrinsic::GcLive,
             "gc_moves" => Intrinsic::GcMoves,
+            "gc_markers" => Intrinsic::GcMarkers,
+            "gc_parallel_collections" => Intrinsic::GcParallelCollections,
+            "gc_stress" => Intrinsic::GcStress,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -3462,7 +3465,9 @@ impl<'a> FunctionChecker<'a> {
             Intrinsic::GcCollect
             | Intrinsic::GcCollectConcurrent
             | Intrinsic::GcLive
-            | Intrinsic::GcMoves => {
+            | Intrinsic::GcMoves
+            | Intrinsic::GcMarkers
+            | Intrinsic::GcParallelCollections => {
                 if !args.is_empty() {
                     self.error("T128", "GC intrinsic takes no arguments", span);
                 }
@@ -3470,6 +3475,26 @@ impl<'a> FunctionChecker<'a> {
                     HirExprKind::Call {
                         target: CallTarget::Intrinsic(intrinsic),
                         args: Vec::new(),
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::GcStress => {
+                if args.len() != 2 {
+                    self.error(
+                        "T128",
+                        "`gc_stress` takes thread and iteration counts",
+                        span,
+                    );
+                    return Some(HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                }
+                let threads = self.check_expr(&args[0], Some(&Ty::I64));
+                let iterations = self.check_expr(&args[1], Some(&Ty::I64));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::GcStress),
+                        args: vec![threads, iterations],
                     },
                     Ty::I64,
                     span,

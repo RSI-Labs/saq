@@ -1,0 +1,31 @@
+// expect: true
+// expect: true
+// expect: 42
+// expect: true
+// expect: true
+// expect: 0
+// expect: 0
+module test.gc_parallel;
+
+fn main() -> i64 {
+    let baseline = alloc_balance();
+    print(gc_markers() >= 1);
+    print("\n");
+    {
+        let stable: Gc<i64> = gc_new(42i64);
+        let moves_before = gc_moves();
+        print(gc_stress(4i64, 500i64) > 0);
+        print("\n");
+        print(*gc_get(&stable));
+        print("\n");
+        print(gc_moves() > moves_before);
+        print("\n");
+    }
+    print(gc_collect() >= 0);
+    print("\n");
+    print(gc_live());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

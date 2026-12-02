@@ -103,6 +103,9 @@ input/output boundary and can be cached independently.
    dictionary. `Rc<T>` uses a
    reference-counted header; `Gc<T>` uses stable handles plus a semispace
    moving/compacting collector with precise compiler-generated roots for stack
-   locals, aggregate fields and async-frame offsets. `gc_collect_concurrent`
-   runs the synchronized collector on a worker thread. Raw
+   locals, aggregate fields and async-frame offsets. Marking runs on parallel
+   marker threads while mutators allocate/update roots; a short stop-the-world
+   re-scan plus evacuation updates handles and moves live payloads.
+   `gc_collect_concurrent` runs the same collector from a worker thread and
+   `gc_stress` exercises concurrent mutator/collector execution. Raw
    `alloc<T>()/free(ptr)` and `*T` remain explicit unsafe APIs.

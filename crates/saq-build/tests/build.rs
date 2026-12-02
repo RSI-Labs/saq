@@ -52,6 +52,12 @@ export fn main() -> i64 {
     dir
 }
 
+fn run_with_env(path: &Path, key: &str, value: &str) -> String {
+    let output = Command::new(path).env(key, value).output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
 fn local_options(root: &Path) -> BuildOptions {
     let mut options = BuildOptions::for_project(root);
     options.cache_dir = root.join(".saq/cache");
@@ -359,6 +365,77 @@ export async fn main() -> i64 {
     assert!(
         !ir.contains("saq_task_spawn"),
         "stackful spawn leaked into IR"
+    );
+}
+
+#[test]
+fn parallel_gc_markers_and_concurrent_mutator_stress() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "parallelgc"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+export fn main() -> i64 {
+    print(gc_markers());
+    print("\n");
+    print(gc_parallel_collections() > 0);
+    print("\n");
+    {
+        let stable: Gc<i64> = gc_new(42i64);
+        let moves_before = gc_moves();
+        print(gc_stress(4i64, 500i64) > 0);
+        print("\n");
+        print(*gc_get(&stable));
+        print("\n");
+        print(gc_moves() > moves_before);
+        print("\n");
+        print(gc_parallel_collections() > 0);
+        print("\n");
+    }
+    print(gc_collect() >= 0);
+    print("\n");
+    print(gc_live());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("parallelgc");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(
+        run_with_env(&executable, "SAQ_GC_MARKERS", "4"),
+        "4\nfalse\ntrue\n42\ntrue\ntrue\ntrue\n0\n"
+    );
+    assert_eq!(
+        run_with_env(&executable, "SAQ_GC_MARKERS", "1"),
+        "1\nfalse\ntrue\n42\ntrue\nfalse\ntrue\n0\n"
+    );
+
+    let ir = result
+        .modules
+        .iter()
+        .find(|module| module.module == "app.main")
+        .map(|module| {
+            root.join(".saq")
+                .join("cache")
+                .join("modules")
+                .join(&module.action_key)
+                .join("module.ll")
+        })
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+        .unwrap_or_default();
+    assert!(
+        ir.contains("@saq_gc_stress") && ir.contains("@saq_gc_parallel_collections"),
+        "parallel GC entry points missing from generated IR:\n{ir}"
     );
 }
 

@@ -174,13 +174,20 @@ lifetimes that are not tied to a matching parameter (`B014`).
   payload itself lives in a semispace arena. Root slots, aggregate fields and
   frame maps hold handles, never raw payload addresses, so relocation is
   invisible to compiled code.
-- `gc_collect()` marks reachable handles from registered roots/frame maps, scans
-  payload words for nested handles, then copies live payloads into the other
-  semispace, updates every handle target, drops and frees unmarked handles, and
-  swaps arenas. `gc_moves()` reports relocation count.
-- All handle/root/arena operations are protected by a pthread mutex.
-  `gc_collect_concurrent()` runs the compacting pass on a collector thread and
-  joins it; mutator GC operations synchronize on the same lock.
+- `gc_collect()` snapshots roots and an immutable handle index under the GC
+  mutex, then releases it and runs a parallel marker. Marker threads share a
+  work queue, claim handles with an atomic mark bit, and scan payload words
+  through a pointer hash index. Mutators may run during marking; new handles are
+  marked live and queued.
+- After marker threads join, the collector takes the mutex again, rebuilds the
+  index (including allocations made during marking), re-scans every marked
+  object and current root/frame set to a fixed point, then copies live payloads
+  into the other semispace, updates handle targets, drops unmarked objects,
+  clears marks, and swaps arenas. `gc_moves()` reports relocation count.
+- All handle/root/arena mutations use the GC mutex; mark bits and payload words
+  use C11 atomics. `gc_collect_concurrent()` invokes the same path on a collector
+  thread. `gc_stress(threads, iterations)` runs allocator/root-update workers
+  concurrently with collection for race/leak stress.
 - The backend computes byte offsets of `Gc<T>` fields recursively through
   structs/enums/arrays. In synchronous functions it emits `saq_gc_mark()` on
   entry, `saq_gc_root(&field_slot)` for every discovered field, and
@@ -191,9 +198,9 @@ lifetimes that are not tied to a matching parameter (`B014`).
   destroy/cancel call `saq_gc_unregister_frame(frame)` before freeing the
   frame. GC marks both stack slots and registered frame maps.
 - Payload word scanning is conservative for nested handles; moving/compacting
-  is handle-based and currently uses fixed-size 4 MiB semispaces. Concurrent
-  collection is a worker-thread entry point with mutex synchronization, not a
-  scalable parallel marker.
+  is handle-based and currently uses fixed-size 4 MiB semispaces. Marking scales
+  across up to eight marker threads (`SAQ_GC_MARKERS` overrides the CPU-derived
+  default); evacuation remains a short stop-the-world pass.
 - `rc_count`, `rc_get`, `gc_get`, `gc_live` expose counts/borrowed payloads;
   `rc_new`/`gc_new` transfer ownership of the value into the runtime container.
 

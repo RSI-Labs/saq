@@ -66,7 +66,7 @@ policy, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
-- Scalable parallel GC, dynamic root maps for erased generic layouts, and concurrent mutator stress tooling.
+- Dynamic root maps for erased generic layouts.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - General specialization coherence/negative reasoning, non-contiguous trait-set

@@ -1,13 +1,16 @@
 // Saq runtime. This file is compiled with the host C compiler and linked into
-// every native Saq program. Rc<T> uses reference counting; Gc<T> uses a small
-// conservative mark-sweep collector with compiler-registered root slots. Async
+// every native Saq program. Rc<T> uses reference counting; Gc<T> uses a
+// handle-indirected semispace collector with parallel marking, a short
+// stop-the-world re-scan/evacuation, and compiler-registered root slots. Async
 // task handles remain opaque to the ABI.
 
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sched.h>
 #include <pthread.h>
 
 void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count);
@@ -191,9 +194,14 @@ typedef struct SaqGcHandle {
     void *object;
     unsigned long long size;
     SaqDropFn drop;
-    int marked;
+    _Atomic int marked;
     struct SaqGcHandle *next;
 } SaqGcHandle;
+
+typedef struct SaqGcIndex {
+    SaqGcHandle **slots;
+    size_t capacity;
+} SaqGcIndex;
 
 static SaqGcHandle *saq_gc_handles = NULL;
 static unsigned long long saq_gc_object_count = 0;
@@ -204,6 +212,8 @@ static unsigned long long saq_gc_from_used = 0;
 static unsigned long long saq_gc_to_used = 0;
 #define SAQ_GC_ARENA_CAPACITY (4ULL * 1024ULL * 1024ULL)
 #define SAQ_GC_MAX_ROOTS 4096
+#define SAQ_GC_MAX_MARKERS 8
+#define SAQ_GC_MARK_QUEUE_INITIAL 1024
 
 static void **saq_gc_roots[SAQ_GC_MAX_ROOTS];
 static unsigned long long saq_gc_root_count = 0;
@@ -216,7 +226,240 @@ typedef struct SaqGcFrameRoots {
 } SaqGcFrameRoots;
 
 static SaqGcFrameRoots *saq_gc_frames = NULL;
+
+/* `saq_gc_lock` protects the mutator-visible heap (handles, roots, arenas).
+ * The parallel marker only needs `saq_gc_mark_lock` and an immutable handle
+ * index; the final re-scan/evacuation takes `saq_gc_lock` again. */
 static pthread_mutex_t saq_gc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t saq_gc_collection_done = PTHREAD_COND_INITIALIZER;
+static int saq_gc_collecting = 0;
+
+static SaqGcIndex saq_gc_index = { NULL, 0 };
+static SaqGcHandle **saq_gc_mark_queue = NULL;
+static size_t saq_gc_mark_head = 0;
+static size_t saq_gc_mark_tail = 0;
+static size_t saq_gc_mark_capacity = 0;
+static size_t saq_gc_mark_pending = 0;
+static pthread_mutex_t saq_gc_mark_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t saq_gc_mark_cond = PTHREAD_COND_INITIALIZER;
+static _Atomic unsigned long long saq_gc_parallel_collection_count = 0;
+
+static size_t saq_gc_hash_pointer(const void *pointer) {
+    uintptr_t value = (uintptr_t)pointer;
+    value ^= value >> 33;
+    value *= (uintptr_t)0xff51afd7ed558ccdULL;
+    value ^= value >> 33;
+    value *= (uintptr_t)0xc4ceb9fe1a85ec53ULL;
+    value ^= value >> 33;
+    return (size_t)value;
+}
+
+static void saq_gc_index_build(SaqGcIndex *index, SaqGcHandle *handles) {
+    size_t count = 0;
+    for (SaqGcHandle *handle = handles; handle != NULL; handle = handle->next) {
+        count += 1;
+    }
+    size_t capacity = 16;
+    while (capacity < count * 2 + 16) {
+        capacity <<= 1;
+    }
+    SaqGcHandle **slots = (SaqGcHandle **)calloc(capacity, sizeof(SaqGcHandle *));
+    if (slots == NULL) {
+        fputs("saq GC index allocation failed\n", stderr);
+        abort();
+    }
+    for (SaqGcHandle *handle = handles; handle != NULL; handle = handle->next) {
+        size_t slot = saq_gc_hash_pointer(handle) & (capacity - 1);
+        while (slots[slot] != NULL && slots[slot] != handle) {
+            slot = (slot + 1) & (capacity - 1);
+        }
+        slots[slot] = handle;
+    }
+    index->slots = slots;
+    index->capacity = capacity;
+}
+
+static void saq_gc_index_rebuild_locked(void) {
+    SaqGcIndex next = { NULL, 0 };
+    saq_gc_index_build(&next, saq_gc_handles);
+    free(saq_gc_index.slots);
+    saq_gc_index = next;
+}
+
+static SaqGcHandle *saq_gc_index_lookup(const SaqGcIndex *index, const void *candidate) {
+    if (index->capacity == 0 || candidate == NULL) {
+        return NULL;
+    }
+    size_t mask = index->capacity - 1;
+    size_t slot = saq_gc_hash_pointer(candidate) & mask;
+    for (size_t probe = 0; probe < index->capacity; probe += 1) {
+        SaqGcHandle *handle = index->slots[slot];
+        if (handle == NULL) {
+            return NULL;
+        }
+        if ((const void *)handle == candidate) {
+            return handle;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
+}
+
+static void saq_gc_mark_queue_ensure_locked(void) {
+    if (saq_gc_mark_capacity == 0) {
+        saq_gc_mark_capacity = SAQ_GC_MARK_QUEUE_INITIAL;
+        saq_gc_mark_queue =
+            (SaqGcHandle **)malloc(saq_gc_mark_capacity * sizeof(SaqGcHandle *));
+        if (saq_gc_mark_queue == NULL) {
+            fputs("saq GC mark queue allocation failed\n", stderr);
+            abort();
+        }
+    }
+}
+
+static void saq_gc_mark_enqueue_locked(SaqGcHandle *handle) {
+    saq_gc_mark_queue_ensure_locked();
+    if (saq_gc_mark_tail == saq_gc_mark_capacity) {
+        if (saq_gc_mark_head > 0) {
+            memmove(
+                saq_gc_mark_queue,
+                saq_gc_mark_queue + saq_gc_mark_head,
+                (saq_gc_mark_tail - saq_gc_mark_head) * sizeof(SaqGcHandle *));
+            saq_gc_mark_tail -= saq_gc_mark_head;
+            saq_gc_mark_head = 0;
+        }
+        if (saq_gc_mark_tail == saq_gc_mark_capacity) {
+            size_t next_capacity = saq_gc_mark_capacity * 2;
+            SaqGcHandle **next_queue = (SaqGcHandle **)realloc(
+                saq_gc_mark_queue, next_capacity * sizeof(SaqGcHandle *));
+            if (next_queue == NULL) {
+                fputs("saq GC mark queue growth failed\n", stderr);
+                abort();
+            }
+            saq_gc_mark_queue = next_queue;
+            saq_gc_mark_capacity = next_capacity;
+        }
+    }
+    saq_gc_mark_queue[saq_gc_mark_tail++] = handle;
+    saq_gc_mark_pending += 1;
+}
+
+static void saq_gc_mark_push(SaqGcHandle *handle) {
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    saq_gc_mark_enqueue_locked(handle);
+    pthread_cond_signal(&saq_gc_mark_cond);
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+}
+
+static void saq_gc_scan_handle(SaqGcHandle *handle) {
+    unsigned char *start = (unsigned char *)handle->object;
+    for (unsigned long long offset = 0; offset + sizeof(uintptr_t) <= handle->size;
+         offset += sizeof(uintptr_t)) {
+        uintptr_t word = __atomic_load_n((uintptr_t *)(start + offset), __ATOMIC_ACQUIRE);
+        if (word == 0) {
+            continue;
+        }
+        SaqGcHandle *nested = saq_gc_index_lookup(&saq_gc_index, (const void *)word);
+        if (nested != NULL &&
+            atomic_exchange_explicit(&nested->marked, 1, memory_order_acq_rel) == 0) {
+            saq_gc_mark_push(nested);
+        }
+    }
+}
+
+static int saq_gc_marker_take(SaqGcHandle **out) {
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    while (saq_gc_mark_head == saq_gc_mark_tail && saq_gc_mark_pending > 0) {
+        pthread_cond_wait(&saq_gc_mark_cond, &saq_gc_mark_lock);
+    }
+    if (saq_gc_mark_pending == 0) {
+        pthread_mutex_unlock(&saq_gc_mark_lock);
+        return 0;
+    }
+    *out = saq_gc_mark_queue[saq_gc_mark_head++];
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+    return 1;
+}
+
+static void saq_gc_marker_finish_one(void) {
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    if (saq_gc_mark_pending > 0) {
+        saq_gc_mark_pending -= 1;
+    }
+    if (saq_gc_mark_pending == 0) {
+        pthread_cond_broadcast(&saq_gc_mark_cond);
+    }
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+}
+
+static void saq_gc_marker_drain(void) {
+    SaqGcHandle *handle = NULL;
+    while (saq_gc_marker_take(&handle)) {
+        saq_gc_scan_handle(handle);
+        saq_gc_marker_finish_one();
+    }
+}
+
+static void *saq_gc_marker_worker(void *ignored) {
+    (void)ignored;
+    saq_gc_marker_drain();
+    return NULL;
+}
+
+static void saq_gc_visit_candidate_locked(SaqGcHandle *handle) {
+    if (handle != NULL &&
+        atomic_exchange_explicit(&handle->marked, 1, memory_order_acq_rel) == 0) {
+        saq_gc_mark_enqueue_locked(handle);
+    }
+}
+
+static void saq_gc_mark_roots_locked(void) {
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    for (unsigned long long index = 0; index < saq_gc_root_count; index += 1) {
+        void **slot = saq_gc_roots[index];
+        if (slot == NULL) {
+            continue;
+        }
+        void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (value != NULL) {
+            saq_gc_visit_candidate_locked(saq_gc_index_lookup(&saq_gc_index, value));
+        }
+    }
+    for (SaqGcFrameRoots *entry = saq_gc_frames; entry != NULL; entry = entry->next) {
+        for (unsigned long long index = 0; index < entry->count; index += 1) {
+            void **slot = (void **)((char *)entry->frame + entry->offsets[index]);
+            void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+            if (value != NULL) {
+                saq_gc_visit_candidate_locked(saq_gc_index_lookup(&saq_gc_index, value));
+            }
+        }
+    }
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+}
+
+static int saq_gc_marker_count(void) {
+    const char *configured = getenv("SAQ_GC_MARKERS");
+    int count = configured != NULL ? atoi(configured) : 0;
+    if (count <= 0) {
+        long processors = sysconf(_SC_NPROCESSORS_ONLN);
+        count = processors > 0 ? (int)processors : 2;
+    }
+    if (count < 1) {
+        count = 1;
+    }
+    if (count > SAQ_GC_MAX_MARKERS) {
+        count = SAQ_GC_MAX_MARKERS;
+    }
+    return count;
+}
+
+unsigned long long saq_gc_markers(void) {
+    return (unsigned long long)saq_gc_marker_count();
+}
+
+unsigned long long saq_gc_parallel_collections(void) {
+    return atomic_load_explicit(&saq_gc_parallel_collection_count, memory_order_relaxed);
+}
 
 static void saq_gc_ensure_arenas(void) {
     if (saq_gc_from == NULL) {
@@ -229,7 +472,10 @@ static void saq_gc_ensure_arenas(void) {
     }
 }
 
-static void *saq_gc_arena_alloc(unsigned char *arena, unsigned long long *used, unsigned long long size) {
+static void *saq_gc_arena_alloc(
+    unsigned char *arena,
+    unsigned long long *used,
+    unsigned long long size) {
     unsigned long long aligned = (size + 15ULL) & ~15ULL;
     if (*used + aligned > SAQ_GC_ARENA_CAPACITY) {
         fputs("saq GC arena exhausted\n", stderr);
@@ -240,7 +486,10 @@ static void *saq_gc_arena_alloc(unsigned char *arena, unsigned long long *used, 
     return pointer;
 }
 
-void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count) {
+void saq_gc_register_frame(
+    void *frame,
+    const unsigned long long *offsets,
+    unsigned long long count) {
     if (frame == NULL || count == 0) {
         return;
     }
@@ -295,10 +544,15 @@ void *saq_gc_new(unsigned long long size, void *drop, const void *value) {
     handle->object = payload;
     handle->size = size;
     handle->drop = (SaqDropFn)drop;
-    handle->marked = 0;
+    atomic_store_explicit(&handle->marked, 0, memory_order_relaxed);
     handle->next = saq_gc_handles;
     saq_gc_handles = handle;
     saq_gc_object_count += 1;
+    if (saq_gc_collecting) {
+        /* Allocations made while marking are implicitly live this cycle. */
+        atomic_store_explicit(&handle->marked, 1, memory_order_release);
+        saq_gc_mark_push(handle);
+    }
     pthread_mutex_unlock(&saq_gc_lock);
     return handle;
 }
@@ -330,6 +584,27 @@ void saq_gc_root(void **slot) {
     pthread_mutex_unlock(&saq_gc_lock);
 }
 
+void saq_gc_unregister_root(void **slot) {
+    pthread_mutex_lock(&saq_gc_lock);
+    for (unsigned long long index = 0; index < saq_gc_root_count; index += 1) {
+        if (saq_gc_roots[index] == slot) {
+            memmove(
+                &saq_gc_roots[index],
+                &saq_gc_roots[index + 1],
+                (saq_gc_root_count - index - 1) * sizeof(void **));
+            saq_gc_root_count -= 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&saq_gc_lock);
+}
+
+void saq_gc_store_root(void **slot, void *handle) {
+    pthread_mutex_lock(&saq_gc_lock);
+    __atomic_store_n(slot, handle, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&saq_gc_lock);
+}
+
 void saq_gc_unroot_to(unsigned long long mark) {
     pthread_mutex_lock(&saq_gc_lock);
     if (mark < saq_gc_root_count) {
@@ -338,60 +613,14 @@ void saq_gc_unroot_to(unsigned long long mark) {
     pthread_mutex_unlock(&saq_gc_lock);
 }
 
-static SaqGcHandle *saq_gc_find_handle(void *candidate) {
-    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
-        if ((void *)handle == candidate) {
-            return handle;
-        }
-    }
-    return NULL;
-}
-
-static void saq_gc_mark_handle(SaqGcHandle *handle) {
-    if (handle == NULL || handle->marked) {
-        return;
-    }
-    handle->marked = 1;
-    unsigned char *start = (unsigned char *)handle->object;
-    for (unsigned long long offset = 0; offset + sizeof(uintptr_t) <= handle->size;
-         offset += sizeof(uintptr_t)) {
-        uintptr_t word = 0;
-        memcpy(&word, start + offset, sizeof(word));
-        if (word != 0) {
-            SaqGcHandle *nested = saq_gc_find_handle((void *)word);
-            if (nested != NULL) {
-                saq_gc_mark_handle(nested);
-            }
-        }
-    }
-}
-
 static unsigned long long saq_gc_collect_locked(void) {
-    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
-        handle->marked = 0;
-    }
-    for (unsigned long long index = 0; index < saq_gc_root_count; index++) {
-        void **slot = saq_gc_roots[index];
-        if (slot != NULL && *slot != NULL) {
-            saq_gc_mark_handle(saq_gc_find_handle(*slot));
-        }
-    }
-    for (SaqGcFrameRoots *entry = saq_gc_frames; entry != NULL; entry = entry->next) {
-        for (unsigned long long index = 0; index < entry->count; index++) {
-            void *slot = (char *)entry->frame + entry->offsets[index];
-            void *handle_pointer = NULL;
-            memcpy(&handle_pointer, slot, sizeof(handle_pointer));
-            if (handle_pointer != NULL) {
-                saq_gc_mark_handle(saq_gc_find_handle(handle_pointer));
-            }
-        }
-    }
+    /* Reached only with the world stopped and the final handle index built. */
     saq_gc_to_used = 0;
     unsigned long long collected = 0;
     SaqGcHandle **cursor = &saq_gc_handles;
     while (*cursor != NULL) {
         SaqGcHandle *handle = *cursor;
-        if (!handle->marked) {
+        if (atomic_load_explicit(&handle->marked, memory_order_acquire) == 0) {
             *cursor = handle->next;
             if (handle->drop != NULL) {
                 handle->drop(handle->object);
@@ -404,7 +633,7 @@ static unsigned long long saq_gc_collect_locked(void) {
         void *moved = saq_gc_arena_alloc(saq_gc_to, &saq_gc_to_used, handle->size);
         memcpy(moved, handle->object, (size_t)handle->size);
         handle->object = moved;
-        handle->marked = 0;
+        atomic_store_explicit(&handle->marked, 0, memory_order_relaxed);
         saq_gc_move_count += 1;
         cursor = &handle->next;
     }
@@ -418,7 +647,79 @@ static unsigned long long saq_gc_collect_locked(void) {
 
 unsigned long long saq_gc_collect(void) {
     pthread_mutex_lock(&saq_gc_lock);
+    while (saq_gc_collecting) {
+        pthread_cond_wait(&saq_gc_collection_done, &saq_gc_lock);
+    }
+    saq_gc_collecting = 1;
+    saq_gc_ensure_arenas();
+
+    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
+        atomic_store_explicit(&handle->marked, 0, memory_order_relaxed);
+    }
+    saq_gc_index_rebuild_locked();
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    saq_gc_mark_head = 0;
+    saq_gc_mark_tail = 0;
+    saq_gc_mark_pending = 0;
+    saq_gc_mark_queue_ensure_locked();
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+    saq_gc_mark_roots_locked();
+    pthread_mutex_unlock(&saq_gc_lock);
+
+    int marker_count = saq_gc_marker_count();
+    pthread_t workers[SAQ_GC_MAX_MARKERS];
+    int started = 0;
+    for (int index = 1; index < marker_count; index += 1) {
+        if (pthread_create(&workers[started], NULL, saq_gc_marker_worker, NULL) == 0) {
+            started += 1;
+        }
+    }
+    if (started > 0) {
+        atomic_fetch_add_explicit(&saq_gc_parallel_collection_count, 1, memory_order_relaxed);
+    }
+    saq_gc_marker_drain();
+    for (int index = 0; index < started; index += 1) {
+        pthread_join(workers[index], NULL);
+    }
+
+    /* Final stop-the-world re-scan: mutators may have added references while
+     * the parallel marker was running, so rebuild the index including new
+     * handles and walk every marked object plus current roots again. */
+    pthread_mutex_lock(&saq_gc_lock);
+    saq_gc_index_rebuild_locked();
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    saq_gc_mark_head = 0;
+    saq_gc_mark_tail = 0;
+    saq_gc_mark_pending = 0;
+    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
+        if (atomic_load_explicit(&handle->marked, memory_order_acquire) != 0) {
+            saq_gc_mark_enqueue_locked(handle);
+        }
+    }
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+    saq_gc_mark_roots_locked();
+    for (;;) {
+        pthread_mutex_lock(&saq_gc_mark_lock);
+        if (saq_gc_mark_head == saq_gc_mark_tail) {
+            pthread_mutex_unlock(&saq_gc_mark_lock);
+            break;
+        }
+        SaqGcHandle *handle = saq_gc_mark_queue[saq_gc_mark_head++];
+        pthread_mutex_unlock(&saq_gc_mark_lock);
+        saq_gc_scan_handle(handle);
+    }
+
     unsigned long long collected = saq_gc_collect_locked();
+    pthread_mutex_lock(&saq_gc_mark_lock);
+    saq_gc_mark_head = 0;
+    saq_gc_mark_tail = 0;
+    saq_gc_mark_pending = 0;
+    pthread_mutex_unlock(&saq_gc_mark_lock);
+    free(saq_gc_index.slots);
+    saq_gc_index.slots = NULL;
+    saq_gc_index.capacity = 0;
+    saq_gc_collecting = 0;
+    pthread_cond_broadcast(&saq_gc_collection_done);
     pthread_mutex_unlock(&saq_gc_lock);
     return collected;
 }
@@ -450,6 +751,78 @@ unsigned long long saq_gc_moves(void) {
     unsigned long long count = saq_gc_move_count;
     pthread_mutex_unlock(&saq_gc_lock);
     return count;
+}
+
+typedef struct SaqGcStressWorker {
+    unsigned long long id;
+    unsigned long long iterations;
+    _Atomic unsigned long long *completed;
+} SaqGcStressWorker;
+
+static void *saq_gc_stress_worker(void *argument) {
+    SaqGcStressWorker *worker = (SaqGcStressWorker *)argument;
+    void *slot = NULL;
+    saq_gc_root(&slot);
+    for (unsigned long long index = 0; index < worker->iterations; index += 1) {
+        unsigned long long value = worker->id * 1000003ULL + index;
+        void *child = saq_gc_new(sizeof(value), NULL, &value);
+        void *payload[2];
+        payload[0] = child;
+        payload[1] = (void *)(uintptr_t)index;
+        void *parent = saq_gc_new(sizeof(payload), NULL, payload);
+        saq_gc_store_root(&slot, parent);
+        if ((index & 63ULL) == 0) {
+            sched_yield();
+        }
+    }
+    saq_gc_unregister_root(&slot);
+    atomic_fetch_add_explicit(worker->completed, 1, memory_order_release);
+    return NULL;
+}
+
+unsigned long long saq_gc_stress(unsigned long long threads, unsigned long long iterations) {
+    if (threads == 0) {
+        threads = 1;
+    }
+    if (threads > 16) {
+        threads = 16;
+    }
+    if (iterations == 0) {
+        iterations = 1;
+    }
+    _Atomic unsigned long long completed;
+    atomic_init(&completed, 0);
+    SaqGcStressWorker *workers =
+        (SaqGcStressWorker *)calloc((size_t)threads, sizeof(SaqGcStressWorker));
+    pthread_t *ids = (pthread_t *)calloc((size_t)threads, sizeof(pthread_t));
+    if (workers == NULL || ids == NULL) {
+        abort();
+    }
+    unsigned long long started = 0;
+    for (unsigned long long index = 0; index < threads; index += 1) {
+        workers[index].id = index;
+        workers[index].iterations = iterations;
+        workers[index].completed = &completed;
+        if (pthread_create(&ids[started], NULL, saq_gc_stress_worker, &workers[index]) == 0) {
+            started += 1;
+        }
+    }
+    if (started > 0) {
+        saq_gc_collect();
+    }
+    while (started > 0 &&
+           atomic_load_explicit(&completed, memory_order_acquire) < started) {
+        saq_gc_collect();
+        sched_yield();
+    }
+    for (unsigned long long index = 0; index < started; index += 1) {
+        pthread_join(ids[index], NULL);
+    }
+    saq_gc_collect();
+    saq_gc_collect();
+    free(ids);
+    free(workers);
+    return started * iterations;
 }
 
 char *saq_str_clone(const char *data, unsigned long long length) {

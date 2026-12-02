@@ -275,8 +275,12 @@ match status {
   number of collected objects. The compiler registers direct and aggregate
   `Gc` fields, and async wrappers register frame-relative root maps for the
   lifetime of the task, so suspended async frames keep their `Gc` values alive.
-  `gc_collect_concurrent()` performs the same collection from a synchronized
-  collector thread; move/compaction count is exposed by `gc_moves()`.
+  `gc_collect()` uses parallel marker threads, then a stop-the-world re-scan and
+  evacuation; `gc_collect_concurrent()` runs the same path from an independent
+  collector thread. `gc_markers()` reports the configured marker count,
+  `gc_parallel_collections()` counts collections that started parallel workers,
+  and `gc_stress(threads, iterations)` drives concurrent mutator/collector
+  stress from OS threads. Move/compaction count is exposed by `gc_moves()`.
 - `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs
   or smart-pointer layer yet.
 
