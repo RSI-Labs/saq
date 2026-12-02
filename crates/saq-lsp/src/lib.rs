@@ -3,6 +3,7 @@
 use saq_build::Project;
 use saq_common::{Diagnostic, Severity};
 use saq_driver::{compile_units, SourceUnit};
+use saq_lexer::{lex, Token, TokenKind};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -36,6 +37,8 @@ impl LspServer {
                     "serverInfo": {"name": "saq-lsp", "version": env!("CARGO_PKG_VERSION")},
                     "capabilities": {
                         "textDocumentSync": 1,
+                        "definitionProvider": true,
+                        "hoverProvider": true,
                         "completionProvider": {"triggerCharacters": [".", ":" ]}
                     }
                 }
@@ -81,6 +84,35 @@ impl LspServer {
                     self.documents.insert(path, text.to_string());
                 }
                 self.diagnostics_notifications()
+            }
+            "textDocument/definition" => {
+                let result = self
+                    .definition_target(message)
+                    .map(|target| {
+                        json!({
+                            "uri": path_to_uri(&target.path),
+                            "range": {"start": position(&target.source, target.span.start), "end": position(&target.source, target.span.end)}
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
+            }
+            "textDocument/hover" => {
+                let result = self
+                    .definition_target(message)
+                    .map(|target| {
+                        let signature = normalize_signature(&target.signature);
+                        let module = target.module;
+                        json!({
+                            "contents": {
+                                "kind": "markdown",
+                                "value": format!("```saq\n{signature}\n```\n\n`{}` in module `{module}`", target.kind)
+                            },
+                            "range": {"start": position(&target.source, target.span.start), "end": position(&target.source, target.span.end)}
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
             }
             "textDocument/completion" => {
                 let items = self
@@ -167,6 +199,120 @@ impl LspServer {
             }
         }
         notifications
+    }
+
+    fn definition_target(&self, message: &Value) -> Option<SymbolTarget> {
+        let params = message.get("params")?;
+        let uri = params.pointer("/textDocument/uri")?.as_str()?;
+        let source_path = uri_to_path(uri)?;
+        let line = params.pointer("/position/line")?.as_u64()? as usize;
+        let character = params.pointer("/position/character")?.as_u64()? as usize;
+        let sources = self.symbol_sources();
+        let source = sources.iter().find(|source| source.path == source_path)?;
+        let offset = offset_from_position(&source.source, line, character);
+        let tokens = lex(&source.source).tokens;
+        let index = tokens
+            .iter()
+            .position(|token| token.span.start <= offset && offset < token.span.end)
+            .or_else(|| tokens.iter().position(|token| token.span.start == offset))?;
+        let token = &tokens[index];
+        let TokenKind::Ident(name) = &token.kind else {
+            return None;
+        };
+        let mut segments = vec![(name.clone(), index)];
+        let mut cursor = index;
+        while cursor >= 2
+            && matches!(tokens[cursor - 1].kind, TokenKind::Dot)
+            && matches!(tokens[cursor - 2].kind, TokenKind::Ident(_))
+        {
+            if let TokenKind::Ident(segment) = &tokens[cursor - 2].kind {
+                segments.insert(0, (segment.clone(), cursor - 2));
+            }
+            cursor -= 2;
+        }
+        let (module, symbol_name) = if segments.len() > 1 {
+            let module = segments[..segments.len() - 1]
+                .iter()
+                .map(|(segment, _)| segment.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            (Some(module), segments.last()?.0.clone())
+        } else {
+            (None, name.clone())
+        };
+
+        let target = if let Some(module) = module {
+            sources
+                .iter()
+                .find(|source| source.module == module)
+                .and_then(|found| {
+                    found
+                        .symbols
+                        .iter()
+                        .find(|symbol| symbol.name == symbol_name)
+                        .map(|symbol| (found, symbol))
+                })
+        } else {
+            source
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == symbol_name)
+                .map(|symbol| (source, symbol))
+                .or_else(|| {
+                    source.imports.iter().find_map(|module| {
+                        sources
+                            .iter()
+                            .find(|source| &source.module == module)
+                            .and_then(|source| {
+                                source
+                                    .symbols
+                                    .iter()
+                                    .find(|symbol| symbol.name == symbol_name && symbol.exported)
+                            })
+                            .map(|symbol| (source, symbol))
+                    })
+                })
+        }?;
+        Some(SymbolTarget {
+            path: target.0.path.clone(),
+            source: target.0.source.clone(),
+            module: target.0.module.clone(),
+            span: target.1.span,
+            signature: target.1.signature.clone(),
+            kind: target.1.kind.clone(),
+        })
+    }
+
+    fn symbol_sources(&self) -> Vec<SourceSymbols> {
+        let mut sources = Vec::new();
+        if let Ok(project) = Project::load(&self.root) {
+            for (module, source) in &project.sources {
+                let path = project
+                    .module_files
+                    .get(module)
+                    .cloned()
+                    .unwrap_or_default();
+                let source = self
+                    .documents
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| source.clone());
+                sources.push(scan_symbols(module, path, source));
+            }
+        }
+        for (path, source) in &self.documents {
+            if sources.iter().any(|source| &source.path == path) {
+                continue;
+            }
+            let module = scan_module_name(source).unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+            sources.push(scan_symbols(&module, path.clone(), source.clone()));
+        }
+        sources
     }
 
     fn compile_diagnostics(&self) -> Vec<Diagnostic> {
@@ -296,6 +442,159 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     out
+}
+
+struct SymbolTarget {
+    path: PathBuf,
+    source: String,
+    module: String,
+    span: saq_common::Span,
+    signature: String,
+    kind: String,
+}
+
+struct SourceSymbols {
+    module: String,
+    path: PathBuf,
+    source: String,
+    imports: Vec<String>,
+    symbols: Vec<Symbol>,
+}
+
+struct Symbol {
+    name: String,
+    span: saq_common::Span,
+    signature: String,
+    kind: String,
+    exported: bool,
+}
+
+fn scan_symbols(module: &str, path: PathBuf, source: String) -> SourceSymbols {
+    let tokens = lex(&source).tokens;
+    let imports = scan_imports(&tokens);
+    let mut symbols = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let exported = index > 0 && matches!(tokens[index - 1].kind, TokenKind::Export);
+        let (kind, name_position) = match tokens[index].kind {
+            TokenKind::Fn => ("function", index + 1),
+            TokenKind::Struct => ("struct", index + 1),
+            TokenKind::Enum => ("enum", index + 1),
+            TokenKind::Trait => ("trait", index + 1),
+            TokenKind::Type => ("type", index + 1),
+            TokenKind::Const => ("const", index + 1),
+            TokenKind::Let => ("variable", index + 1),
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let Some(Token {
+            kind: TokenKind::Ident(name),
+            span,
+        }) = tokens.get(name_position)
+        else {
+            index += 1;
+            continue;
+        };
+        let signature_start = tokens[index].span.start;
+        let signature_end = tokens
+            .iter()
+            .skip(name_position + 1)
+            .find(|token| matches!(token.kind, TokenKind::LBrace | TokenKind::Semicolon))
+            .map(|token| token.span.start)
+            .unwrap_or(tokens[name_position].span.end);
+        symbols.push(Symbol {
+            name: name.clone(),
+            span: *span,
+            signature: source[signature_start..signature_end].to_string(),
+            kind: kind.to_string(),
+            exported,
+        });
+        index += 1;
+    }
+    SourceSymbols {
+        module: module.to_string(),
+        path,
+        source,
+        imports,
+        symbols,
+    }
+}
+
+fn scan_imports(tokens: &[Token]) -> Vec<String> {
+    let mut imports = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        if matches!(tokens[index].kind, TokenKind::Import) {
+            let mut module = String::new();
+            index += 1;
+            while index < tokens.len() {
+                match &tokens[index].kind {
+                    TokenKind::Ident(segment) if module.is_empty() => {
+                        module.push_str(segment);
+                    }
+                    TokenKind::Ident(segment) => {
+                        module.push('.');
+                        module.push_str(segment);
+                    }
+                    TokenKind::Dot => {}
+                    _ => break,
+                }
+                index += 1;
+            }
+            if !module.is_empty() {
+                imports.push(module);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    imports
+}
+
+fn scan_module_name(source: &str) -> Option<String> {
+    let tokens = lex(source).tokens;
+    let start = tokens
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Module))?;
+    let mut module = String::new();
+    let mut index = start + 1;
+    while index < tokens.len() {
+        match &tokens[index].kind {
+            TokenKind::Ident(segment) => {
+                if !module.is_empty() {
+                    module.push('.');
+                }
+                module.push_str(segment);
+            }
+            TokenKind::Dot => {}
+            TokenKind::Semicolon => break,
+            _ => break,
+        }
+        index += 1;
+    }
+    (!module.is_empty()).then_some(module)
+}
+
+fn offset_from_position(source: &str, line: usize, character: usize) -> usize {
+    let mut offset = 0;
+    for (index, current) in source.split_inclusive('\n').enumerate() {
+        if index == line {
+            return offset
+                + current
+                    .chars()
+                    .take(character)
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+        }
+        offset += current.len();
+    }
+    source.len()
+}
+
+fn normalize_signature(signature: &str) -> String {
+    signature.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn serve<R: BufRead, W: Write>(

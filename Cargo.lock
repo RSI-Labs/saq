@@ -476,6 +476,7 @@ dependencies = [
  "saq-build",
  "saq-common",
  "saq-driver",
+ "saq-lexer",
  "serde_json",
  "tempfile",
 ]

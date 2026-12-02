@@ -341,7 +341,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 166 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 168 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -373,16 +373,17 @@ This verifies the full pipeline instead of stopping at IR generation.
 | build | 3 unit + 45 integration |
 | server | 12 integration |
 | fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
-| lsp | 3 (diagnostics, cross-module diagnostics, JSON-RPC framing) |
+| lsp | 5 (diagnostics, cross-module diagnostics, JSON-RPC framing, definition/hover, definition framing) |
 | cli | 2 (fmt and lsp process tests) |
-| **Total test functions** | 167 Rust test functions (166 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 169 Rust test functions (168 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
 parse round-trip and idempotence across every `tests/cases/*.saq` file.
 The LSP server supports full-document sync, diagnostics (including diagnostics
-from other project modules), and identifier/keyword completion; its tests drive
-the JSON-RPC framing through both the library and the `saq lsp` process.
+from other project modules), identifier/keyword completion, and go-to-definition
+and hover for local and imported symbols; its tests drive the JSON-RPC framing
+through both the library and the `saq lsp` process.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

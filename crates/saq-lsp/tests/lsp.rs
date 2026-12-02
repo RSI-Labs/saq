@@ -184,3 +184,154 @@ fn json_rpc_framing_round_trip() {
     assert!(text.contains("\"id\":1"), "{text}");
     assert!(text.contains("\"id\":2"), "{text}");
 }
+
+fn position_of(source: &str, needle: &str) -> (usize, usize) {
+    let offset = source.find(needle).expect("needle");
+    let before = &source[..offset];
+    let line = before.matches('\n').count();
+    let character = before.rsplit('\n').next().unwrap_or("").chars().count();
+    (line, character)
+}
+
+#[test]
+fn definition_and_hover_for_local_and_cross_module_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = r#"module lib.sym;
+export fn helper(value: i64) -> i64 effect pure {
+    return value;
+}
+"#;
+    let main = r#"module app.main;
+import lib.sym;
+fn local_helper(value: i64) -> i64 effect pure {
+    return value + 1;
+}
+export fn main() -> i64 {
+    let a = lib.sym.helper(7i64);
+    let b = local_helper(1i64);
+    let c: i64 = missing;
+    return a + b;
+}
+"#;
+    write_project(root, lib, main);
+    let main_path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let lib_path = std::fs::canonicalize(root.join("src/lib.saq")).unwrap();
+    let mut server = LspServer::new(root);
+    server.handle(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri(&main_path), "text": main}}
+    }));
+
+    let (helper_line, helper_character) = position_of(main, "helper(7i64)");
+    let definition = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": helper_line, "character": helper_character}
+        }
+    }));
+    assert_eq!(definition[0]["result"]["uri"], uri(&lib_path));
+    let (lib_line, lib_character) = position_of(lib, "helper(value");
+    assert_eq!(
+        definition[0]["result"]["range"]["start"],
+        json!({"line": lib_line, "character": lib_character})
+    );
+
+    let hover = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": helper_line, "character": helper_character}
+        }
+    }));
+    assert!(
+        hover[0]["result"]["contents"]["value"]
+            .as_str()
+            .is_some_and(|value| value.contains("fn helper(value: i64) -> i64")),
+        "{hover:?}"
+    );
+
+    let (local_line, local_character) = position_of(main, "local_helper(1i64)");
+    let definition = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": local_line, "character": local_character}
+        }
+    }));
+    assert_eq!(definition[0]["result"]["uri"], uri(&main_path));
+    let hover = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": local_line, "character": local_character}
+        }
+    }));
+    assert!(
+        hover[0]["result"]["contents"]["value"]
+            .as_str()
+            .is_some_and(|value| value.contains("fn local_helper(value: i64) -> i64")),
+        "{hover:?}"
+    );
+
+    let (missing_line, missing_character) = position_of(main, "missing");
+    let definition = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "textDocument/definition",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": missing_line, "character": missing_character}
+        }
+    }));
+    assert_eq!(definition[0]["result"], Value::Null);
+    let hover = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "position": {"line": missing_line, "character": missing_character}
+        }
+    }));
+    assert_eq!(hover[0]["result"], Value::Null);
+}
+
+#[test]
+fn definition_over_json_rpc_framing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = "module lib.sym;\nexport fn helper(value: i64) -> i64 { return value; }\n";
+    let main = "module app.main;\nimport lib.sym;\nexport fn main() -> i64 {\n    return lib.sym.helper(7i64);\n}\n";
+    write_project(root, lib, main);
+    let main_path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let (line, character) = position_of(main, "helper");
+    let messages = [
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri(&main_path),"text":main}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"textDocument/definition","params":{"textDocument":{"uri":uri(&main_path)},"position":{"line":line,"character":character}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let mut input = Vec::new();
+    for message in &messages {
+        let body = serde_json::to_vec(message).unwrap();
+        input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        input.extend_from_slice(&body);
+    }
+    let mut output = Vec::new();
+    let mut server = LspServer::new(root);
+    serve(&mut server, Cursor::new(input), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("lib.saq"), "{text}");
+    assert!(text.contains("\"id\":9"), "{text}");
+}
