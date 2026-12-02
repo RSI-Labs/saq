@@ -172,8 +172,24 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   trait Mapper<F<_>> { fn map_i64(self: &Self, value: F<i64>) -> F<i64>; }
   impl Mapper<Box> for Identity { ... }
   ```
-  Interface metadata records `constructor_params` on functions and traits.
-  Dynamic trait objects carry constructor arguments too:
+  Associated types can also be constructors:
+
+  ```saq
+  trait Nested {
+      type Apply<F<_>, G<_>>;
+      fn make(self: &Self) -> Self.Apply<Box, Box>;
+  }
+  impl Nested for Identity {
+      type Apply<F<_>, G<_>> = F<G<i64>>;
+  }
+  fn use_it<T: Nested>(value: &T) -> T.Apply<Box, Box> { value.make() }
+  ```
+
+  This projects nested applications such as `Box<Box<i64>>`.
+
+  Interface metadata records `constructor_params` on functions and traits and
+  `associated_type_constructors` on traits. Dynamic trait objects carry
+  constructor arguments too:
   ```saq
   let mapper: dyn Mapper<Box> = cast<dyn Mapper<Box>>(&identity);
   let boxed = mapper.map_i64(Box { value: 7i64 });

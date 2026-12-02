@@ -110,7 +110,12 @@ union-find-style table with occurs check.
   concrete constructor arguments resolve to `Ty::Ctor { template }`, and
   substitution reduces applications to `Box<T>`/`Enum<T>`. Trait paths preserve
   constructor args (`impl Mapper<Box>`), method signatures are matched after
-  substituting F, and kind/application arity is checked (`T129`).
+  substituting F, and kind/application arity is checked (`T129`). Associated
+  types may also take constructor parameters (`type Apply<F<_>, G<_>>`).
+  Projections such as `T.Apply<Box, Box>` resolve the arguments through the
+  declared associated-type kinds, substitute them into the impl template
+  (`F<G<i64>>`), and lower the resulting applied type. Missing arguments and
+  non-constructor arguments report `T129`.
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
   and erased dictionaries include supertrait method pointers.

@@ -1344,7 +1344,12 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
                         let params = value
                             .generics
                             .iter()
-                            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                            .filter(|generic| {
+                                matches!(
+                                    generic.kind,
+                                    GenericKind::Type | GenericKind::Constructor(_)
+                                )
+                            })
                             .map(|generic| generic.name.clone())
                             .collect::<Vec<_>>();
                         let lifetimes = value

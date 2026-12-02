@@ -506,6 +506,78 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_associated_type_constructors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "hktassociated"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.hktassoc;
+export struct Box<T> { value: T; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+    fn make(self: &Self) -> Self.Apply<Box, Box>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+    fn make(self: &Identity) -> Box<Box<i64>> effect pure {
+        return Box { value: Box { value: 9 } };
+    }
+}
+export fn use_it<T: Nested>(value: &T) -> T.Apply<Box, Box> effect pure {
+    return value.make();
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.hktassoc;
+export fn main() -> i64 {
+    let identity = lib.hktassoc.Identity {};
+    let boxed = lib.hktassoc.use_it(&identity);
+    print(boxed.value.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("hktassociated");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "9\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_hktassoc.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let nested = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Nested")
+        .expect("Nested interface");
+    assert_eq!(
+        nested["associated_type_constructors"],
+        serde_json::json!([["Apply", [["F", 1], ["G", 1]]]])
+    );
+    let use_it = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "use_it")
+        .expect("use_it interface");
+    assert_eq!(use_it["ret"], "T.Apply<Box, Box>");
+}
+
+#[test]
 fn cross_module_higher_kinded_type_constructors() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1464,7 +1536,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(15)
+        Some(16)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -1541,7 +1613,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(15)
+        Some(16)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1889,7 +1961,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(15)
+        Some(16)
     );
 }
 

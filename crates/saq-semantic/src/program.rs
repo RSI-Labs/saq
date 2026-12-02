@@ -1184,7 +1184,12 @@ impl ProgramContext {
                 let params = value
                     .generics
                     .iter()
-                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .filter(|generic| {
+                        matches!(
+                            generic.kind,
+                            GenericKind::Type | GenericKind::Constructor(_)
+                        )
+                    })
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>();
                 let lifetimes = value
@@ -1694,8 +1699,15 @@ impl ProgramContext {
                 args,
             } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
-                    let (args, const_args) =
-                        self.resolve_assoc_args(module, args, generics, self_ty, depth)?;
+                    let (args, const_args) = self.resolve_assoc_args(
+                        module,
+                        &path.segments[1],
+                        path.span,
+                        args,
+                        generics,
+                        self_ty,
+                        depth,
+                    )?;
                     let lifetime_args = lifetimes
                         .iter()
                         .map(crate::ty::Lifetime::named)
@@ -1722,8 +1734,15 @@ impl ProgramContext {
                         )
                         .at(path.span));
                     }
-                    let (args, const_args) =
-                        self.resolve_assoc_args(module, args, generics, self_ty, depth)?;
+                    let (args, const_args) = self.resolve_assoc_args(
+                        module,
+                        &path.segments[1],
+                        path.span,
+                        args,
+                        generics,
+                        self_ty,
+                        depth,
+                    )?;
                     let lifetime_args = lifetimes
                         .iter()
                         .map(crate::ty::Lifetime::named)
@@ -2127,21 +2146,96 @@ impl ProgramContext {
     fn resolve_assoc_args(
         &mut self,
         module: &str,
+        name: &str,
+        span: Span,
         args: &[Type],
         generics: &[String],
         self_ty: Option<&Ty>,
         depth: usize,
     ) -> Result<(Vec<Ty>, Vec<u64>), Diagnostic> {
+        let kinds = self.associated_type_kinds(name);
+        let mut kind_index = 0usize;
         let mut types = Vec::new();
         let mut consts = Vec::new();
         for arg in args {
             if let TypeKind::ConstArg(value) = arg.kind {
                 consts.push(value);
-            } else {
-                types.push(self.resolve_type(module, arg, generics, self_ty, depth + 1)?);
+                continue;
+            }
+            let kind = kinds
+                .as_ref()
+                .and_then(|kinds| kinds.get(kind_index))
+                .cloned();
+            kind_index += 1;
+            match kind {
+                Some(GenericKind::Constructor(arity)) => {
+                    match self.resolve_constructor_type(module, arg, generics) {
+                        Ok(Ty::Ctor { arity: actual, .. }) if actual == arity => {
+                            types.push(
+                                self.resolve_constructor_type(module, arg, generics)
+                                    .unwrap_or(Ty::Error),
+                            );
+                        }
+                        Ok(_) => {
+                            self.error(
+                                "T129",
+                                "associated type-constructor argument has the wrong kind",
+                                arg.span,
+                            );
+                            types.push(Ty::Error);
+                        }
+                        Err(diagnostic) => {
+                            self.diagnostics.push(diagnostic);
+                            types.push(Ty::Error);
+                        }
+                    }
+                }
+                _ => types.push(self.resolve_type(module, arg, generics, self_ty, depth + 1)?),
+            }
+        }
+        if let Some(kinds) = &kinds {
+            if types.len() != kinds.len() {
+                self.error(
+                    "T129",
+                    format!(
+                        "associated type `{name}` expects {} type/constructor argument(s), found {}",
+                        kinds.len(),
+                        types.len()
+                    ),
+                    span,
+                );
             }
         }
         Ok((types, consts))
+    }
+
+    /// Find the declared type/constructor parameter kinds for an associated
+    /// type. Ambiguous names fall back to ordinary type resolution.
+    fn associated_type_kinds(&self, name: &str) -> Option<Vec<GenericKind>> {
+        let mut found: Option<Vec<GenericKind>> = None;
+        for trait_decl in self.traits.values() {
+            for associated in &trait_decl.associated_types {
+                if associated.name != name {
+                    continue;
+                }
+                let kinds = associated
+                    .generics
+                    .iter()
+                    .filter_map(|param| match param.kind {
+                        GenericParamKind::Type => Some(GenericKind::Type),
+                        GenericParamKind::TypeConstructor(arity) => {
+                            Some(GenericKind::Constructor(arity))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(kinds);
+            }
+        }
+        found
     }
 
     fn resolve_args(

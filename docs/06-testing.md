@@ -105,10 +105,16 @@ trait method signature matching and static dispatch. Const GAT coverage
 (`gat_const.saq` and the build integration `cross_module_const_gat_parameters`)
 uses `type Array<const N: usize> = [i64; N]`, projects `Self.Array<3>` /
 `T.Array<3>`, lowers to `[i64; 3]` and checks `associated_type_consts`; const GAT
-arity errors report `S058`. Cross-module lifetime coverage builds `lib.lifetime` with
+arity errors report `S058`. Associated type-constructor coverage
+(`cross_module_associated_type_constructors` and
+`associated_type_constructor_projection`) declares `type Apply<F<_>, G<_>>`,
+implements it as `F<G<i64>>`, projects `T.Apply<Box, Box>`, lowers the nested
+application to `Box<Box<i64>>`, and checks `associated_type_constructors`.
+Non-constructor arguments, bare constructors used as type arguments, and
+missing constructor arity report `T129`/`S024`. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
-`return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=15`
+`return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=16`
 are asserted, and `cross_module_lifetime_contracts_are_consumed_and_checked`
 tampers with a return-source map to require `B126`. Elided/higher-ranked
 coverage (`cross_module_elided_and_higher_ranked_lifetimes`) calls `borrow`
@@ -297,10 +303,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 8 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 31 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 9 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 32 integration |
 | server | 12 integration |
-| **Total test functions** | 131 Rust test functions (130 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 133 Rust test functions (132 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

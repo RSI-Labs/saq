@@ -1068,3 +1068,136 @@ fn use_it(count: i64) -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn associated_type_constructor_projection() {
+    let library = r#"module lib.hktassoc;
+export struct Box<T> { value: T; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+    fn make(self: &Self) -> Self.Apply<Box, Box>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+    fn make(self: &Identity) -> Box<Box<i64>> effect pure {
+        return Box { value: Box { value: 9 } };
+    }
+}
+export fn use_it<T: Nested>(value: &T) -> T.Apply<Box, Box> effect pure {
+    return value.make();
+}
+"#;
+    let main = r#"module app.main;
+import lib.hktassoc;
+export fn main() -> i64 {
+    let identity = lib.hktassoc.Identity {};
+    let boxed = lib.hktassoc.use_it(&identity);
+    print(boxed.value.value);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+    let library_interface = interfaces.get("lib.hktassoc").expect("library interface");
+    let nested = library_interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Nested")
+        .expect("Nested interface");
+    assert_eq!(
+        nested.associated_type_constructors,
+        vec![(
+            "Apply".to_string(),
+            vec![("F".to_string(), 1), ("G".to_string(), 1)]
+        )]
+    );
+
+    let bad_kind = r#"module app.bad;
+struct Box<T> { value: T; }
+trait Mapper {
+    type Apply<F<_>>;
+}
+struct Identity {}
+impl Mapper for Identity {
+    type Apply<F<_>> = F<i64>;
+}
+fn use_it<T: Mapper>(value: &T) -> T.Apply<i64> {
+    return value.make();
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bad_kind)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "non-constructor associated argument was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let bad_type_param = r#"module app.bad;
+struct Box<T> { value: T; }
+trait Maker {
+    type Item<T>;
+}
+struct Identity {}
+impl Maker for Identity {
+    type Item<T> = T;
+}
+fn use_it<T: Maker>(value: &T) -> T.Item<Box> {
+    return value.item();
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bad_type_param)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "S024"),
+        "bare constructor used as a type argument was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let bad_arity = r#"module app.bad;
+struct Box<T> { value: T; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn use_it<T: Nested>(value: &T) -> T.Apply<Box> {
+    return value.make();
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bad_arity)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "associated constructor arity mismatch was accepted: {:?}",
+        result.diagnostics
+    );
+}

@@ -5347,7 +5347,12 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
                 let params = value
                     .generics
                     .iter()
-                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .filter(|generic| {
+                        matches!(
+                            generic.kind,
+                            GenericKind::Type | GenericKind::Constructor(_)
+                        )
+                    })
                     .map(|generic| generic.name.clone())
                     .collect::<Vec<_>>();
                 let lifetimes = value
@@ -6192,6 +6197,12 @@ fn check_type_kinds(ty: &Ty, generics: &[GenericInfo], errors: &mut Vec<String>,
         Ty::Assoc { base, args, .. } => {
             check_type_kinds(base, generics, errors, depth + 1);
             for arg in args {
+                // Constructor arguments to associated type constructors are
+                // intentionally unapplied; the projection applies them through
+                // the impl template.
+                if matches!(arg, Ty::Ctor { .. }) {
+                    continue;
+                }
                 check_type_kinds(arg, generics, errors, depth + 1);
             }
         }

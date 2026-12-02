@@ -164,6 +164,8 @@ pub struct InterfaceTrait {
     pub associated_type_lifetimes: Vec<(String, Vec<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associated_type_consts: Vec<(String, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated_type_constructors: Vec<(String, Vec<(String, usize)>)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub method_lifetimes: Vec<InterfaceMethodLifetime>,
@@ -1195,6 +1197,23 @@ impl ModuleInterface {
                         (!consts.is_empty()).then(|| (name.clone(), consts))
                     })
                     .collect(),
+                associated_type_constructors: trait_def
+                    .associated_types
+                    .iter()
+                    .filter_map(|(name, associated)| {
+                        let constructors = associated
+                            .generics
+                            .iter()
+                            .filter_map(|generic| match generic.kind {
+                                GenericKind::Constructor(arity) => {
+                                    Some((generic.name.clone(), arity))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        (!constructors.is_empty()).then(|| (name.clone(), constructors))
+                    })
+                    .collect(),
                 methods: trait_def
                     .methods
                     .iter()
@@ -1317,7 +1336,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 15,
+            abi_version: 16,
         }
     }
 

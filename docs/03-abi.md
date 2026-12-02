@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 15
+  "abi_version": 16
 }
 ```
 
@@ -158,7 +158,12 @@ explicit, elided and higher-ranked flows.
 Trait interface entries include associated type names/bounds and a separate
 `associated_type_params` / `associated_type_lifetimes` /
 `associated_type_consts` lists for generic associated types (GATs), for example
-`[["Item", ["T"]]]`, `[["Item", ["'a"]]]`, and `[["Array", ["N"]]]`. Each trait
+`[["Item", ["T"]]]`, `[["Item", ["'a"]]]`, and `[["Array", ["N"]]]`.
+Associated type constructors are listed separately, for example
+`associated_type_constructors: [["Apply", [["F", 1], ["G", 1]]]]`; a projection
+such as `T.Apply<Box, Box>` resolves both arguments as constructors, substitutes
+them into the impl template (`F<G<i64>>`), and lowers to the applied concrete
+type. Each trait
 also carries `method_lifetimes`, one summary per method with
 `param_lifetimes`, `return_lifetimes`, `return_from_params`,
 `param_has_reference`, `higher_ranked_params` and `trait_lifetimes`. Trait
@@ -200,11 +205,12 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 15` in every interface (drop specialization metadata,
+- `abi_version = 16` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
   lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
   body-inferred, path-, field-, constant-condition- and compound/non-boolean
-  predicate-sensitive return sources, and lifetime contracts).
+  predicate-sensitive return sources, associated type-constructor metadata, and
+  lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.
