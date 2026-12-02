@@ -207,7 +207,11 @@ Relational/unbounded coverage (`cross_module_relational_loop_facts` and
 `while i < bound { i = i + 1 }` with runtime bounds and zero-iteration inputs,
 proves `i >= bound` after the loop, and publishes/consumes `at_least` as
 `compare_params(left=0,right=1,op="ge")`; wrong-source mutations report
-`B004`. Associated-projection predicate coverage
+`B004`. Relational fixed-point coverage (`cross_module_relational_fixed_point`
+and `relational_loop_fixed_point_reasoning`) guards `i <= bound`, iterates
+`i = i + 1` under `i < bound`, combines the entry/body invariant with the
+`i >= bound` exit, and proves `i == bound` (including zero-iteration and
+guard-false cases); wrong-source mutations report `B004`. Associated-projection predicate coverage
 (`cross_module_associated_predicate_summaries` and
 `associated_type_predicate_summaries`) uses `Self.Input` as a bool-method
 parameter, `Self.Output = bool` as a return projection, and a generic `judge<T:
@@ -365,10 +369,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 21 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 44 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 22 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 45 integration |
 | server | 12 integration |
-| **Total test functions** | 157 Rust test functions (156 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 159 Rust test functions (158 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

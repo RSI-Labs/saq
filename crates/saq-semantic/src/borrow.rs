@@ -407,6 +407,7 @@ fn relation_equiv(
 struct LoopValueState {
     bools: BTreeMap<LocalId, bool>,
     ints: BTreeMap<LocalId, i128>,
+    relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
 }
 
 impl LoopValueState {
@@ -423,11 +424,12 @@ impl LoopValueState {
                         .map(|(_, value)| (*slot, *value))
                 })
                 .collect(),
+            relations: facts.relations.clone(),
         }
     }
 
     fn to_symbolic(&self) -> SymbolicFacts {
-        SymbolicFacts {
+        let mut facts = SymbolicFacts {
             bools: self.bools.clone(),
             ints: self
                 .ints
@@ -435,12 +437,29 @@ impl LoopValueState {
                 .map(|(slot, value)| (*slot, vec![(InferredCompareOp::Eq, *value)]))
                 .collect(),
             relations: Vec::new(),
+        };
+        for (left, op, right) in &self.relations {
+            facts.add_relation(*left, *op, *right);
         }
+        for (left, op, right) in &self.relations {
+            if (*op == InferredCompareOp::Le || *op == InferredCompareOp::Lt)
+                && self.relations.iter().any(|(l, o, r)| {
+                    *l == *left
+                        && (*o == InferredCompareOp::Ge || *o == InferredCompareOp::Gt)
+                        && *r == *right
+                })
+            {
+                facts.add_relation(*left, InferredCompareOp::Eq, *right);
+            }
+        }
+        facts
     }
 
     fn clear(&mut self, slot: LocalId) {
         self.bools.remove(&slot);
         self.ints.remove(&slot);
+        self.relations
+            .retain(|(left, _, right)| *left != slot && *right != slot);
     }
 }
 
@@ -584,11 +603,161 @@ fn loop_eval_expr(expr: &HirExpr, states: Vec<LoopValueState>) -> LoopFlow {
 fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr) {
     let bool_value = loop_eval_bool(value, state);
     let int_value = loop_eval_int(value, state);
+    let mut derived = Vec::new();
+    if let HirExprKind::Binary { op: _, lhs, rhs } = &value.kind {
+        if matches!(lhs.kind, HirExprKind::Local(left) if left == slot) {
+            if let HirExprKind::Int { value, .. } = rhs.kind {
+                let delta = value as i128;
+                if delta == 1 {
+                    for (left, relation, right) in &state.relations {
+                        if *left == slot {
+                            match relation {
+                                InferredCompareOp::Lt => {
+                                    derived.push((slot, InferredCompareOp::Le, *right));
+                                }
+                                InferredCompareOp::Gt | InferredCompareOp::Ge => {
+                                    derived.push((slot, *relation, *right));
+                                }
+                                _ => {}
+                            }
+                        } else if *right == slot {
+                            match relation {
+                                InferredCompareOp::Lt | InferredCompareOp::Le => {
+                                    derived.push((*left, *relation, slot));
+                                }
+                                InferredCompareOp::Gt | InferredCompareOp::Ge => {
+                                    derived.push((*left, InferredCompareOp::Ge, slot));
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            derived.push((*left, *relation, *right));
+                        }
+                    }
+                }
+            }
+        } else {
+            derived.extend(state.relations.iter().cloned());
+        }
+    } else if let HirExprKind::Local(source) = &value.kind {
+        for (left, relation, right) in &state.relations {
+            if *left == *source {
+                derived.push((slot, *relation, *right));
+            } else if *right == *source {
+                derived.push((*left, *relation, slot));
+            } else {
+                derived.push((*left, *relation, *right));
+            }
+        }
+    } else {
+        derived.extend(state.relations.iter().cloned());
+    }
     state.clear(slot);
     if let Some(value) = bool_value {
         state.bools.insert(slot, value);
-    } else if let Some(value) = int_value {
-        state.ints.insert(slot, value);
+    } else if let Some(int_value) = int_value {
+        state.ints.insert(slot, int_value);
+    }
+    for relation in derived {
+        loop_add_relation(state, relation.0, relation.1, relation.2);
+    }
+}
+
+fn loop_add_relation(
+    state: &mut LoopValueState,
+    left: LocalId,
+    op: InferredCompareOp,
+    right: LocalId,
+) {
+    if !state
+        .relations
+        .iter()
+        .any(|relation| relation_equiv(relation, &(left, op, right)))
+    {
+        state.relations.push((left, op, right));
+    }
+}
+
+fn loop_relation_holds(
+    state: &LoopValueState,
+    left: LocalId,
+    op: InferredCompareOp,
+    right: LocalId,
+) -> Option<bool> {
+    if state
+        .relations
+        .iter()
+        .any(|relation| relation_equiv(relation, &(left, op, right)))
+    {
+        return Some(true);
+    }
+    if state
+        .relations
+        .iter()
+        .any(|relation| relation_equiv(relation, &(left, negate_compare(op), right)))
+    {
+        return Some(false);
+    }
+    if op == InferredCompareOp::Eq
+        && state.relations.iter().any(|relation| {
+            relation.0 == left
+                && (relation.1 == InferredCompareOp::Le || relation.1 == InferredCompareOp::Lt)
+                && relation.2 == right
+        })
+        && state.relations.iter().any(|relation| {
+            relation.0 == left
+                && (relation.1 == InferredCompareOp::Ge || relation.1 == InferredCompareOp::Gt)
+                && relation.2 == right
+        })
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn loop_assume(condition: &HirExpr, truth: bool, state: &mut LoopValueState) {
+    match &condition.kind {
+        HirExprKind::Local(slot) => {
+            state.bools.insert(*slot, truth);
+        }
+        HirExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => loop_assume(expr, !truth, state),
+        HirExprKind::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And if truth => {
+                loop_assume(lhs, true, state);
+                loop_assume(rhs, true, state);
+            }
+            BinaryOp::Or if !truth => {
+                loop_assume(lhs, false, state);
+                loop_assume(rhs, false, state);
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
+                    (&lhs.kind, &rhs.kind)
+                {
+                    let op = match op {
+                        BinaryOp::Eq => InferredCompareOp::Eq,
+                        BinaryOp::Ne => InferredCompareOp::Ne,
+                        BinaryOp::Lt => InferredCompareOp::Lt,
+                        BinaryOp::Le => InferredCompareOp::Le,
+                        BinaryOp::Gt => InferredCompareOp::Gt,
+                        BinaryOp::Ge => InferredCompareOp::Ge,
+                        _ => return,
+                    };
+                    let op = if truth { op } else { negate_compare(op) };
+                    loop_add_relation(state, *left, op, *right);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
 }
 
@@ -609,17 +778,34 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
-                let left = loop_eval_int(lhs, state)?;
-                let right = loop_eval_int(rhs, state)?;
-                Some(match op {
-                    BinaryOp::Eq => left == right,
-                    BinaryOp::Ne => left != right,
-                    BinaryOp::Lt => left < right,
-                    BinaryOp::Le => left <= right,
-                    BinaryOp::Gt => left > right,
-                    BinaryOp::Ge => left >= right,
-                    _ => return None,
-                })
+                let left = loop_eval_int(lhs, state);
+                let right = loop_eval_int(rhs, state);
+                if let (Some(left), Some(right)) = (left, right) {
+                    return Some(match op {
+                        BinaryOp::Eq => left == right,
+                        BinaryOp::Ne => left != right,
+                        BinaryOp::Lt => left < right,
+                        BinaryOp::Le => left <= right,
+                        BinaryOp::Gt => left > right,
+                        BinaryOp::Ge => left >= right,
+                        _ => return None,
+                    });
+                }
+                if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
+                    (&lhs.kind, &rhs.kind)
+                {
+                    let op = match op {
+                        BinaryOp::Eq => InferredCompareOp::Eq,
+                        BinaryOp::Ne => InferredCompareOp::Ne,
+                        BinaryOp::Lt => InferredCompareOp::Lt,
+                        BinaryOp::Le => InferredCompareOp::Le,
+                        BinaryOp::Gt => InferredCompareOp::Gt,
+                        BinaryOp::Ge => InferredCompareOp::Ge,
+                        _ => return None,
+                    };
+                    return loop_relation_holds(state, *left, op, *right);
+                }
+                None
             }
             _ => None,
         },
@@ -666,6 +852,17 @@ fn loop_intersect(left: &LoopValueState, right: &LoopValueState) -> LoopValueSta
             .filter_map(|(slot, value)| {
                 (right.ints.get(slot) == Some(value)).then_some((*slot, *value))
             })
+            .collect(),
+        relations: left
+            .relations
+            .iter()
+            .filter(|relation| {
+                right
+                    .relations
+                    .iter()
+                    .any(|other| relation_equiv(relation, other))
+            })
+            .cloned()
             .collect(),
     }
 }
@@ -1745,15 +1942,25 @@ impl<'a> BorrowChecker<'a> {
             let mut next = Vec::new();
             for state in current {
                 match loop_eval_bool(condition, &state) {
-                    Some(false) => exits.push(state),
+                    Some(false) => {
+                        let mut exit = state;
+                        loop_assume(condition, false, &mut exit);
+                        exits.push(exit);
+                    }
                     Some(true) => {
-                        let flow = loop_eval_block(body, vec![state]);
+                        let mut body_state = state;
+                        loop_assume(condition, true, &mut body_state);
+                        let flow = loop_eval_block(body, vec![body_state]);
                         next.extend(flow.normal);
                         exits.extend(flow.breaks);
                     }
                     None => {
-                        exits.push(state.clone());
-                        let flow = loop_eval_block(body, vec![state]);
+                        let mut exit = state.clone();
+                        loop_assume(condition, false, &mut exit);
+                        exits.push(exit);
+                        let mut body_state = state;
+                        loop_assume(condition, true, &mut body_state);
+                        let flow = loop_eval_block(body, vec![body_state]);
                         next.extend(flow.normal);
                         exits.extend(flow.breaks);
                     }

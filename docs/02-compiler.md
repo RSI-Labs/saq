@@ -129,8 +129,11 @@ union-find-style table with occurs check.
   to a bounded fixed point and supplies the resulting exit facts. Relational
   facts between locals (`i < bound`, `i >= bound`) are also tracked on
   assumption/exit edges, so unbounded loops publish `i >= bound` at the exit
-  even when the loop can execute zero times. Relational helper predicates use
-  `compare_params` summaries across modules. Trait predicate collection follows
+  even when the loop can execute zero times. The loop state also carries
+  relational facts across iterations: an entry guard `i <= bound`, condition
+  `i < bound`, and body increment `i = i + 1` preserve `i <= bound`, which
+  combined with the false exit `i >= bound` proves `i == bound`. Relational
+  helper predicates use `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level
   predicate is published. Generic functions whose return type is the projection

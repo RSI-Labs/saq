@@ -278,7 +278,9 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
 
   Relational facts between locals are tracked as well. For an unbounded loop
   `while i < bound { i = i + 1 }`, the exit edge implies `i >= bound` even when
-  the bound is a runtime parameter or the loop executes zero times. Bool helpers
+  the bound is a runtime parameter or the loop executes zero times. When the
+  entry guard proves `i <= bound`, the loop fixed point combines that invariant
+  with the exit condition and proves `i == bound` after the loop. Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 

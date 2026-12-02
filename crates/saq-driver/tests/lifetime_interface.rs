@@ -3321,3 +3321,88 @@ fn main() -> i64 { return use_it(true); }
         result.diagnostics
     );
 }
+
+#[test]
+fn relational_loop_fixed_point_reasoning() {
+    let library = r#"module lib.relfp;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.relfp;
+fn run(bound: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if i <= bound {
+        while i < bound {
+            i = i + 1;
+        }
+        let selected = lib.relfp.choose(i == bound, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(run(3));
+    print("\n");
+    print(run(0));
+    print("\n");
+    print(run(-1));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad = r#"module app.bad;
+import lib.relfp;
+fn run(bound: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if i <= bound {
+        while i < bound {
+            i = i + 1;
+        }
+        let selected = lib.relfp.choose(i == bound, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "relational loop invariant did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}
