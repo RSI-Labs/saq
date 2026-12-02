@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Relational fixed points for more complex guarded assignments and non-affine
-  loop updates.
+- Relational fixed points for additional guarded assignment forms and
+  symbolic step invariants beyond guard-constant narrowing.
 - Richer formatter options and LSP document symbols.
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

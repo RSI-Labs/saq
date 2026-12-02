@@ -132,8 +132,13 @@ union-find-style table with occurs check.
   even when the loop can execute zero times. The loop state also carries
   relational facts across iterations: an entry guard `i <= bound`, condition
   `i < bound`, and body increment `i = i + 1` preserve `i <= bound`, which
-  combined with the false exit `i >= bound` proves `i == bound`. Relational
-  helper predicates use `compare_params` summaries across modules. Trait predicate collection follows
+  combined with the false exit `i >= bound` proves `i == bound`. The loop state
+  retains integer comparison facts from guards, so a runtime `step` narrowed by
+  `step >= 1 && step <= 1` yields a known increment for `i = i + step`; the
+  delta-aware relation shift then proves equality. With a weaker `step >= 1`
+  guard the step is unknown, relations involving `i` are dropped, and only the
+  exit `i >= bound` fact survives. Relational helper predicates use
+  `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level
   predicate is published. Generic functions whose return type is the projection

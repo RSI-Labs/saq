@@ -280,8 +280,11 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `while i < bound { i = i + 1 }`, the exit edge implies `i >= bound` even when
   the bound is a runtime parameter or the loop executes zero times. When the
   entry guard proves `i <= bound`, the loop fixed point combines that invariant
-  with the exit condition and proves `i == bound` after the loop. Bool helpers
-  can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
+  with the exit condition and proves `i == bound` after the loop. The solver
+  also handles non-constant step expressions such as `i = i + step`: integer
+  guard facts are retained, so `step >= 1 && step <= 1` narrows `step` to 1 and
+  the same fixed point proves `i == bound`; with only `step >= 1` the equality
+  is correctly not claimed. Bool helpers can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 
   Predicate summaries cross associated-type projections too:

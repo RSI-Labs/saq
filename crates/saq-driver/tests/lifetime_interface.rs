@@ -3406,3 +3406,80 @@ fn main() -> i64 { return run(3); }
         result.diagnostics
     );
 }
+
+#[test]
+fn non_affine_step_loop_fixed_point_reasoning() {
+    let library = r#"module lib.stepfp;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.stepfp;
+fn run(bound: i64, step: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if step >= 1 && step <= 1 && i <= bound {
+        while i < bound {
+            i = i + step;
+        }
+        let selected = lib.stepfp.choose(i == bound, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(3, 1); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad = r#"module app.bad;
+import lib.stepfp;
+fn run(bound: i64, step: i64) -> i64 {
+    let mut i: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if step >= 1 && i <= bound {
+        while i < bound {
+            i = i + step;
+        }
+        let selected = lib.stepfp.choose(i == bound, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(3, 2); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "runtime step loop invariant incorrectly restricted the source: {:?}",
+        result.diagnostics
+    );
+}

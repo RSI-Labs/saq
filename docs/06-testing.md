@@ -211,7 +211,12 @@ proves `i >= bound` after the loop, and publishes/consumes `at_least` as
 and `relational_loop_fixed_point_reasoning`) guards `i <= bound`, iterates
 `i = i + 1` under `i < bound`, combines the entry/body invariant with the
 `i >= bound` exit, and proves `i == bound` (including zero-iteration and
-guard-false cases); wrong-source mutations report `B004`. Associated-projection predicate coverage
+guard-false cases); wrong-source mutations report `B004`. Non-affine step
+coverage (`cross_module_non_affine_step_fixed_point` and
+`non_affine_step_loop_fixed_point_reasoning`) narrows a runtime `step` with
+`step >= 1 && step <= 1`, iterates `i = i + step`, and proves `i == bound`; a
+weaker `step >= 1` guard must not prove equality and reports `B004`.
+Associated-projection predicate coverage
 (`cross_module_associated_predicate_summaries` and
 `associated_type_predicate_summaries`) uses `Self.Input` as a bool-method
 parameter, `Self.Output = bool` as a return projection, and a generic `judge<T:
@@ -341,7 +346,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 174 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 176 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -369,14 +374,14 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 22 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 45 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 23 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 46 integration |
 | server | 12 integration |
 | fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
 | lsp | 7 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 3 (fmt, lsp and doc process tests) |
-| **Total test functions** | 175 Rust test functions (174 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 177 Rust test functions (176 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
