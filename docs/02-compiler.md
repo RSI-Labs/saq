@@ -170,9 +170,17 @@ lifetimes that are not tied to a matching parameter (`B014`).
 - `rc_new` stores the payload after an `SaqRcHeader { strong, drop_fn }`.
   `rc_clone` increments the strong count; drop glue calls `saq_rc_release`, which
   invokes the generated payload drop function at zero and frees the block.
-- `gc_new` stores a payload after an `SaqGcHeader { next, size, drop_fn, marked }`.
-  `gc_collect()` marks objects reachable from registered root slots, scans payload
-  words conservatively for nested `Gc` pointers, then drops/frees unmarked objects.
+- `gc_new` returns a stable `SaqGcHandle { object, size, drop_fn, marked }`; the
+  payload itself lives in a semispace arena. Root slots, aggregate fields and
+  frame maps hold handles, never raw payload addresses, so relocation is
+  invisible to compiled code.
+- `gc_collect()` marks reachable handles from registered roots/frame maps, scans
+  payload words for nested handles, then copies live payloads into the other
+  semispace, updates every handle target, drops and frees unmarked handles, and
+  swaps arenas. `gc_moves()` reports relocation count.
+- All handle/root/arena operations are protected by a pthread mutex.
+  `gc_collect_concurrent()` runs the compacting pass on a collector thread and
+  joins it; mutator GC operations synchronize on the same lock.
 - The backend computes byte offsets of `Gc<T>` fields recursively through
   structs/enums/arrays. In synchronous functions it emits `saq_gc_mark()` on
   entry, `saq_gc_root(&field_slot)` for every discovered field, and
@@ -182,8 +190,10 @@ lifetimes that are not tied to a matching parameter (`B014`).
   polls update the frame in place, so no root refresh is needed. Task
   destroy/cancel call `saq_gc_unregister_frame(frame)` before freeing the
   frame. GC marks both stack slots and registered frame maps.
-- The collector is non-moving and scans payload words conservatively for nested
-  `Gc` pointers; moving/compacting and concurrent collection remain future work.
+- Payload word scanning is conservative for nested handles; moving/compacting
+  is handle-based and currently uses fixed-size 4 MiB semispaces. Concurrent
+  collection is a worker-thread entry point with mutex synchronization, not a
+  scalable parallel marker.
 - `rc_count`, `rc_get`, `gc_get`, `gc_live` expose counts/borrowed payloads;
   `rc_new`/`gc_new` transfer ownership of the value into the runtime container.
 

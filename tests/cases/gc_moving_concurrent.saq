@@ -1,0 +1,40 @@
+// expect: 2
+// expect: 0
+// expect: 2
+// expect: 11
+// expect: 22
+// expect: 0
+// expect: 4
+// expect: 2
+// expect: 0
+// expect: 0
+module test.gc_moving_concurrent;
+
+fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let first: Gc<i64> = gc_new(11i64);
+        let second: Gc<i64> = gc_new(22i64);
+        print(gc_live());
+        print("\n");
+        print(gc_collect());
+        print("\n");
+        print(gc_moves());
+        print("\n");
+        print(*gc_get(&first));
+        print("\n");
+        print(*gc_get(&second));
+        print("\n");
+        print(gc_collect_concurrent());
+        print("\n");
+        print(gc_moves());
+        print("\n");
+    }
+    print(gc_collect());
+    print("\n");
+    print(gc_live());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

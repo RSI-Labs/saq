@@ -224,6 +224,12 @@ impl<'a> Backend<'a> {
             ("saq_gc_unroot_to", "declare void @saq_gc_unroot_to(i64)"),
             ("saq_gc_collect", "declare i64 @saq_gc_collect()"),
             ("saq_gc_live", "declare i64 @saq_gc_live()"),
+            ("saq_gc_get", "declare ptr @saq_gc_get(ptr)"),
+            ("saq_gc_moves", "declare i64 @saq_gc_moves()"),
+            (
+                "saq_gc_collect_concurrent",
+                "declare i64 @saq_gc_collect_concurrent()",
+            ),
             (
                 "saq_gc_register_frame",
                 "declare void @saq_gc_register_frame(ptr, ptr, i64)",
@@ -5452,18 +5458,30 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                             ty: Ty::I64,
                         })
                     }
+                    Intrinsic::GcGet => {
+                        let result = self.temp();
+                        self.emit(&format!("{result} = call ptr @saq_gc_get(ptr {payload})"));
+                        Ok(Value {
+                            repr: result,
+                            ty: result_ty.clone(),
+                        })
+                    }
                     _ => Ok(Value {
                         repr: payload,
                         ty: result_ty.clone(),
                     }),
                 }
             }
-            Intrinsic::GcCollect | Intrinsic::GcLive => {
+            Intrinsic::GcCollect
+            | Intrinsic::GcCollectConcurrent
+            | Intrinsic::GcLive
+            | Intrinsic::GcMoves => {
                 let result = self.temp();
-                let function = if intrinsic == Intrinsic::GcCollect {
-                    "saq_gc_collect"
-                } else {
-                    "saq_gc_live"
+                let function = match intrinsic {
+                    Intrinsic::GcCollect => "saq_gc_collect",
+                    Intrinsic::GcCollectConcurrent => "saq_gc_collect_concurrent",
+                    Intrinsic::GcLive => "saq_gc_live",
+                    _ => "saq_gc_moves",
                 };
                 self.emit(&format!("{result} = call i64 @{function}()"));
                 Ok(Value {

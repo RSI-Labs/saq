@@ -3116,7 +3116,9 @@ impl<'a> FunctionChecker<'a> {
             "gc_new" => Intrinsic::GcNew,
             "gc_get" => Intrinsic::GcGet,
             "gc_collect" => Intrinsic::GcCollect,
+            "gc_collect_concurrent" => Intrinsic::GcCollectConcurrent,
             "gc_live" => Intrinsic::GcLive,
+            "gc_moves" => Intrinsic::GcMoves,
             "sqrt" => Intrinsic::Sqrt,
             "floor" => Intrinsic::Floor,
             "ceil" => Intrinsic::Ceil,
@@ -3457,7 +3459,10 @@ impl<'a> FunctionChecker<'a> {
                     span,
                 ));
             }
-            Intrinsic::GcCollect | Intrinsic::GcLive => {
+            Intrinsic::GcCollect
+            | Intrinsic::GcCollectConcurrent
+            | Intrinsic::GcLive
+            | Intrinsic::GcMoves => {
                 if !args.is_empty() {
                     self.error("T128", "GC intrinsic takes no arguments", span);
                 }

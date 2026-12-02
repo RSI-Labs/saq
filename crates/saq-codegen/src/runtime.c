@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 
 void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count);
 void saq_gc_unregister_frame(void *frame);
@@ -186,16 +187,24 @@ void saq_rc_release(void *payload) {
 
 /* ---------------------------------------------------------------- Gc<T> */
 
-typedef struct SaqGcHeader {
-    struct SaqGcHeader *next;
+typedef struct SaqGcHandle {
+    void *object;
     unsigned long long size;
     SaqDropFn drop;
     int marked;
-} SaqGcHeader;
+    struct SaqGcHandle *next;
+} SaqGcHandle;
 
-static SaqGcHeader *saq_gc_head = NULL;
+static SaqGcHandle *saq_gc_handles = NULL;
 static unsigned long long saq_gc_object_count = 0;
+static unsigned long long saq_gc_move_count = 0;
+static unsigned char *saq_gc_from = NULL;
+static unsigned char *saq_gc_to = NULL;
+static unsigned long long saq_gc_from_used = 0;
+static unsigned long long saq_gc_to_used = 0;
+#define SAQ_GC_ARENA_CAPACITY (4ULL * 1024ULL * 1024ULL)
 #define SAQ_GC_MAX_ROOTS 4096
+
 static void **saq_gc_roots[SAQ_GC_MAX_ROOTS];
 static unsigned long long saq_gc_root_count = 0;
 
@@ -207,135 +216,241 @@ typedef struct SaqGcFrameRoots {
 } SaqGcFrameRoots;
 
 static SaqGcFrameRoots *saq_gc_frames = NULL;
+static pthread_mutex_t saq_gc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void saq_gc_ensure_arenas(void) {
+    if (saq_gc_from == NULL) {
+        saq_gc_from = (unsigned char *)malloc(SAQ_GC_ARENA_CAPACITY);
+        saq_gc_to = (unsigned char *)malloc(SAQ_GC_ARENA_CAPACITY);
+        if (saq_gc_from == NULL || saq_gc_to == NULL) {
+            fputs("saq GC arena allocation failed\n", stderr);
+            abort();
+        }
+    }
+}
+
+static void *saq_gc_arena_alloc(unsigned char *arena, unsigned long long *used, unsigned long long size) {
+    unsigned long long aligned = (size + 15ULL) & ~15ULL;
+    if (*used + aligned > SAQ_GC_ARENA_CAPACITY) {
+        fputs("saq GC arena exhausted\n", stderr);
+        abort();
+    }
+    void *pointer = arena + *used;
+    *used += aligned;
+    return pointer;
+}
 
 void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count) {
     if (frame == NULL || count == 0) {
         return;
     }
-    SaqGcFrameRoots *entry = (SaqGcFrameRoots *)saq_alloc(sizeof(SaqGcFrameRoots));
+    pthread_mutex_lock(&saq_gc_lock);
+    SaqGcFrameRoots *entry = (SaqGcFrameRoots *)malloc(sizeof(SaqGcFrameRoots));
+    if (entry == NULL) {
+        abort();
+    }
     entry->frame = frame;
     entry->count = count;
-    entry->offsets = (unsigned long long *)saq_alloc(sizeof(unsigned long long) * count);
+    entry->offsets = (unsigned long long *)malloc(sizeof(unsigned long long) * count);
+    if (entry->offsets == NULL) {
+        abort();
+    }
     memcpy(entry->offsets, offsets, sizeof(unsigned long long) * count);
     entry->next = saq_gc_frames;
     saq_gc_frames = entry;
+    pthread_mutex_unlock(&saq_gc_lock);
 }
 
 void saq_gc_unregister_frame(void *frame) {
+    pthread_mutex_lock(&saq_gc_lock);
     SaqGcFrameRoots **cursor = &saq_gc_frames;
     while (*cursor != NULL) {
         SaqGcFrameRoots *entry = *cursor;
         if (entry->frame == frame) {
             *cursor = entry->next;
-            saq_free(entry->offsets);
-            saq_free(entry);
+            free(entry->offsets);
+            free(entry);
+            pthread_mutex_unlock(&saq_gc_lock);
             return;
         }
         cursor = &entry->next;
     }
+    pthread_mutex_unlock(&saq_gc_lock);
 }
 
 void *saq_gc_new(unsigned long long size, void *drop, const void *value) {
     if (size == 0) {
         size = 1;
     }
-    SaqGcHeader *header = (SaqGcHeader *)saq_alloc(sizeof(SaqGcHeader) + size);
-    header->next = saq_gc_head;
-    header->size = size;
-    header->drop = (SaqDropFn)drop;
-    header->marked = 0;
-    saq_gc_head = header;
-    saq_gc_object_count += 1;
-    void *payload = (char *)header + sizeof(SaqGcHeader);
+    pthread_mutex_lock(&saq_gc_lock);
+    saq_gc_ensure_arenas();
+    void *payload = saq_gc_arena_alloc(saq_gc_from, &saq_gc_from_used, size);
     if (value != NULL) {
         memcpy(payload, value, (size_t)size);
     }
-    return payload;
+    SaqGcHandle *handle = (SaqGcHandle *)malloc(sizeof(SaqGcHandle));
+    if (handle == NULL) {
+        abort();
+    }
+    handle->object = payload;
+    handle->size = size;
+    handle->drop = (SaqDropFn)drop;
+    handle->marked = 0;
+    handle->next = saq_gc_handles;
+    saq_gc_handles = handle;
+    saq_gc_object_count += 1;
+    pthread_mutex_unlock(&saq_gc_lock);
+    return handle;
 }
 
-unsigned long long saq_gc_mark(void) { return saq_gc_root_count; }
+void *saq_gc_get(void *handle) {
+    if (handle == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&saq_gc_lock);
+    void *object = ((SaqGcHandle *)handle)->object;
+    pthread_mutex_unlock(&saq_gc_lock);
+    return object;
+}
+
+unsigned long long saq_gc_mark(void) {
+    pthread_mutex_lock(&saq_gc_lock);
+    unsigned long long mark = saq_gc_root_count;
+    pthread_mutex_unlock(&saq_gc_lock);
+    return mark;
+}
 
 void saq_gc_root(void **slot) {
+    pthread_mutex_lock(&saq_gc_lock);
     if (saq_gc_root_count >= SAQ_GC_MAX_ROOTS) {
         fputs("saq GC root overflow\n", stderr);
         abort();
     }
     saq_gc_roots[saq_gc_root_count++] = slot;
+    pthread_mutex_unlock(&saq_gc_lock);
 }
 
 void saq_gc_unroot_to(unsigned long long mark) {
+    pthread_mutex_lock(&saq_gc_lock);
     if (mark < saq_gc_root_count) {
         saq_gc_root_count = mark;
     }
+    pthread_mutex_unlock(&saq_gc_lock);
 }
 
-static SaqGcHeader *saq_gc_find(void *payload) {
-    for (SaqGcHeader *header = saq_gc_head; header != NULL; header = header->next) {
-        if ((char *)header + sizeof(SaqGcHeader) == (char *)payload) {
-            return header;
+static SaqGcHandle *saq_gc_find_handle(void *candidate) {
+    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
+        if ((void *)handle == candidate) {
+            return handle;
         }
     }
     return NULL;
 }
 
-static void saq_gc_mark_pointer(void *payload) {
-    SaqGcHeader *header = saq_gc_find(payload);
-    if (header == NULL || header->marked) {
+static void saq_gc_mark_handle(SaqGcHandle *handle) {
+    if (handle == NULL || handle->marked) {
         return;
     }
-    header->marked = 1;
-    unsigned char *start = (unsigned char *)payload;
-    for (unsigned long long offset = 0; offset + sizeof(uintptr_t) <= header->size;
+    handle->marked = 1;
+    unsigned char *start = (unsigned char *)handle->object;
+    for (unsigned long long offset = 0; offset + sizeof(uintptr_t) <= handle->size;
          offset += sizeof(uintptr_t)) {
         uintptr_t word = 0;
         memcpy(&word, start + offset, sizeof(word));
         if (word != 0) {
-            saq_gc_mark_pointer((void *)word);
+            SaqGcHandle *nested = saq_gc_find_handle((void *)word);
+            if (nested != NULL) {
+                saq_gc_mark_handle(nested);
+            }
         }
     }
 }
 
-unsigned long long saq_gc_collect(void) {
-    for (SaqGcHeader *header = saq_gc_head; header != NULL; header = header->next) {
-        header->marked = 0;
+static unsigned long long saq_gc_collect_locked(void) {
+    for (SaqGcHandle *handle = saq_gc_handles; handle != NULL; handle = handle->next) {
+        handle->marked = 0;
     }
     for (unsigned long long index = 0; index < saq_gc_root_count; index++) {
         void **slot = saq_gc_roots[index];
         if (slot != NULL && *slot != NULL) {
-            saq_gc_mark_pointer(*slot);
+            saq_gc_mark_handle(saq_gc_find_handle(*slot));
         }
     }
     for (SaqGcFrameRoots *entry = saq_gc_frames; entry != NULL; entry = entry->next) {
         for (unsigned long long index = 0; index < entry->count; index++) {
             void *slot = (char *)entry->frame + entry->offsets[index];
-            void *payload = NULL;
-            memcpy(&payload, slot, sizeof(payload));
-            if (payload != NULL) {
-                saq_gc_mark_pointer(payload);
+            void *handle_pointer = NULL;
+            memcpy(&handle_pointer, slot, sizeof(handle_pointer));
+            if (handle_pointer != NULL) {
+                saq_gc_mark_handle(saq_gc_find_handle(handle_pointer));
             }
         }
     }
+    saq_gc_to_used = 0;
     unsigned long long collected = 0;
-    SaqGcHeader **cursor = &saq_gc_head;
+    SaqGcHandle **cursor = &saq_gc_handles;
     while (*cursor != NULL) {
-        SaqGcHeader *header = *cursor;
-        if (header->marked) {
-            cursor = &header->next;
+        SaqGcHandle *handle = *cursor;
+        if (!handle->marked) {
+            *cursor = handle->next;
+            if (handle->drop != NULL) {
+                handle->drop(handle->object);
+            }
+            free(handle);
+            saq_gc_object_count -= 1;
+            collected += 1;
             continue;
         }
-        *cursor = header->next;
-        void *payload = (char *)header + sizeof(SaqGcHeader);
-        if (header->drop != NULL) {
-            header->drop(payload);
-        }
-        saq_free(header);
-        saq_gc_object_count -= 1;
-        collected += 1;
+        void *moved = saq_gc_arena_alloc(saq_gc_to, &saq_gc_to_used, handle->size);
+        memcpy(moved, handle->object, (size_t)handle->size);
+        handle->object = moved;
+        handle->marked = 0;
+        saq_gc_move_count += 1;
+        cursor = &handle->next;
     }
+    unsigned char *old_from = saq_gc_from;
+    saq_gc_from = saq_gc_to;
+    saq_gc_to = old_from;
+    saq_gc_from_used = saq_gc_to_used;
+    saq_gc_to_used = 0;
     return collected;
 }
 
-unsigned long long saq_gc_live(void) { return saq_gc_object_count; }
+unsigned long long saq_gc_collect(void) {
+    pthread_mutex_lock(&saq_gc_lock);
+    unsigned long long collected = saq_gc_collect_locked();
+    pthread_mutex_unlock(&saq_gc_lock);
+    return collected;
+}
+
+static void *saq_gc_concurrent_entry(void *ignored) {
+    (void)ignored;
+    return (void *)(uintptr_t)saq_gc_collect();
+}
+
+unsigned long long saq_gc_collect_concurrent(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, saq_gc_concurrent_entry, NULL) != 0) {
+        return saq_gc_collect();
+    }
+    void *result = NULL;
+    pthread_join(thread, &result);
+    return (unsigned long long)(uintptr_t)result;
+}
+
+unsigned long long saq_gc_live(void) {
+    pthread_mutex_lock(&saq_gc_lock);
+    unsigned long long count = saq_gc_object_count;
+    pthread_mutex_unlock(&saq_gc_lock);
+    return count;
+}
+
+unsigned long long saq_gc_moves(void) {
+    pthread_mutex_lock(&saq_gc_lock);
+    unsigned long long count = saq_gc_move_count;
+    pthread_mutex_unlock(&saq_gc_lock);
+    return count;
+}
 
 char *saq_str_clone(const char *data, unsigned long long length) {
     char *copy = (char *)saq_alloc(length);

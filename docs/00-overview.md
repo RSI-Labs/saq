@@ -97,7 +97,8 @@ input/output boundary and can be cached independently.
    future work.
 5. **Deterministic drops plus opt-in smart pointers.** Strings, closures,
    tasks, aggregates and `Rc<T>` have deterministic drop glue. `Rc<T>` uses a
-   reference-counted header; `Gc<T>` uses a conservative mark-sweep collector
-   with precise compiler-generated root slots for stack locals, aggregate fields
-   and async-frame offsets. Raw `alloc<T>()/free(ptr)` and `*T` remain explicit
-   unsafe APIs.
+   reference-counted header; `Gc<T>` uses stable handles plus a semispace
+   moving/compacting collector with precise compiler-generated roots for stack
+   locals, aggregate fields and async-frame offsets. `gc_collect_concurrent`
+   runs the synchronized collector on a worker thread. Raw
+   `alloc<T>()/free(ptr)` and `*T` remain explicit unsafe APIs.

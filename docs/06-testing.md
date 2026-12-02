@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 51 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 52 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 52 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 53 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -184,10 +184,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (51 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface test |
+| driver | native conformance (52 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface test |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 104 Rust test functions (103 passed, 1 native-conformance runner ignored) + 52 native conformance programs + 87 diagnostic cases + fuzz |
+| **Total test functions** | 104 Rust test functions (103 passed, 1 native-conformance runner ignored) + 53 native conformance programs + 87 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.
