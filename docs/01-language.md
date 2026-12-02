@@ -189,6 +189,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   static and `dyn` dispatch across modules validate elided and explicit return
   flows; trait lifetime parameters such as `trait Getter<'a> { fn get(&self) ->
   &'a i64; }` are treated as inputs carried by `Self`.
+
+  Return-source metadata is body-inferred when a function has one returned
+  lifetime, so `fn second(a: &i64, b: &i64) -> &i64 { b }` aliases only `b`
+  across module boundaries instead of conservatively aliasing both arguments.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

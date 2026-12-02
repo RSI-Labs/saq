@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Flow-sensitive interprocedural region inference beyond the current
-  interface summaries, plus more complex HKT projections.
+- Path-sensitive branch/loop alias inference beyond the current body-inferred
+  return-source summaries, plus more complex HKT projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

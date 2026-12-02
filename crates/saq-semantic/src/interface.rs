@@ -496,13 +496,36 @@ fn function_return_from_params(
     program: &HirProgram,
     function: &HirFunction,
     param_lifetimes: &[Vec<String>],
+    inferred: Option<&BTreeSet<usize>>,
 ) -> Vec<(String, Vec<usize>)> {
     let bounds = lifetime_bounds(&function.generics);
     let return_lifetimes = ty_lifetimes(program, &function.ret)
         .into_iter()
         .filter(|lifetime| lifetime != "'static")
         .collect::<Vec<_>>();
-    return_from_params(&return_lifetimes, param_lifetimes, &bounds)
+    let mut sources = return_from_params(&return_lifetimes, param_lifetimes, &bounds);
+    if let Some(inferred) = inferred {
+        // A single returned lifetime can use the body-inferred source set even
+        // when it has a name: `fn choose<'a>(a: &'a mut i64, b: &'a mut i64)
+        // -> &'a mut i64 { b }` only aliases `b`. Multiple distinct return
+        // lifetimes keep the type-directed map because one body summary cannot
+        // assign sources to each lifetime separately.
+        let single_return_lifetime = sources.len() == 1;
+        for (lifetime, params) in &mut sources {
+            if lifetime != "_" && !single_return_lifetime {
+                continue;
+            }
+            let filtered = params
+                .iter()
+                .copied()
+                .filter(|index| inferred.contains(index))
+                .collect::<Vec<_>>();
+            if !filtered.is_empty() {
+                *params = filtered;
+            }
+        }
+    }
+    sources
 }
 
 fn method_lifetime_summary(
@@ -724,6 +747,18 @@ fn verify_method_lifetime_contract(method: &InterfaceMethodLifetime) -> Vec<Stri
 
 impl ModuleInterface {
     pub fn from_program(program: &HirProgram, module: &str) -> Self {
+        let inferred_return_sources = crate::borrow::inferred_return_sources(program);
+        Self::from_program_with_inferred_sources(program, module, &inferred_return_sources)
+    }
+
+    /// Build an interface using a precomputed body-inferred return-source map.
+    /// Builds that emit many module interfaces should compute this once with
+    /// [`crate::borrow::inferred_return_sources`].
+    pub fn from_program_with_inferred_sources(
+        program: &HirProgram,
+        module: &str,
+        inferred_return_sources: &BTreeMap<FunctionId, BTreeSet<usize>>,
+    ) -> Self {
         let mut functions = Vec::new();
         for function in program.functions.values() {
             if function.module != module || function.is_closure || function.is_extern() {
@@ -767,6 +802,11 @@ impl ModuleInterface {
             } else {
                 Vec::new()
             };
+            let param_lifetimes = function
+                .params
+                .iter()
+                .map(|param| ty_lifetimes(program, &param.ty))
+                .collect::<Vec<_>>();
             functions.push(InterfaceFunction {
                 name: function.name.clone(),
                 symbol: function.abi.clone().unwrap_or_else(|| {
@@ -812,20 +852,13 @@ impl ModuleInterface {
                 higher_ranked_bounds: higher_ranked_bounds(program, &function.generics),
                 trait_bounds: trait_bounds(program, &function.generics),
                 lifetime_params: function_lifetime_params(&function.generics),
-                param_lifetimes: function
-                    .params
-                    .iter()
-                    .map(|param| ty_lifetimes(program, &param.ty))
-                    .collect::<Vec<_>>(),
+                param_lifetimes: param_lifetimes.clone(),
                 return_lifetimes: ty_lifetimes(program, &function.ret),
                 return_from_params: function_return_from_params(
                     program,
                     function,
-                    &function
-                        .params
-                        .iter()
-                        .map(|param| ty_lifetimes(program, &param.ty))
-                        .collect::<Vec<_>>(),
+                    &param_lifetimes,
+                    inferred_return_sources.get(&function.id),
                 ),
                 higher_ranked_params: function
                     .params
@@ -1151,7 +1184,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 10,
+            abi_version: 11,
         }
     }
 

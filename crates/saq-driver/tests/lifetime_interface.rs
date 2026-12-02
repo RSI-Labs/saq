@@ -1,7 +1,7 @@
 use saq_common::CompileOptions;
 use saq_driver::{compile_units, SourceUnit};
 use saq_semantic::interface::{check_cross_module_lifetimes, ModuleInterface};
-use saq_semantic::ty::Ty;
+use saq_semantic::ty::{Lifetime, Ty};
 use std::collections::BTreeMap;
 
 #[test]
@@ -205,4 +205,102 @@ export fn main() -> i64 {
             .any(|diagnostic| diagnostic.code == "B126"),
         "missing trait-method lifetime diagnostic: {diagnostics:?}"
     );
+}
+
+#[test]
+fn return_sources_are_body_inferred_for_elided_and_unified_lifetimes() {
+    let units = vec![
+        SourceUnit::new(
+            "lib.saq",
+            r#"module lib.flow;
+export fn first_ref(first: &i64, second: &i64) -> &i64 effect pure {
+    return first;
+}
+export fn second_ref(first: &i64, second: &i64) -> &i64 effect pure {
+    return second;
+}
+export fn forward_second(first: &i64, second: &i64) -> &i64 effect pure {
+    return second_ref(first, second);
+}
+export fn choose<'a>(first: &'a mut i64, second: &'a mut i64) -> &'a mut i64 effect pure {
+    return second;
+}
+"#,
+        ),
+        SourceUnit::new(
+            "main.saq",
+            r#"module app.main;
+import lib.flow;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.flow.choose(&mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#,
+        ),
+    ];
+    let result = compile_units(units, &CompileOptions::default());
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+
+    let library = interfaces.get("lib.flow").expect("library interface");
+    let function = |name: &str| {
+        library
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("first_ref").return_from_params,
+        vec![("_".to_string(), vec![0])]
+    );
+    assert_eq!(
+        function("second_ref").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("forward_second").return_from_params,
+        vec![("_".to_string(), vec![1])]
+    );
+    assert_eq!(
+        function("choose").return_from_params,
+        vec![("'a".to_string(), vec![1])]
+    );
+
+    let choose = function("choose");
+    let ref_a = Ty::Ref {
+        mutable: true,
+        lifetime: Lifetime::named("a"),
+        inner: Box::new(Ty::I64),
+    };
+    let ref_b = Ty::Ref {
+        mutable: true,
+        lifetime: Lifetime::named("b"),
+        inner: Box::new(Ty::I64),
+    };
+    assert!(library
+        .check_call_lifetimes_with_types(&program, choose, &[ref_a.clone(), ref_a.clone()], &ref_a,)
+        .is_ok());
+    assert!(library
+        .check_call_lifetimes_with_types(&program, choose, &[ref_a.clone(), ref_b], &ref_a,)
+        .is_err());
+    assert!(library
+        .check_call_lifetimes_with_types(&program, choose, &[ref_a.clone(), Ty::I64], &ref_a)
+        .is_err());
 }

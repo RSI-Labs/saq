@@ -127,5 +127,5 @@ fn main() -> i64 {
         .dictionary_layout
         .iter()
         .any(|entry| entry == "root_count_arg:0"));
-    assert_eq!(a.abi_version, 10);
+    assert_eq!(a.abi_version, 11);
 }

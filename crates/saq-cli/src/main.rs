@@ -456,9 +456,12 @@ fn main() {
             let Some(program) = result.program else {
                 fail(&result.diagnostics, &[]);
             };
+            let inferred = saq_semantic::borrow::inferred_return_sources(&program);
             for module in &program.modules {
                 let interface =
-                    saq_semantic::interface::ModuleInterface::from_program(&program, module);
+                    saq_semantic::interface::ModuleInterface::from_program_with_inferred_sources(
+                        &program, module, &inferred,
+                    );
                 println!("{}", interface.to_json());
             }
         }

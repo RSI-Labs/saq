@@ -514,8 +514,13 @@ impl Project {
 
         let mut interfaces = BTreeMap::new();
         let mut source_hashes = BTreeMap::new();
+        let inferred_return_sources = saq_semantic::borrow::inferred_return_sources(&program);
         for module in &self.order {
-            let interface = ModuleInterface::from_program(&program, module);
+            let interface = ModuleInterface::from_program_with_inferred_sources(
+                &program,
+                module,
+                &inferred_return_sources,
+            );
             interfaces.insert(module.clone(), interface);
             let source = self.sources.get(module).cloned().unwrap_or_default();
             let path = self

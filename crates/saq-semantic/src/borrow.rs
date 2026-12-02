@@ -38,6 +38,20 @@ pub fn check_program(program: &HirProgram) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// Body-inferred return-source sets for every function. These are the same
+/// flow-sensitive summaries the NLL checker uses at call sites, exposed so
+/// module interfaces can publish precise elided-lifetime metadata instead of
+/// conservatively tying every reference parameter.
+pub fn inferred_return_sources(program: &HirProgram) -> BTreeMap<FunctionId, BTreeSet<usize>> {
+    let mut summaries = RefSummaries::default();
+    summaries.build(program);
+    summaries
+        .by_id
+        .into_iter()
+        .map(|(id, summary)| (id, summary.params))
+        .collect()
+}
+
 type NodeId = usize;
 type LoanId = usize;
 type RefSet = BTreeSet<LoanId>;

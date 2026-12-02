@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 10
+  "abi_version": 11
 }
 ```
 
@@ -118,7 +118,11 @@ type-constructor parameters (`F<_>`), `higher_ranked_params` binder counts, and
 `return_from_params` (return lifetime -> parameter indices) and
 `param_has_reference`. Lifetime collection recursively traverses nested
 struct/enum fields with type and lifetime substitution, so `struct Outer {
-inner: Inner }` inherits `Inner`'s elided `&i64` as `_`. Structs expose
+inner: Inner }` inherits `Inner`'s elided `&i64` as `_`. For functions with one
+returned lifetime (named or elided), `return_from_params` is refined by the
+NLL body-inferred return-source summary: `fn choose<'a>(a: &'a mut i64, b: &'a
+mut i64) -> &'a mut i64 { b }` records `[["'a", [1]]]`, not `[0, 1]`. Multiple
+distinct return lifetimes keep the type-directed map. Structs expose
 `field_lifetimes`; enums expose `variant_lifetimes`. These fields form the
 stable lifetime/outlives ABI used by cross-module build-time validation of
 explicit, elided and higher-ranked flows.
@@ -168,10 +172,10 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 10` in every interface (drop specialization metadata,
+- `abi_version = 11` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
   lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
-  and lifetime contracts).
+  body-inferred return sources, and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

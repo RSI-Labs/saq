@@ -83,7 +83,12 @@ union-find-style table with occurs check.
   binder count mismatches. Trait and dynamic calls use per-method
   `method_lifetimes` summaries; trait lifetime parameters are treated as
   external inputs because `Self` may carry them, and dynamic receivers are
-  normalized to a synthetic reference before checking.
+  normalized to a synthetic reference before checking. The NLL return-flow
+  tracer is exposed as `inferred_return_sources`; for functions with one
+  returned lifetime the interface replaces the type-directed source set with
+  the body-inferred set, so elided aliases such as
+  `fn second(a: &i64, b: &i64) -> &i64 { b }` publish `[1]` rather than
+  `[0, 1]`.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;
