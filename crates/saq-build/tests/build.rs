@@ -855,6 +855,101 @@ fn semver_registry_resolution_lockfile_and_vendor_are_reproducible() {
 }
 
 #[test]
+fn hosted_registry_discovery_and_health_failover() {
+    let registry_a_dir = tempfile::tempdir().unwrap();
+    let mut config_a = saq_server::ServerConfig::default();
+    config_a.bind = "127.0.0.1:0".into();
+    config_a.root = registry_a_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    let server_a = saq_server::Server::bind(config_a).unwrap();
+    let addr_a = server_a.addr.to_string();
+    let url_a = format!("http://{addr_a}");
+    let handle_a = server_a.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let registry_b_dir = tempfile::tempdir().unwrap();
+    let mut config_b = saq_server::ServerConfig::default();
+    config_b.bind = "127.0.0.1:0".into();
+    config_b.root = registry_b_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config_b.registry_mirrors = vec![url_a.clone()];
+    let server_b = saq_server::Server::bind(config_b).unwrap();
+    let addr_b = server_b.addr.to_string();
+    let url_b = format!("http://{addr_b}");
+    let handle_b = server_b.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let discovery = registry_request(&addr_b, "GET", "/v1/discovery", None);
+    let discovery = String::from_utf8_lossy(&discovery);
+    assert!(discovery.contains("saq-registry"), "{discovery}");
+    assert!(discovery.contains(&url_a), "{discovery}");
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = hex_encode(key.public_key().as_ref());
+    publish_package(
+        &addr_a,
+        Some(&key),
+        "mathlib",
+        "1.0.0",
+        &[
+            (
+                "saq.toml",
+                "[package]\nname = \"mathlib\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "src/math.saq",
+                "module lib.math;\nexport fn answer() -> i64 effect pure { return 42; }\n",
+            ),
+        ],
+    );
+
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    write(
+        &root.join("saq.toml"),
+        &format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[registry]
+url = "{primary}"
+mirrors = ["{url_b}"]
+public_key = "{public_key}"
+
+[dependencies]
+mathlib = {{ version = "^1.0" }}
+"#
+        ),
+    );
+    write(
+        &root.join("src/main.saq"),
+        "module app.main;\nimport lib.math;\nexport fn main() -> i64 { print(lib.math.answer()); print(\"\\n\"); return 0; }\n",
+    );
+    let mut project = Project::load(root).unwrap();
+    assert_eq!(project.resolved_packages.len(), 1);
+    let executable = root.join("app");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    handle_b.stop();
+    handle_a.stop();
+}
+
+#[test]
 fn registry_reports_missing_versions_and_bad_signatures() {
     let server_dir = tempfile::tempdir().unwrap();
     let mut config = saq_server::ServerConfig::default();

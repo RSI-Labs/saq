@@ -103,7 +103,7 @@ local = { path = "../local", version = "0.1.0" }
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
 - registry 依赖按 semver 选择最高兼容版本，解析结果写入 `saq.lock`，包含版本、BLAKE3 checksum、签名和依赖闭包；后续构建优先复用 lockfile 与 bundle cache；
-- registry 支持 HTTPS、bearer token、CA 校验和有序 mirror fallback；`saq publish` 可从包目录生成 bundle、用 Ed25519 PKCS#8 key 签名并发布；
+- registry 支持 HTTPS、bearer token、CA 校验、`/v1/discovery` mirror 自动发现和 health/cooldown failover；`saq publish` 可从包目录生成 bundle、用 Ed25519 PKCS#8 key 签名并发布；
 - registry bundle 是确定性 JSON `{name, version, files}`，可选 Ed25519 detached signature；
 - `saq vendor` 将解析后的 registry package 复制到 `vendor/<name>-<version>`；离线构建优先使用 vendor，并继续复用 lockfile；
 - 传递依赖、cache 复用、版本无解、错误签名和离线 vendor 都有集成测试。
@@ -184,7 +184,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 - 53 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 87 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
-- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
+- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror discovery/health failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
 
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 103 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 104 passed, 1 ignored
 ./target/debug/saq test .                    # 53 passed
 ```
 
@@ -227,11 +227,11 @@ draft/                  原始设计稿
 
 - `await` 支持嵌套在二元表达式、函数调用参数、struct/enum/array 字面量、`if`/`match`/循环条件与短路表达式中；codegen 前会做 ANF lowering，把跨 await 的临时值放入 async frame。
 - `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
-- package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、mirror fallback、`saq.lock` 和 `saq vendor`，但还没有公共 hosted registry 服务或 mirror 自动发现。
+- package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、`/v1/discovery` mirror 自动发现、health/cooldown failover、`saq.lock` 和 `saq vendor`。`saq server` 可直接作为 hosted registry/global cache；公共托管服务和全局 key distribution 仍需部署运维。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
 - 函数/struct/type path 支持显式 lifetime 参数与 `&'a T` / `&'a mut T` 标注；`'a: 'b` bounds（含 where 子句）参与返回 lifetime 检查，类型参数 `T: 'a` 在泛型函数调用和 named-type 实例化处校验，named-type lifetime args 会替换进 struct field 类型，`for<'a> fn(...) -> ...` higher-ranked function types 会进入 HIR/ABI 并参与 NLL 返回值传播，`T: for<'a> Trait<'a>` 形式的 higher-ranked trait bound 及 lifetime-parameterized trait path 会保留并参与 impl/bound 检查。`dyn Trait<'a>` 的 lifetime 参数、vtable 选择和动态方法 lifetime 替换已实现；supertrait trait-object upcasting 和 concrete-over-blanket impl specialization 已实现。通用 coherence/negative reasoning、非连续 vtable 的复杂 upcast 和跨外部 crate 的 whole-program lifetime 推理仍未实现。
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承、generic bound 上的 `T.Item` projection、concrete-over-blanket specialization，以及 supertrait trait-object upcasting；通用 specialization coherence 和更复杂的 projection 仍不支持。
-- remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
+- remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 TLS mirror 运维仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
 - `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用稳定 handle indirection + semispace moving/compacting collector。同步函数与 async frame 中的直接/聚合 `Gc<T>` 字段由编译器生成精确 root maps；task destroy 会注销 frame roots。`gc_collect_concurrent()` 在线程中执行并受 mutex/root-map 同步保护；`alloc/free` 仍是显式 raw 内存 API。
 

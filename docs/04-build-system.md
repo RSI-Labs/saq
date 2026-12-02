@@ -50,8 +50,13 @@ server, every request needs `Authorization: Bearer <token>`:
 - `GET /v1/packages/<name>/<version>` → bundle bytes
 - `POST /v1/packages` → publish `{name, version, bundle, signature}`
 
-The client tries the configured `url` first and then each `mirrors` entry for
-both index and download requests. A mirror response is still checked against the
+The client tries the configured `url` and each `mirrors` entry for both index
+and download requests. It also calls `/v1/discovery` on the primary or configured
+mirrors and merges advertised mirror URLs into the source set for the discovery
+TTL. Each source has in-process health state (failures, latency, cooldown):
+failed endpoints are demoted, retried with exponential backoff/cooldown, and
+re-promoted after a success. Empty index responses from one mirror do not stop
+the search; the next source is queried. A mirror response is still checked against the
 index checksum and Ed25519 signature, so a stale or tampered mirror cannot inject
 different package bytes. The lockfile keeps the logical primary source; lockfile
 reuse also uses mirror fallback.

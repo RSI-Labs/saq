@@ -116,6 +116,9 @@ enum Command {
         root: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Mirror URL advertised through `/v1/discovery` (repeatable).
+        #[arg(long = "mirror")]
+        mirrors: Vec<String>,
     },
 }
 
@@ -402,7 +405,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Command::Server { bind, root, config } => {
+        Command::Server {
+            bind,
+            root,
+            config,
+            mirrors,
+        } => {
             let mut settings = if let Some(config) = config {
                 saq_server::ServerConfig::load_or_default(&config).unwrap_or_default()
             } else {
@@ -413,6 +421,9 @@ fn main() {
             }
             if let Some(root) = root {
                 settings.root = root;
+            }
+            if !mirrors.is_empty() {
+                settings.registry_mirrors = mirrors;
             }
             let server = match saq_server::Server::bind(settings) {
                 Ok(server) => server,

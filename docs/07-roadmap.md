@@ -58,10 +58,11 @@ the resolver recursively resolves transitive registry dependencies and picks one
 version per package name. Vendored/package/bundle caches are checked before the
 index, so lockfile reuse and offline builds avoid network access.
 
-TLS/bearer auth, authenticated publish, Ed25519 signatures, lockfile pinning and
-ordered mirror fallback are implemented. The remaining distribution work is a
-public hosted registry service, mirror discovery/health policy and key
-distribution, not the local resolution/download/vendor path.
+TLS/bearer auth, authenticated publish, Ed25519 signatures, lockfile pinning,
+hosted `saq-server` registry endpoints, `/v1/discovery` mirror advertisement and
+health/cooldown failover are implemented. The remaining distribution work is
+public multi-region deployment, global key distribution and operational mirror
+policy, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
@@ -83,7 +84,7 @@ distribution, not the local resolution/download/vendor path.
    error combinators.
 2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
-   public hosted registry/mirror discovery, Windows.
+   public multi-region registry deployment, Windows.
 4. **Tooling**: LSP diagnostics/completion/definition, formatter, docs,
    coverage of @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface

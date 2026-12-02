@@ -92,9 +92,10 @@ input/output boundary and can be cached independently.
    whole-program propagation across external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
-   trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.
-   A public hosted registry, mirror discovery and publishing policy remain
-   future work.
+   trees are implemented over HTTP/HTTPS with bearer auth. `saq-server` exposes
+   `/v1/discovery` mirror advertisements; clients merge discovered mirrors and
+   demote failed sources with exponential cooldown. Public hosted deployment and
+   global key distribution remain operational work.
 5. **Deterministic drops plus opt-in smart pointers.** Strings, closures,
    tasks, aggregates and `Rc<T>` have deterministic drop glue. `Rc<T>` uses a
    reference-counted header; `Gc<T>` uses stable handles plus a semispace

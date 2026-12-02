@@ -22,6 +22,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use saq_common::{hash_bytes, Diagnostic};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::File;
@@ -29,7 +30,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
@@ -165,10 +166,26 @@ pub struct ResolvePaths<'a> {
 }
 
 #[derive(Clone, Debug, Default)]
+struct SourceHealth {
+    failures: u32,
+    successes: u64,
+    cooldown_until: Option<Instant>,
+    last_latency_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DiscoveryCache {
+    mirrors: Vec<String>,
+    expires: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct RegistryTransport {
     mirrors: Vec<String>,
     ca_cert: Option<PathBuf>,
     token: Option<String>,
+    health: RefCell<BTreeMap<String, SourceHealth>>,
+    discovered: RefCell<BTreeMap<String, DiscoveryCache>>,
 }
 
 impl RegistryTransport {
@@ -218,18 +235,130 @@ impl RegistryTransport {
             mirrors,
             ca_cert,
             token,
+            health: RefCell::new(BTreeMap::new()),
+            discovered: RefCell::new(BTreeMap::new()),
         })
     }
 
+    fn record_success(&self, source: &str, elapsed: Duration) {
+        let mut health = self.health.borrow_mut();
+        let entry = health.entry(source.to_string()).or_default();
+        entry.failures = 0;
+        entry.successes += 1;
+        entry.cooldown_until = None;
+        entry.last_latency_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+    }
+
+    fn record_failure(&self, source: &str) {
+        let mut health = self.health.borrow_mut();
+        let entry = health.entry(source.to_string()).or_default();
+        entry.failures = entry.failures.saturating_add(1);
+        let shift = entry.failures.saturating_sub(1).min(6);
+        let cooldown =
+            Duration::from_millis(50u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(2));
+        entry.cooldown_until = Some(Instant::now() + cooldown);
+    }
+
+    fn refresh_discovery(&self, primary: &str) {
+        let now = Instant::now();
+        if self
+            .discovered
+            .borrow()
+            .get(primary)
+            .and_then(|cache| cache.expires)
+            .map(|expires| expires > now)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut candidates = vec![primary.trim_end_matches('/').to_string()];
+        for mirror in &self.mirrors {
+            if !candidates.contains(mirror) {
+                candidates.push(mirror.clone());
+            }
+        }
+        let mut discovered = Vec::new();
+        let mut ttl = 30u64;
+        for candidate in candidates {
+            let started = Instant::now();
+            match http_get_once(&candidate, "/v1/discovery", self) {
+                Ok(bytes) => {
+                    self.record_success(&candidate, started.elapsed());
+                    if let Ok(document) = serde_json::from_slice::<DiscoveryDocument>(&bytes) {
+                        ttl = document.ttl_seconds.clamp(1, 300);
+                        for mirror in document.mirrors {
+                            let mirror = mirror.trim_end_matches('/').to_string();
+                            if !mirror.is_empty()
+                                && (mirror.starts_with("http://")
+                                    || mirror.starts_with("https://")
+                                    || !mirror.contains("://"))
+                                && !discovered.contains(&mirror)
+                            {
+                                discovered.push(mirror);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if !error.contains("HTTP 4") {
+                        self.record_failure(&candidate);
+                    }
+                }
+            }
+        }
+        self.discovered.borrow_mut().insert(
+            primary.to_string(),
+            DiscoveryCache {
+                mirrors: discovered,
+                expires: Some(Instant::now() + Duration::from_secs(ttl)),
+            },
+        );
+    }
+
     fn sources(&self, primary: &str) -> Vec<String> {
+        self.refresh_discovery(primary);
         let mut sources = vec![primary.trim_end_matches('/').to_string()];
         for mirror in &self.mirrors {
             if !sources.contains(mirror) {
                 sources.push(mirror.clone());
             }
         }
+        if let Some(cache) = self.discovered.borrow().get(primary) {
+            for mirror in &cache.mirrors {
+                if !sources.contains(mirror) {
+                    sources.push(mirror.clone());
+                }
+            }
+        }
+        let health = self.health.borrow();
+        let now = Instant::now();
+        sources.sort_by_key(|source| {
+            let entry = health.get(source);
+            let cooling = entry
+                .and_then(|entry| entry.cooldown_until)
+                .map(|until| until > now)
+                .unwrap_or(false);
+            (
+                cooling,
+                entry.map(|entry| entry.failures).unwrap_or(0),
+                entry.map(|entry| entry.last_latency_ms).unwrap_or(u64::MAX),
+            )
+        });
         sources
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscoveryDocument {
+    #[serde(default)]
+    mirrors: Vec<String>,
+    #[serde(default = "default_discovery_ttl")]
+    ttl_seconds: u64,
+}
+
+fn default_discovery_ttl() -> u64 {
+    30
 }
 
 /// Resolve all registry requirements for a project and materialize their source
@@ -1086,16 +1215,48 @@ fn fetch_index(
     name: &str,
     transport: &RegistryTransport,
 ) -> Result<IndexResponse, String> {
-    let bytes = http_get(source, &format!("/v1/packages/{name}"), transport)?;
-    let index: IndexResponse = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid registry index for `{name}`: {error}"))?;
-    if !index.name.is_empty() && index.name != name {
-        return Err(format!(
-            "registry returned index for `{}` when `{name}` was requested",
-            index.name
-        ));
+    let endpoint = format!("/v1/packages/{name}");
+    let mut empty_index = None;
+    let mut last_error = String::new();
+    for candidate in transport.sources(source) {
+        for attempt in 0..2 {
+            let started = Instant::now();
+            match http_get_once(&candidate, &endpoint, transport) {
+                Ok(bytes) => {
+                    transport.record_success(&candidate, started.elapsed());
+                    let index: IndexResponse = serde_json::from_slice(&bytes)
+                        .map_err(|error| format!("invalid registry index for `{name}`: {error}"))?;
+                    if !index.name.is_empty() && index.name != name {
+                        last_error = format!(
+                            "registry returned index for `{}` when `{name}` was requested",
+                            index.name
+                        );
+                        break;
+                    }
+                    if !index.versions.is_empty() {
+                        return Ok(index);
+                    }
+                    if empty_index.is_none() {
+                        empty_index = Some(index);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if !error.contains("HTTP 4") {
+                        transport.record_failure(&candidate);
+                    }
+                    last_error = format!("{candidate}: {error}");
+                    if attempt < 1 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
     }
-    Ok(index)
+    if let Some(index) = empty_index {
+        return Ok(index);
+    }
+    Err(last_error)
 }
 
 fn download_bundle(
@@ -1115,9 +1276,16 @@ fn http_get(
     let mut last = String::new();
     for candidate in transport.sources(source) {
         for attempt in 0..2 {
+            let started = Instant::now();
             match http_get_once(&candidate, endpoint, transport) {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    transport.record_success(&candidate, started.elapsed());
+                    return Ok(bytes);
+                }
                 Err(error) => {
+                    if !error.contains("HTTP 4") {
+                        transport.record_failure(&candidate);
+                    }
                     last = format!("{candidate}: {error}");
                     if attempt < 1 {
                         std::thread::sleep(Duration::from_millis(20));
@@ -1321,6 +1489,8 @@ pub fn publish_bundle(
         mirrors: Vec::new(),
         ca_cert,
         token,
+        health: RefCell::new(BTreeMap::new()),
+        discovered: RefCell::new(BTreeMap::new()),
     };
     http_post(registry, "/v1/packages", &body, &transport)
 }

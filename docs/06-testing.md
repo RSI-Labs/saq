@@ -126,7 +126,9 @@ zero net allocations.
   capacity limits concurrent actions, and a resource-cost-too-large action stays
   queued;
 - registry TLS/auth/mirror: authenticated Ed25519 publish over HTTPS, dead
-  primary + live mirror fallback, lockfile regeneration after a tampered
+  primary + live mirror fallback, `/v1/discovery` advertised mirror resolution
+  through a dead primary, health/cooldown source ordering, empty-index mirror
+  continuation, lockfile regeneration after a tampered
   checksum, and bad-signature rejection (`B116`);
 - cross-module generic dictionary ABI: opaque `identity<T>` and
   `apply<T: Scale>` run through `saq_erased_*`, the caller IR contains a
@@ -185,9 +187,9 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (52 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface test |
-| build | 3 unit + 13 integration |
+| build | 3 unit + 14 integration |
 | server | 12 integration |
-| **Total test functions** | 104 Rust test functions (103 passed, 1 native-conformance runner ignored) + 53 native conformance programs + 87 diagnostic cases + fuzz |
+| **Total test functions** | 105 Rust test functions (104 passed, 1 native-conformance runner ignored) + 53 native conformance programs + 87 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -47,6 +47,9 @@ pub struct ServerConfig {
     /// Optional bearer token required by every `/v1/*` API request.
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// Mirrors advertised by `GET /v1/discovery`.
+    #[serde(default)]
+    pub registry_mirrors: Vec<String>,
 }
 
 fn default_cache_size() -> u64 {
@@ -84,6 +87,7 @@ impl Default for ServerConfig {
             tls_cert: None,
             tls_key: None,
             auth_token: None,
+            registry_mirrors: Vec::new(),
         }
     }
 }
@@ -1429,6 +1433,18 @@ fn route(
     state.state.metrics.requests += 1;
     if method == "GET" && path == "/v1/status" {
         return Response::Json(200, state.status_json());
+    }
+    if method == "GET" && path == "/v1/discovery" {
+        return Response::Json(
+            200,
+            serde_json::json!({
+                "service": "saq-registry",
+                "version": "0.1.0",
+                "registry": state.state.config.bind,
+                "mirrors": state.state.config.registry_mirrors,
+                "ttl_seconds": 30,
+            }),
+        );
     }
     if method == "POST" && path == "/v1/packages" {
         let value = serde_json::from_slice::<serde_json::Value>(body)
