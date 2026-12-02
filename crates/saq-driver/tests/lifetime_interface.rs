@@ -1365,3 +1365,163 @@ fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn partial_hkt_application_and_supertrait_closure() {
+    let library = r#"module lib.hktpartial;
+export struct Box<T> { value: T; }
+export struct Pair<A, B> { first: A, second: B; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+export fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+export trait Parent { type Apply<F<_>>; }
+export trait Child: Parent {}
+export struct ChildIdentity {}
+impl Parent for ChildIdentity {
+    type Apply<F<_>> = F<i64>;
+}
+impl Child for ChildIdentity {}
+export fn child_apply<T: Child>(value: T.Apply<Box>) -> i64 effect pure {
+    return 0;
+}
+"#;
+    let main = r#"module app.main;
+import lib.hktpartial;
+export fn main() -> i64 {
+    let value = lib.hktpartial.Pair {
+        first: 5i64,
+        second: lib.hktpartial.Box { value: 7i64 }
+    };
+    let passed = lib.hktpartial.passthrough<lib.hktpartial.Identity, lib.hktpartial.Pair<i64>, lib.hktpartial.Box>(value);
+    print(passed.first);
+    print("\n");
+    print(passed.second.value);
+    print("\n");
+    print(lib.hktpartial.child_apply<lib.hktpartial.ChildIdentity>(
+        lib.hktpartial.Box { value: 3i64 }
+    ));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.hktpartial").expect("library interface");
+    let child = library_interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Child")
+        .expect("Child interface");
+    assert_eq!(child.supertraits, vec!["Parent".to_string()]);
+    let parent = library_interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Parent")
+        .expect("Parent interface");
+    assert_eq!(
+        parent.associated_type_constructors,
+        vec![("Apply".to_string(), vec![("F".to_string(), 1)])]
+    );
+
+    let bad_super = r#"module lib.bad_super;
+struct Box<T> { value: T; }
+trait Parent { type Apply<T>; }
+trait Child: Parent {}
+fn bad<T: Child>(value: T.Apply<Box>) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", bad_super)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "S024"),
+        "supertrait kind resolution accepted a constructor for a type parameter: {:?}",
+        result.diagnostics
+    );
+
+    let full_application = r#"module app.bad;
+struct Box<T> { value: T; }
+struct Pair<A, B> { first: A, second: B; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+fn main() -> i64 {
+    let value = Pair { first: 1i64, second: Box { value: 2i64 } };
+    let passed = passthrough<Identity, Pair<i64, i64>, Box>(value);
+    return passed.first;
+}
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", full_application)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "fully applied constructor was accepted as a higher-rank argument: {:?}",
+        result.diagnostics
+    );
+
+    let over_application = r#"module app.bad;
+struct Box<T> { value: T; }
+struct Triple<A, B, C> { first: A, second: B, third: C; }
+trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+fn main() -> i64 {
+    let value = Triple { first: 1i64, second: 2i64, third: 3i64 };
+    let passed = passthrough<Identity, Triple<i64, i64, i64>, Box>(value);
+    return passed.first;
+}
+"#;
+    let result = compile_units(
+        vec![SourceUnit::new("main.saq", over_application)],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T129"),
+        "over-applied constructor was accepted: {:?}",
+        result.diagnostics
+    );
+}

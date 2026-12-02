@@ -114,9 +114,15 @@ Higher-rank coverage (`cross_module_higher_rank_hkt_projections` and
 `higher_rank_and_bound_resolved_hkt_projection`) passes constructor parameters
 through `T.Apply<F, G>`, instantiates `passthrough<Identity, Box, Box>`, and
 checks nested lowering. Bound-directed kind resolution distinguishes two traits
-with same-named `Apply` but different kinds. Non-constructor arguments, bare
-constructors used as type arguments, wrong constructor arity, and a
-constructor under a type-kinded bound report `T129`/`S024`. Cross-module lifetime coverage builds `lib.lifetime` with
+with same-named `Apply` but different kinds, and resolves `Parent::Apply`
+through `Child: Parent` supertrait closure. Partial application coverage
+(`cross_module_partial_hkt_and_supertrait_kinds` and
+`partial_hkt_application_and_supertrait_closure`) uses `Pair<i64>` as a unary
+constructor, lowers `F<G<i64>>` to `Pair<i64, Box<i64>>`, and exercises
+supertrait-bound associated projections. Non-constructor arguments, bare
+constructors used as type arguments, full/over-application in constructor
+position, wrong constructor arity, and a constructor under a type-kinded bound
+report `T129`/`S024`. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
 `return_lifetimes`, `return_from_params`, `param_has_reference`, `field_lifetimes` and `abi_version=16`
@@ -308,10 +314,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 10 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 33 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 11 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 34 integration |
 | server | 12 integration |
-| **Total test functions** | 135 Rust test functions (134 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 137 Rust test functions (136 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

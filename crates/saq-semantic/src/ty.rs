@@ -861,14 +861,22 @@ impl Inference {
                 Ty::Ctor {
                     name: a_name,
                     arity: a_arity,
-                    ..
+                    template: a_template,
                 },
                 Ty::Ctor {
                     name: b_name,
                     arity: b_arity,
-                    ..
+                    template: b_template,
                 },
-            ) if a_name == b_name && a_arity == b_arity => UnifyResult::Ok,
+            ) if a_name == b_name && a_arity == b_arity => {
+                if a_template == b_template {
+                    UnifyResult::Ok
+                } else {
+                    UnifyResult::Error(
+                        "partially applied type constructors have different fixed arguments".into(),
+                    )
+                }
+            }
             (
                 Ty::Assoc {
                     base: a_base,

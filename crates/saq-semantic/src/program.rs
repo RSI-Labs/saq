@@ -2308,45 +2308,79 @@ impl ProgramContext {
     /// type through the base parameter's trait bounds. A base generic without
     /// bound information never falls back to a global name lookup.
     fn associated_type_kinds(
-        &self,
+        &mut self,
         base: &str,
         name: &str,
         generic_params: &[String],
     ) -> Option<Vec<GenericKind>> {
-        let Some(bounds) = self.type_bounds.get(base) else {
-            return None;
-        };
+        let bounds = self.type_bounds.get(base)?.clone();
         let _ = generic_params;
         let mut found: Option<Vec<GenericKind>> = None;
+        let mut ambiguous = false;
+        let mut seen = BTreeSet::new();
         for trait_id in bounds {
-            let Some(trait_decl) = self.traits.get(trait_id) else {
+            self.collect_associated_type_kinds(
+                &trait_id,
+                name,
+                &mut seen,
+                &mut found,
+                &mut ambiguous,
+            );
+        }
+        if ambiguous {
+            None
+        } else {
+            found
+        }
+    }
+
+    fn collect_associated_type_kinds(
+        &mut self,
+        trait_id: &str,
+        name: &str,
+        seen: &mut BTreeSet<TraitId>,
+        found: &mut Option<Vec<GenericKind>>,
+        ambiguous: &mut bool,
+    ) {
+        if !seen.insert(trait_id.to_string()) {
+            return;
+        }
+        let module = self
+            .trait_modules
+            .get(trait_id)
+            .cloned()
+            .unwrap_or_default();
+        let Some(trait_decl) = self.traits.get(trait_id).cloned() else {
+            return;
+        };
+        for associated in &trait_decl.associated_types {
+            if associated.name != name {
                 continue;
-            };
-            for associated in &trait_decl.associated_types {
-                if associated.name != name {
-                    continue;
-                }
-                let kinds = associated
-                    .generics
-                    .iter()
-                    .filter_map(|param| match param.kind {
-                        GenericParamKind::Type => Some(GenericKind::Type),
-                        GenericParamKind::TypeConstructor(arity) => {
-                            Some(GenericKind::Constructor(arity))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(existing) = &found {
-                    if existing != &kinds {
-                        return None;
+            }
+            let kinds = associated
+                .generics
+                .iter()
+                .filter_map(|param| match param.kind {
+                    GenericParamKind::Type => Some(GenericKind::Type),
+                    GenericParamKind::TypeConstructor(arity) => {
+                        Some(GenericKind::Constructor(arity))
                     }
-                } else {
-                    found = Some(kinds);
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if let Some(existing) = found {
+                if existing != &kinds {
+                    *ambiguous = true;
                 }
+            } else {
+                *found = Some(kinds);
             }
         }
-        found
+        for supertrait in &trait_decl.supertraits {
+            if let Ok(Some(id)) = self.resolve_trait_id(&module, supertrait) {
+                self.collect_associated_type_kinds(&id, name, seen, found, ambiguous);
+            }
+        }
     }
 
     fn resolve_args(
@@ -2537,14 +2571,14 @@ impl ProgramContext {
             .at(ty.span));
         };
         if path.segments.len() == 1 && generics.contains(&path.last().to_string()) {
+            if !args.is_empty() {
+                return Err(Diagnostic::error(
+                    "T129",
+                    "type-constructor parameters cannot be partially applied",
+                )
+                .at(ty.span));
+            }
             return Ok(Ty::Param(path.last().to_string()));
-        }
-        if !args.is_empty() {
-            return Err(Diagnostic::error(
-                "T129",
-                "type-constructor arguments must be written without `<...>`",
-            )
-            .at(ty.span));
         }
         let Some((target_module, name, public)) =
             self.resolve_qualified_symbol(module, &path.segments)
@@ -2608,27 +2642,44 @@ impl ProgramContext {
                     .at(path.span),
             );
         }
-        let placeholders = (0..arity)
+        let supplied = if args.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_args(module, args, generics, None, 0)?
+        };
+        if supplied.len() >= arity {
+            return Err(Diagnostic::error(
+                "T129",
+                format!(
+                    "partial type-constructor application `{name}` must supply fewer than {arity} type argument(s)"
+                ),
+            )
+            .at(ty.span));
+        }
+        let remaining = arity - supplied.len();
+        let placeholders = (0..remaining)
             .map(|index| Ty::Param(format!("$ctor{index}")))
             .collect::<Vec<_>>();
+        let mut template_args = supplied;
+        template_args.extend(placeholders);
         let template = if is_struct {
             Ty::Struct(TypePath {
                 module: target_module,
                 name: name.clone(),
                 lifetimes: Vec::new(),
-                args: placeholders,
+                args: template_args,
             })
         } else {
             Ty::Enum(TypePath {
                 module: target_module,
                 name: name.clone(),
                 lifetimes: Vec::new(),
-                args: placeholders,
+                args: template_args,
             })
         };
         Ok(Ty::Ctor {
             name,
-            arity,
+            arity: remaining,
             template: Box::new(template),
         })
     }

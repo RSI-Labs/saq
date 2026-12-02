@@ -163,10 +163,12 @@ Associated type constructors are listed separately, for example
 `associated_type_constructors: [["Apply", [["F", 1], ["G", 1]]]]`; a projection
 such as `T.Apply<Box, Box>` resolves both arguments as constructors, substitutes
 them into the impl template (`F<G<i64>>`), and lowers to the applied concrete
-type. Kinds are selected by the base parameter's `trait_bounds` entry, so
-same-named associated types in different traits do not collide. Constructor
-parameters may appear in projection arguments (`T.Apply<F, G>`) and are
-substituted at call instantiation. Each trait
+type. Kinds are selected by the base parameter's `trait_bounds` entry and the
+full supertrait closure, so same-named associated types in different traits do
+not collide. Constructor parameters may appear in projection arguments
+(`T.Apply<F, G>`) and are substituted at call instantiation. A partially
+applied constructor such as `Pair<i64>` records the remaining arity in its
+`Ty::Ctor` template and is completed by projection/call substitution. Each trait
 also carries `method_lifetimes`, one summary per method with
 `param_lifetimes`, `return_lifetimes`, `return_from_params`,
 `param_has_reference`, `higher_ranked_params` and `trait_lifetimes`. Trait

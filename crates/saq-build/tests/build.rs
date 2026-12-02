@@ -506,6 +506,96 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_partial_hkt_and_supertrait_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "hktpartial"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.hktpartial;
+export struct Box<T> { value: T; }
+export struct Pair<A, B> { first: A, second: B; }
+export trait Nested {
+    type Apply<F<_>, G<_>>;
+}
+export struct Identity {}
+impl Nested for Identity {
+    type Apply<F<_>, G<_>> = F<G<i64>>;
+}
+export fn passthrough<T: Nested, F<_>, G<_>>(
+    value: T.Apply<F, G>,
+) -> T.Apply<F, G> effect pure {
+    return value;
+}
+export trait Parent { type Apply<F<_>>; }
+export trait Child: Parent {}
+export struct ChildIdentity {}
+impl Parent for ChildIdentity {
+    type Apply<F<_>> = F<i64>;
+}
+impl Child for ChildIdentity {}
+export fn child_apply<T: Child>(value: T.Apply<Box>) -> i64 effect pure {
+    return 0;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.hktpartial;
+export fn main() -> i64 {
+    let value = lib.hktpartial.Pair {
+        first: 5i64,
+        second: lib.hktpartial.Box { value: 7i64 }
+    };
+    let passed = lib.hktpartial.passthrough<lib.hktpartial.Identity, lib.hktpartial.Pair<i64>, lib.hktpartial.Box>(value);
+    print(passed.first);
+    print("\n");
+    print(passed.second.value);
+    print("\n");
+    print(lib.hktpartial.child_apply<lib.hktpartial.ChildIdentity>(
+        lib.hktpartial.Box { value: 3i64 }
+    ));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("hktpartial");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "5\n7\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_hktpartial.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let parent = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Parent")
+        .expect("Parent interface");
+    assert_eq!(
+        parent["associated_type_constructors"],
+        serde_json::json!([["Apply", [["F", 1]]]])
+    );
+    let child = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Child")
+        .expect("Child interface");
+    assert_eq!(child["supertraits"], serde_json::json!(["Parent"]));
+}
+
+#[test]
 fn cross_module_higher_rank_hkt_projections() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

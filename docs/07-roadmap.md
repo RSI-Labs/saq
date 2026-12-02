@@ -69,8 +69,7 @@ policy, not the local resolution/download/vendor path.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - Call-site symbolic reasoning for predicates whose arguments are not
-  compile-time constants, plus partially-applied constructor projections that
-  split a binary constructor into unary arguments.
+  compile-time constants.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.
