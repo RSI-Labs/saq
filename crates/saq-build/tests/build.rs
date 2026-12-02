@@ -1278,6 +1278,108 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_generic_trait_and_iteration_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "generictrait"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.generictrait;
+export trait Check {
+    fn ready(self: &Self, flag: bool) -> bool;
+}
+export struct Widget {}
+impl Check for Widget {
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.generictrait;
+fn generic_use<T: lib.generictrait.Check>(value: &T, flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if value.ready(flag) {
+        let selected = lib.generictrait.choose(flag, &mut first, &mut second);
+        *selected = 50;
+        second = 51;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_iterations() -> i64 {
+    let mut ready = false;
+    let mut done = false;
+    let mut iterations: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while !done {
+        ready = true;
+        iterations = iterations + 1;
+        if iterations >= 3 {
+            done = true;
+        }
+    }
+    let selected = lib.generictrait.choose(ready, &mut first, &mut second);
+    *selected = 52;
+    second = 53;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    let widget = lib.generictrait.Widget {};
+    print(generic_use(&widget, true));
+    print("\n");
+    print(use_iterations());
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("generictrait");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "51\n50\n0\n53\n52\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_generictrait.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let check = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Check")
+        .expect("Check interface");
+    assert_eq!(
+        check["method_predicates"],
+        serde_json::json!([["ready", {"kind": "bool_param", "index": 1}]])
+    );
+}
+
+#[test]
 fn cross_module_trait_and_invariant_predicates() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

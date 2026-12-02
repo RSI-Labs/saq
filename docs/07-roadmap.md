@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Full multi-iteration loop fixed points and predicate summaries through
-  generic/associated trait projections.
+- Iteration-value-dependent fixed points and predicate summaries through
+  associated-type projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

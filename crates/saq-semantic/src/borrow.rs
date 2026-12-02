@@ -1425,17 +1425,23 @@ impl<'a> BorrowChecker<'a> {
                     method,
                     self_ty,
                 } => {
-                    let method_name = self
-                        .program
-                        .traits
-                        .get(trait_id)?
-                        .methods
-                        .get(*method)?
-                        .name
-                        .clone();
-                    let (implementation, _) = self.program.find_impl(trait_id, self_ty)?;
-                    let function_id = implementation.methods.get(&method_name)?;
-                    let predicate = self.summaries.predicate(function_id)?;
+                    let implementor = self.program.find_impl(trait_id, self_ty);
+                    if let Some((implementation, _)) = implementor {
+                        let method_name = self
+                            .program
+                            .traits
+                            .get(trait_id)?
+                            .methods
+                            .get(*method)?
+                            .name
+                            .clone();
+                        if let Some(function_id) = implementation.methods.get(&method_name) {
+                            if let Some(predicate) = self.summaries.predicate(function_id) {
+                                return self.caller_predicate_from_formal(predicate, args);
+                            }
+                        }
+                    }
+                    let predicate = self.summaries.trait_predicate(trait_id, *method)?;
                     self.caller_predicate_from_formal(predicate, args)
                 }
                 CallTarget::Dynamic { trait_id, method } => {

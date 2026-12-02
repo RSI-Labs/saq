@@ -115,6 +115,10 @@ union-find-style table with occurs check.
   same predicate metadata; static trait calls use the concrete impl summary and
   dynamic calls use the trait-level `method_predicates` summary, so
   `widget.ready(flag)` and `dyn Check::ready(flag)` refine the caller's `flag`.
+  Generic `T: Check` calls use the trait-level predicate when no concrete impl
+  can be selected during generic checking. The initial-condition-true body-exit
+  invariant remains valid when the loop executes an arbitrary number of
+  iterations.
   Loop bodies assume the loop condition true. When the condition is initially
   true, body-exit facts become the loop-exit invariant candidate; otherwise
   entry/body exits are intersected. Every `break` path snapshot is intersected

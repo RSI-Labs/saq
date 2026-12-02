@@ -257,7 +257,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `forward_positive -> is_positive`). Trait methods that return bool publish the
   same predicate information, so both `widget.ready(flag)` and dynamic
   `dyn Check` calls refine the caller's `flag`; the metadata appears as
-  `method_predicates` on the trait interface. Loop conditions contribute facts too:
+  `method_predicates` on the trait interface.
+
+  Generic code bounded by `T: Check` uses the same trait-level predicate, so a
+  generic helper can refine `flag` through `value.ready(flag)`. Loop conditions contribute facts too:
   inside `while current { ... }` the body knows `current == true`; at the exit,
   the condition-false path is intersected with every `break` path, and
   `continue` paths still lead to the condition check. A loop whose `break` paths

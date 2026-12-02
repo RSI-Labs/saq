@@ -2417,3 +2417,175 @@ fn main() -> i64 { return use_it(true); }
         result.diagnostics
     );
 }
+
+#[test]
+fn generic_trait_and_iteration_predicate_reasoning() {
+    let library = r#"module lib.generictrait;
+export trait Check {
+    fn ready(self: &Self, flag: bool) -> bool;
+}
+export struct Widget {}
+impl Check for Widget {
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.generictrait;
+fn generic_use<T: lib.generictrait.Check>(value: &T, flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if value.ready(flag) {
+        let selected = lib.generictrait.choose(flag, &mut first, &mut second);
+        *selected = 50;
+        second = 51;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_iterations() -> i64 {
+    let mut ready = false;
+    let mut done = false;
+    let mut iterations: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while !done {
+        ready = true;
+        iterations = iterations + 1;
+        if iterations >= 3 {
+            done = true;
+        }
+    }
+    let selected = lib.generictrait.choose(ready, &mut first, &mut second);
+    *selected = 52;
+    second = 53;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    let widget = lib.generictrait.Widget {};
+    print(generic_use(&widget, true));
+    print("\n");
+    print(use_iterations());
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces
+        .get("lib.generictrait")
+        .expect("library interface");
+    let check = library_interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Check")
+        .expect("Check interface");
+    assert_eq!(
+        check.method_predicates,
+        vec![(
+            "ready".to_string(),
+            saq_semantic::interface::PredicateSpec::BoolParam { index: 1 }
+        )]
+    );
+
+    let bad_generic = r#"module app.bad;
+import lib.generictrait;
+fn generic_use<T: lib.generictrait.Check>(value: &T, flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if value.ready(flag) {
+        let selected = lib.generictrait.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 {
+    let widget = lib.generictrait.Widget {};
+    return generic_use(&widget, true);
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_generic),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "generic trait predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_iterations = r#"module app.bad;
+import lib.generictrait;
+fn use_it() -> i64 {
+    let mut ready = false;
+    let mut done = false;
+    let mut iterations: i64 = 0;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while !done {
+        ready = true;
+        iterations = iterations + 1;
+        if iterations >= 3 {
+            done = true;
+        }
+    }
+    let selected = lib.generictrait.choose(ready, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_iterations),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "multi-iteration loop invariant did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}
