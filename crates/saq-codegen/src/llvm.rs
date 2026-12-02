@@ -63,6 +63,7 @@ struct Backend<'a> {
     dictionary_map: HashMap<String, String>,
     closure_drop_map: HashMap<String, String>,
     drop_symbols: HashMap<String, String>,
+    root_map_constants: HashMap<String, (String, usize)>,
     drop_functions: String,
     drop_counter: usize,
     errors: Vec<Diagnostic>,
@@ -96,6 +97,7 @@ impl<'a> Backend<'a> {
             dictionary_map: HashMap::new(),
             closure_drop_map: HashMap::new(),
             drop_symbols: HashMap::new(),
+            root_map_constants: HashMap::new(),
             drop_functions: String::new(),
             drop_counter: 0,
             errors: Vec::new(),
@@ -789,6 +791,41 @@ impl<'a> Backend<'a> {
         Ok(Some(symbol))
     }
 
+    fn ensure_root_offsets_constant(
+        &mut self,
+        ty: &Ty,
+        subst: &Subst,
+    ) -> Result<(Option<String>, usize), String> {
+        let ty = ty.substitute(subst);
+        let key = format!("{ty:?}");
+        if let Some((symbol, count)) = self.root_map_constants.get(&key) {
+            return Ok(((!symbol.is_empty()).then(|| symbol.clone()), *count));
+        }
+        let offsets = gc_roots_for_type(self.program, &ty, &Subst::default());
+        if offsets.is_empty() {
+            self.root_map_constants.insert(key, (String::new(), 0));
+            return Ok((None, 0));
+        }
+        let symbol = format!(
+            ".saq_roots_{}",
+            &saq_common::hash_bytes(key.as_bytes())[..16]
+        );
+        let values = offsets
+            .iter()
+            .map(|offset| format!("i64 {offset}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            self.globals,
+            "@{symbol} = private unnamed_addr constant [{} x i64] [{}]",
+            offsets.len(),
+            values
+        );
+        self.root_map_constants
+            .insert(key, (symbol.clone(), offsets.len()));
+        Ok((Some(symbol), offsets.len()))
+    }
+
     fn emit_exported_drops(&mut self) -> Result<(), String> {
         let modules = match &self.local_module {
             Some(module) => vec![module.clone()],
@@ -1013,6 +1050,36 @@ impl<'a> Backend<'a> {
                             .map(|symbol| format!("ptr @{symbol}"))
                             .unwrap_or_else(|| "ptr null".into()),
                     );
+                }
+                ErasedDictionaryField::RootMap { param } => {
+                    let template = function
+                        .params
+                        .get(param)
+                        .ok_or_else(|| format!("unknown dictionary parameter {param}"))?;
+                    let mut subst = Subst::default();
+                    for (name, ty) in type_params.iter().zip(type_args) {
+                        subst.types.insert(name.clone(), ty.clone());
+                    }
+                    let (symbol, _) = self.ensure_root_offsets_constant(&template.ty, &subst)?;
+                    field_tys.push("ptr");
+                    values.push(
+                        symbol
+                            .map(|symbol| format!("ptr @{symbol}"))
+                            .unwrap_or_else(|| "ptr null".into()),
+                    );
+                }
+                ErasedDictionaryField::RootCount { param } => {
+                    let template = function
+                        .params
+                        .get(param)
+                        .ok_or_else(|| format!("unknown dictionary parameter {param}"))?;
+                    let mut subst = Subst::default();
+                    for (name, ty) in type_params.iter().zip(type_args) {
+                        subst.types.insert(name.clone(), ty.clone());
+                    }
+                    let (_, count) = self.ensure_root_offsets_constant(&template.ty, &subst)?;
+                    field_tys.push("i64");
+                    values.push(format!("i64 {count}"));
                 }
                 ErasedDictionaryField::Method {
                     type_param,
@@ -2086,9 +2153,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         for field in &fields {
             field_tys.push(match field {
                 ErasedDictionaryField::Size(_) | ErasedDictionaryField::Align(_) => "i64",
-                ErasedDictionaryField::ValueDrop { .. } | ErasedDictionaryField::Method { .. } => {
-                    "ptr"
-                }
+                ErasedDictionaryField::ValueDrop { .. }
+                | ErasedDictionaryField::RootMap { .. }
+                | ErasedDictionaryField::Method { .. } => "ptr",
+                ErasedDictionaryField::RootCount { .. } => "i64",
             });
         }
         let dict_ty = format!("{{ {} }}", field_tys.join(", "));
@@ -2289,6 +2357,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             params.join(", ")
         );
         let _ = writeln!(out, "entry:");
+        let gc_mark = self.temp();
+        let _ = writeln!(self.entry_allocas, "  {gc_mark} = call i64 @saq_gc_mark()");
+        self.gc_mark = Some(gc_mark);
         for param in self.function.params.clone() {
             self.local_types.insert(param.slot, param.ty.clone());
             if erased_param_is_opaque_value(&param.ty) {
@@ -2299,8 +2370,45 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 self.emit(&format!("{loaded} = load {abi_ty}, ptr %a{}", param.slot));
                 let slot = self.alloca(&abi_ty);
                 self.emit(&format!("store {abi_ty} {loaded}, ptr {slot}"));
-                self.locals.insert(param.slot, slot);
+                self.locals.insert(param.slot, slot.clone());
+                self.root_gc_local(param.slot, &param.ty, &slot, true)?;
             }
+        }
+        let dictionary_fields = erased_dictionary_fields(self.backend.program, &self.function);
+        for (index, field) in dictionary_fields.iter().enumerate() {
+            let ErasedDictionaryField::RootMap { param } = field else {
+                continue;
+            };
+            let Some(parameter) = self.function.params.get(*param) else {
+                continue;
+            };
+            let param_slot = parameter.slot;
+            let Some(count_index) = dictionary_fields.iter().position(|candidate| {
+                matches!(candidate, ErasedDictionaryField::RootCount { param: other } if other == param)
+            }) else {
+                continue;
+            };
+            let roots_slot = self.temp();
+            let _ = writeln!(
+                self.entry_allocas,
+                "  {roots_slot} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {index}",
+                info.dict_ty
+            );
+            let roots = self.temp();
+            let _ = writeln!(self.entry_allocas, "  {roots} = load ptr, ptr {roots_slot}");
+            let count_slot = self.temp();
+            let _ = writeln!(
+                self.entry_allocas,
+                "  {count_slot} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {count_index}",
+                info.dict_ty
+            );
+            let count = self.temp();
+            let _ = writeln!(self.entry_allocas, "  {count} = load i64, ptr {count_slot}");
+            let _ = writeln!(
+                self.entry_allocas,
+                "  call void @saq_gc_register_frame(ptr %a{}, ptr {roots}, i64 {count})",
+                param_slot
+            );
         }
         if !matches!(self.function.ret, Ty::Void) && !info.return_is_generic {
             self.ret_slot = Some(info.ret_ptr.clone());
@@ -2324,6 +2432,19 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         }
         let _ = writeln!(self.body, "{}:", self.exit_label);
         self.terminated = false;
+        for field in erased_dictionary_fields(self.backend.program, &self.function) {
+            if let ErasedDictionaryField::RootMap { param } = field {
+                if let Some(parameter) = self.function.params.get(param) {
+                    self.emit(&format!(
+                        "call void @saq_gc_unregister_frame(ptr %a{})",
+                        parameter.slot
+                    ));
+                }
+            }
+        }
+        if let Some(mark) = self.gc_mark.clone() {
+            self.emit(&format!("call void @saq_gc_unroot_to(i64 {mark})"));
+        }
         self.drop_erased_params()?;
         self.drop_all_locals()?;
         let _ = writeln!(self.body, "  ret void");
@@ -5081,19 +5202,58 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         if result_llvm == "void" {
             call_args.push("ptr null".to_string());
         }
+        let mut result_registered = false;
+        if result_llvm != "void" {
+            let subst = self.subst.clone();
+            let (roots, count) = self
+                .backend
+                .ensure_root_offsets_constant(result_ty, &subst)?;
+            if let Some(roots) = roots {
+                if count > 0 {
+                    self.emit(&format!(
+                        "store {result_llvm} zeroinitializer, ptr {result_slot}"
+                    ));
+                    self.emit(&format!(
+                        "call void @saq_gc_register_frame(ptr {result_slot}, ptr @{roots}, i64 {count})"
+                    ));
+                    result_registered = true;
+                }
+            }
+        }
+        let mut registered_roots = Vec::new();
         for arg in args {
             let value = self.gen_expr(arg)?;
             let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
             let slot = self.alloca(&ty);
             self.emit(&format!("store {ty} {}, ptr {slot}", value.repr));
+            let subst = self.subst.clone();
+            let (roots, count) = self
+                .backend
+                .ensure_root_offsets_constant(&value.ty, &subst)?;
+            if let Some(roots) = roots {
+                if count > 0 {
+                    self.emit(&format!(
+                        "call void @saq_gc_register_frame(ptr {slot}, ptr @{roots}, i64 {count})"
+                    ));
+                    registered_roots.push(slot.clone());
+                }
+            }
             call_args.push(format!("ptr {slot}"));
         }
         self.emit(&format!("call void @{symbol}({})", call_args.join(", ")));
+        for slot in registered_roots {
+            self.emit(&format!("call void @saq_gc_unregister_frame(ptr {slot})"));
+        }
         if result_llvm == "void" {
             Ok(Value::void())
         } else {
             let value = self.temp();
             self.emit(&format!("{value} = load {result_llvm}, ptr {result_slot}"));
+            if result_registered {
+                self.emit(&format!(
+                    "call void @saq_gc_unregister_frame(ptr {result_slot})"
+                ));
+            }
             Ok(Value {
                 repr: value,
                 ty: result_ty.clone(),

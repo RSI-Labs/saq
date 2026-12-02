@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 2
+  "abi_version": 3
 }
 ```
 
@@ -101,7 +101,7 @@ attributes are parsed and retained; a future ABI pass can enforce layout policy.
   "symbol": "saq_f_...",
   "erased_symbol": "saq_erased_...",
   "erased_compatible": true,
-  "dictionary_layout": ["size:T", "align:T", "drop_arg:0", "method:T:Scale::scale"],
+  "dictionary_layout": ["size:T", "align:T", "drop_arg:0", "roots_arg:0", "root_count_arg:0", "method:T:Scale::scale"],
   "params": ["T", "i64"],
   "ret": "i64",
   "generics": ["T"]
@@ -119,6 +119,11 @@ The dictionary field order is exactly `dictionary_layout`:
   parameter whose type mentions a type parameter (for example `value: Box<T>`);
   the callee invokes it on the parameter slot at function exit. A null pointer
   means the concrete type needs no drop;
+- `roots_arg:<n>` / `root_count_arg:<n>`: a pointer to a caller-emitted
+  `[N x i64]` array of concrete GC root offsets for that parameter, plus its
+  length. The callee copies the map into a registered frame root and the caller
+  also registers the argument slot, so `Gc<T>` and aggregate `Gc` fields are
+  traced while an erased generic function runs;
 - `method:T:Trait::name`: one function pointer per declared trait method.
 
 The callee is `void @erased(ptr dict, ptr ret, ptr arg...)`; every argument is a
@@ -139,8 +144,8 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 2` in every interface (drop specialization metadata and
-  `drop_arg` dictionary entries).
+- `abi_version = 3` in every interface (drop specialization metadata,
+  `drop_arg`, and dynamic `roots_arg`/`root_count_arg` entries).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

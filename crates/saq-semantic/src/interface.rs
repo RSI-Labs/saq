@@ -230,6 +230,10 @@ impl ModuleInterface {
                         ErasedDictionaryField::Size(name) => format!("size:{name}"),
                         ErasedDictionaryField::Align(name) => format!("align:{name}"),
                         ErasedDictionaryField::ValueDrop { param } => format!("drop_arg:{param}"),
+                        ErasedDictionaryField::RootMap { param } => format!("roots_arg:{param}"),
+                        ErasedDictionaryField::RootCount { param } => {
+                            format!("root_count_arg:{param}")
+                        }
                         ErasedDictionaryField::Method {
                             type_param,
                             trait_id,
@@ -518,7 +522,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 2,
+            abi_version: 3,
         }
     }
 

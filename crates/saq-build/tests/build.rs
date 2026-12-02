@@ -440,6 +440,153 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn erased_generic_root_maps_keep_gc_values_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "erasedroots"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.gc_roots;
+export struct Holder { handle: Gc<i64>; text: string; }
+export fn identity_after_collect<T>(value: T) -> T effect [alloc] {
+    gc_collect();
+    return value;
+}
+export fn consume_after_collect<T>(value: T) -> i64 effect [alloc] {
+    gc_collect();
+    return 0;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.gc_roots;
+export fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let handle = lib.gc_roots.identity_after_collect<Gc<i64>>(gc_new(42i64));
+        print(*gc_get(&handle));
+        print("\n");
+    }
+    print(gc_collect() >= 0);
+    print("\n");
+    print(gc_live());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+
+    let holder_baseline = alloc_balance();
+    {
+        let holder = lib.gc_roots.identity_after_collect<lib.gc_roots.Holder>(
+            lib.gc_roots.Holder { handle: gc_new(7i64), text: "kept" });
+        print(*gc_get(&holder.handle));
+        print("\n");
+        print(holder.text);
+        print("\n");
+    }
+    print(gc_collect() >= 0);
+    print("\n");
+    print(gc_live());
+    print("\n");
+    print(alloc_balance() - holder_baseline);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("erasedroots");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\ntrue\n0\n0\n7\nkept\ntrue\n0\n0\n");
+
+    let lib_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "lib.gc_roots")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        lib_ir.contains("call void @saq_gc_register_frame(ptr %a0, ptr %"),
+        "erased callee did not register a dictionary root map:\n{lib_ir}"
+    );
+    assert!(
+        lib_ir.contains("call void @saq_gc_unregister_frame(ptr %a0)"),
+        "erased callee did not unregister its dictionary root map:\n{lib_ir}"
+    );
+    assert!(
+        lib_ir.contains("call void @saq_gc_unroot_to(i64 %"),
+        "erased callee did not unroot concrete locals:\n{lib_ir}"
+    );
+
+    let main_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "app.main")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        main_ir.contains("@.saq_roots_") && main_ir.contains("call void @saq_gc_register_frame"),
+        "caller did not materialize dynamic argument root maps:\n{main_ir}"
+    );
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_gc_roots.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let identity = interface
+        .get("functions")
+        .and_then(|functions| functions.as_array())
+        .and_then(|functions| {
+            functions.iter().find(|function| {
+                function.get("name").and_then(|name| name.as_str())
+                    == Some("identity_after_collect")
+            })
+        })
+        .expect("identity_after_collect interface");
+    let layout = identity
+        .get("dictionary_layout")
+        .and_then(|layout| layout.as_array())
+        .expect("dictionary layout");
+    assert!(layout
+        .iter()
+        .any(|entry| entry.as_str() == Some("roots_arg:0")));
+    assert!(layout
+        .iter()
+        .any(|entry| entry.as_str() == Some("root_count_arg:0")));
+    assert_eq!(
+        interface
+            .get("abi_version")
+            .and_then(|version| version.as_u64()),
+        Some(3)
+    );
+}
+
+#[test]
 fn cross_module_drop_specialization_metadata_and_leak_balance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

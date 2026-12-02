@@ -1116,6 +1116,14 @@ pub enum ErasedDictionaryField {
     ValueDrop {
         param: usize,
     },
+    /// Pointer to a private `[N x i64]` root-offset array for one parameter.
+    RootMap {
+        param: usize,
+    },
+    /// Number of entries in the matching `RootMap`.
+    RootCount {
+        param: usize,
+    },
     Method {
         type_param: String,
         trait_id: TraitId,
@@ -1155,6 +1163,12 @@ pub fn erased_dictionary_fields(
     for (index, param) in function.params.iter().enumerate() {
         if param.ty.contains_param() && type_needs_drop(program, &param.ty) {
             fields.push(ErasedDictionaryField::ValueDrop { param: index });
+        }
+    }
+    for (index, param) in function.params.iter().enumerate() {
+        if param.ty.contains_param() {
+            fields.push(ErasedDictionaryField::RootMap { param: index });
+            fields.push(ErasedDictionaryField::RootCount { param: index });
         }
     }
     fields

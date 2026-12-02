@@ -22,7 +22,7 @@ cargo build --workspace
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、supertrait upcasting、concrete-over-blanket specialization、trait bounds、supertrait 继承、associated types/associated-type bounds、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
-| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate root maps、parallel/concurrent collect、mutator stress）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate/erased-generic root maps、parallel/concurrent collect、mutator stress）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 107 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 108 passed, 1 ignored
 ./target/debug/saq test .                    # 54 passed
 ```
 
@@ -233,7 +233,7 @@ draft/                  原始设计稿
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承、generic bound 上的 `T.Item` projection、concrete-over-blanket specialization，以及 supertrait trait-object upcasting；通用 specialization coherence 和更复杂的 projection 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 TLS mirror 运维仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
-- `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用稳定 handle indirection + semispace moving/compacting collector。同步函数与 async frame 中的直接/聚合 `Gc<T>` 字段由编译器生成精确 root maps；task destroy 会注销 frame roots。`gc_collect()` 先并发并行 marking，再短暂 stop-the-world 重扫/压缩；`gc_collect_concurrent()` 从独立 collector thread 调用同一路径，`gc_stress()` 在多个 OS 线程中同时分配/更新 roots 并触发 collection。drop glue 对每个具体类型生成 module-qualified `saq_drop_<hash>` specialization（lifetime-erased、`linkonce_odr`），generic 跨模块调用通过 dictionary 的 `drop_arg:<index>` 分派；`alloc/free` 仍是显式 raw 内存 API。
+- `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用稳定 handle indirection + semispace moving/compacting collector。同步函数与 async frame 中的直接/聚合 `Gc<T>` 字段由编译器生成精确 root maps；task destroy 会注销 frame roots。`gc_collect()` 先并发并行 marking，再短暂 stop-the-world 重扫/压缩；`gc_collect_concurrent()` 从独立 collector thread 调用同一路径，`gc_stress()` 在多个 OS 线程中同时分配/更新 roots 并触发 collection。跨模块 erased generic call 通过 dictionary 的 `roots_arg`/`root_count_arg` 传递具体类型的 GC root offsets，caller 和 callee 都会注册对应参数 frame，因此 `Gc<T>` 和含 `Gc` 字段的聚合类型在 generic 调用期间不会被误回收。drop glue 对每个具体类型生成 module-qualified `saq_drop_<hash>` specialization（lifetime-erased、`linkonce_odr`），generic 跨模块调用通过 dictionary 的 `drop_arg:<index>` 分派；`alloc/free` 仍是显式 raw 内存 API。
 
 详细路线见 [`docs/07-roadmap.md`](docs/07-roadmap.md)。
 

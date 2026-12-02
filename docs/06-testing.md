@@ -75,6 +75,15 @@ and keeps a rooted `Gc<i64>` alive across relocation to confirm handle stability
 and allocation-balance cleanup. The same executable is also run with
 `SAQ_GC_MARKERS=1` to validate the single-marker fallback.
 
+Erased generic root-map coverage (`erased_generic_root_maps_keep_gc_values_alive`)
+builds a cross-module `identity_after_collect<T>` and
+`consume_after_collect<T>`. It passes a `Gc<i64>` and a `Holder { handle:
+Gc<i64>; text: string }` through the erased ABI, runs `gc_collect()` inside the
+callee, verifies the returned handle still resolves and the aggregate field is
+alive, and checks interface `roots_arg`/`root_count_arg` metadata plus caller
+and callee `saq_gc_register_frame` IR. Both scopes return to allocation
+baseline and `gc_live() == 0`.
+
 ### 4. Error diagnostics
 
 `crates/saq-driver/tests/errors.rs` exercises 87 stable diagnostics:
@@ -204,9 +213,9 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (53 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
-| build | 3 unit + 16 integration |
+| build | 3 unit + 17 integration |
 | server | 12 integration |
-| **Total test functions** | 108 Rust test functions (107 passed, 1 native-conformance runner ignored) + 54 native conformance programs + 87 diagnostic cases + fuzz |
+| **Total test functions** | 109 Rust test functions (108 passed, 1 native-conformance runner ignored) + 54 native conformance programs + 87 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

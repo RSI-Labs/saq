@@ -280,7 +280,10 @@ match status {
   collector thread. `gc_markers()` reports the configured marker count,
   `gc_parallel_collections()` counts collections that started parallel workers,
   and `gc_stress(threads, iterations)` drives concurrent mutator/collector
-  stress from OS threads. Move/compaction count is exposed by `gc_moves()`.
+  stress from OS threads. Erased generic calls pass concrete per-parameter root
+  offsets through the dictionary, so `Gc<T>` and aggregate `Gc` fields remain
+  rooted across module boundaries. Move/compaction count is exposed by
+  `gc_moves()`.
 - `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs
   or smart-pointer layer yet.
 

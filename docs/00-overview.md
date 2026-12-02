@@ -107,5 +107,8 @@ input/output boundary and can be cached independently.
    marker threads while mutators allocate/update roots; a short stop-the-world
    re-scan plus evacuation updates handles and moves live payloads.
    `gc_collect_concurrent` runs the same collector from a worker thread and
-   `gc_stress` exercises concurrent mutator/collector execution. Raw
+   `gc_stress` exercises concurrent mutator/collector execution. Erased generic
+   calls carry per-parameter root-offset arrays in their dictionary, so
+   `Gc<T>` and aggregates containing `Gc` survive cross-module generic calls.
+   Raw
    `alloc<T>()/free(ptr)` and `*T` remain explicit unsafe APIs.

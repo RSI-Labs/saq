@@ -271,7 +271,8 @@ stable erased entry point in their defining module:
 
 ```text
 @saq_erased_<hash>(ptr dictionary, ptr return_slot, ptr arg0, ptr arg1, ...) -> void
-dictionary = { i64 size, i64 align, ptr drop_arg0, ptr method0, ... }
+dictionary = { i64 size, i64 align, ptr drop_arg0, ptr roots0,
+               i64 root_count0, ptr method0, ... }
 ```
 
 - Every argument and the return slot is passed by pointer; generic values are
@@ -280,6 +281,13 @@ dictionary = { i64 size, i64 align, ptr drop_arg0, ptr method0, ... }
   drop specialization in `drop_arg:<n>`. The erased callee invokes it at exit,
   so both `consume<T>(value: T)` and `consume_box<T>(value: Box<T>)` release
   cross-module generic arguments without leaking.
+- Parameters whose type mentions a type parameter also carry
+  `roots_arg:<n>` (pointer to a private `[N x i64]` array of concrete GC root
+  offsets) and `root_count_arg:<n>`. The caller registers its argument slot and
+  the erased callee registers `%argN` as a frame root, so collections inside
+  the generic body cannot reclaim `Gc<T>` handles or aggregate `Gc` fields.
+  The callee also registers concrete parameter/local roots and unroots them at
+  exit.
 - A trait method on `T` is loaded from the dictionary and called indirectly, so
   the erased body has no concrete `T` layout or monomorphized callee.
 - The dictionary is a private, deterministic constant in the caller. Its field

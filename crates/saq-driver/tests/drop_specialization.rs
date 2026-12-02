@@ -119,4 +119,13 @@ fn main() -> i64 {
         "missing per-argument drop dispatch: {:?}",
         consume.dictionary_layout
     );
+    assert!(consume
+        .dictionary_layout
+        .iter()
+        .any(|entry| entry == "roots_arg:0"));
+    assert!(consume
+        .dictionary_layout
+        .iter()
+        .any(|entry| entry == "root_count_arg:0"));
+    assert_eq!(a.abi_version, 3);
 }
