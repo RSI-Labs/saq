@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 16
+  "abi_version": 17
 }
 ```
 
@@ -149,7 +149,11 @@ predicate:
 Predicates support `bool_param`, integer `compare` (`eq`/`ne`/`lt`/`le`/`gt`/
 `ge`), `not`, `and`, and `or`. A call with literal/constant arguments satisfying
 or falsifying the predicate selects the matching source set; unknown arguments
-fall back to the merged `return_from_params` map. Multiple distinct return
+fall back to the merged `return_from_params` map. Bool-returning functions may
+also publish `return_predicate`, for example
+`"return_predicate": {"kind": "compare", "index": 0, "op": "gt", "value": 0}`;
+callers use that summary together with symbolic path facts to refine branch
+aliases through helper calls. Multiple distinct return
 lifetimes keep the type-directed map. Structs expose
 `field_lifetimes`; enums expose `variant_lifetimes`. These fields form the
 stable lifetime/outlives ABI used by cross-module build-time validation of
@@ -210,12 +214,12 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 16` in every interface (drop specialization metadata,
+- `abi_version = 17` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
   lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
   body-inferred, path-, field-, constant-condition- and compound/non-boolean
-  predicate-sensitive return sources, associated type-constructor metadata, and
-  lifetime contracts).
+  predicate-sensitive return sources, helper return predicates,
+  associated type-constructor metadata, and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

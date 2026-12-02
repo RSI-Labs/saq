@@ -248,6 +248,13 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   Integer comparisons work the same way: inside `if count > 0`,
   `pick_count(count, a, b)` selects the true branch source. The caller may then
   mutate the non-selected argument while the result is live.
+
+  Predicate facts flow through helper functions: `fn identity_flag(flag) -> bool
+  { flag }` lets `if identity_flag(flag) { pick(flag, a, b) }` select `a`, and
+  `fn is_positive(count) -> bool { count > 0 }` does the same for integer
+  predicates. Loop conditions contribute facts too: inside `while current { ... }`
+  the body knows `current == true`, and after a break-free loop the exit knows
+  the condition is false.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

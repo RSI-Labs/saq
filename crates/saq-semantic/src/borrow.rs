@@ -47,6 +47,9 @@ pub struct InferredReturnSources {
     pub params: BTreeSet<usize>,
     /// Predicate-sensitive alternatives keyed by a boolean parameter index.
     pub conditionals: Vec<InferredConditionalSources>,
+    /// For bool-returning functions: the parameter predicate equivalent to
+    /// the returned boolean, when it can be inferred.
+    pub return_predicate: Option<InferredPredicate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub fn inferred_return_sources(
                             when_false: conditional.when_false,
                         })
                         .collect(),
+                    return_predicate: summary.return_predicate,
                 },
             )
         })
@@ -296,6 +300,16 @@ impl SymbolicFacts {
         self.bools.remove(&slot);
         self.ints.remove(&slot);
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallerPredicate {
+    Const(bool),
+    BoolLocal(LocalId),
+    CompareLocal(LocalId, InferredCompareOp, i128),
+    Not(Box<CallerPredicate>),
+    And(Box<CallerPredicate>, Box<CallerPredicate>),
+    Or(Box<CallerPredicate>, Box<CallerPredicate>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -770,6 +784,7 @@ impl<'a> BorrowChecker<'a> {
                 self.link(condition_end, body_start);
                 self.link(condition_end, exit);
                 self.current = Some(body_start);
+                self.assume(condition, true);
                 self.loop_stack.push(LoopTargets {
                     break_to: exit,
                     continue_to: header,
@@ -782,6 +797,9 @@ impl<'a> BorrowChecker<'a> {
                 let after_body = self.snapshot();
                 self.restore(before);
                 self.merge(&after_body);
+                if !block_has_outer_break(body) {
+                    self.assume(condition, false);
+                }
                 self.current = Some(exit);
             }
             HirStmtKind::For {
@@ -1273,38 +1291,148 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn assume(&mut self, condition: &HirExpr, truth: bool) {
-        match &condition.kind {
-            HirExprKind::Local(slot) => {
-                self.symbolic.bools.insert(*slot, truth);
-            }
+        if let Some(predicate) = self.caller_predicate(condition) {
+            self.assume_predicate(&predicate, truth);
+        }
+    }
+
+    fn caller_predicate(&self, expr: &HirExpr) -> Option<CallerPredicate> {
+        match &expr.kind {
+            HirExprKind::Bool(value) => Some(CallerPredicate::Const(*value)),
+            HirExprKind::Local(slot) => Some(CallerPredicate::BoolLocal(*slot)),
             HirExprKind::Unary {
                 op: UnaryOp::Not,
                 expr,
-            } => self.assume(expr, !truth),
-            HirExprKind::Binary {
-                op: BinaryOp::And,
-                lhs,
-                rhs,
-            } if truth => {
-                self.assume(lhs, true);
-                self.assume(rhs, true);
-            }
-            HirExprKind::Binary {
-                op: BinaryOp::Or,
-                lhs,
-                rhs,
-            } if !truth => {
-                self.assume(lhs, false);
-                self.assume(rhs, false);
-            }
-            HirExprKind::Binary { .. } => {
-                if let Some((slot, op, value)) = local_compare_fact(condition) {
-                    let fact = if truth { op } else { negate_compare(op) };
-                    let facts = self.symbolic.ints.entry(slot).or_default();
-                    if !facts.contains(&(fact, value)) {
-                        facts.push((fact, value));
+            } => Some(CallerPredicate::Not(Box::new(self.caller_predicate(expr)?))),
+            HirExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => Some(CallerPredicate::And(
+                    Box::new(self.caller_predicate(lhs)?),
+                    Box::new(self.caller_predicate(rhs)?),
+                )),
+                BinaryOp::Or => Some(CallerPredicate::Or(
+                    Box::new(self.caller_predicate(lhs)?),
+                    Box::new(self.caller_predicate(rhs)?),
+                )),
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    if let Some((slot, op, value)) = local_compare_fact(expr) {
+                        Some(CallerPredicate::CompareLocal(slot, op, value))
+                    } else if let (Some(left), Some(right)) = (
+                        const_int_expr(lhs, &HashMap::new()),
+                        const_int_expr(rhs, &HashMap::new()),
+                    ) {
+                        let op = match op {
+                            BinaryOp::Eq => InferredCompareOp::Eq,
+                            BinaryOp::Ne => InferredCompareOp::Ne,
+                            BinaryOp::Lt => InferredCompareOp::Lt,
+                            BinaryOp::Le => InferredCompareOp::Le,
+                            BinaryOp::Gt => InferredCompareOp::Gt,
+                            BinaryOp::Ge => InferredCompareOp::Ge,
+                            _ => return None,
+                        };
+                        Some(CallerPredicate::Const(compare_values(op, left, right)))
+                    } else {
+                        None
                     }
                 }
+                _ => None,
+            },
+            HirExprKind::Call {
+                target: CallTarget::Function { id, .. },
+                args,
+            } => {
+                let predicate = self.summaries.predicate(id)?;
+                self.caller_predicate_from_formal(predicate, args)
+            }
+            _ => None,
+        }
+    }
+
+    fn caller_predicate_from_formal(
+        &self,
+        predicate: &InferredPredicate,
+        args: &[HirExpr],
+    ) -> Option<CallerPredicate> {
+        match predicate {
+            InferredPredicate::BoolParam { index } => self.caller_predicate(args.get(*index)?),
+            InferredPredicate::Compare { index, op, value } => {
+                let argument = args.get(*index)?;
+                if let HirExprKind::Local(slot) = &argument.kind {
+                    Some(CallerPredicate::CompareLocal(*slot, *op, *value as i128))
+                } else {
+                    Some(CallerPredicate::Const(compare_values(
+                        *op,
+                        const_int_expr(argument, &HashMap::new())?,
+                        *value as i128,
+                    )))
+                }
+            }
+            InferredPredicate::Not { expr } => Some(CallerPredicate::Not(Box::new(
+                self.caller_predicate_from_formal(expr, args)?,
+            ))),
+            InferredPredicate::And { left, right } => Some(CallerPredicate::And(
+                Box::new(self.caller_predicate_from_formal(left, args)?),
+                Box::new(self.caller_predicate_from_formal(right, args)?),
+            )),
+            InferredPredicate::Or { left, right } => Some(CallerPredicate::Or(
+                Box::new(self.caller_predicate_from_formal(left, args)?),
+                Box::new(self.caller_predicate_from_formal(right, args)?),
+            )),
+        }
+    }
+
+    fn caller_predicate_value(&self, predicate: &CallerPredicate) -> Option<bool> {
+        match predicate {
+            CallerPredicate::Const(value) => Some(*value),
+            CallerPredicate::BoolLocal(slot) => self.symbolic.bools.get(slot).copied(),
+            CallerPredicate::CompareLocal(slot, op, value) => {
+                let facts = self.symbolic.ints.get(slot)?;
+                if facts.iter().any(|(fact, v)| fact == op && v == value) {
+                    return Some(true);
+                }
+                if facts
+                    .iter()
+                    .any(|(fact, v)| *fact == negate_compare(*op) && *v == *value)
+                {
+                    return Some(false);
+                }
+                None
+            }
+            CallerPredicate::Not(expr) => Some(!self.caller_predicate_value(expr)?),
+            CallerPredicate::And(left, right) => {
+                Some(self.caller_predicate_value(left)? && self.caller_predicate_value(right)?)
+            }
+            CallerPredicate::Or(left, right) => {
+                Some(self.caller_predicate_value(left)? || self.caller_predicate_value(right)?)
+            }
+        }
+    }
+
+    fn assume_predicate(&mut self, predicate: &CallerPredicate, truth: bool) {
+        match predicate {
+            CallerPredicate::Const(_) => {}
+            CallerPredicate::BoolLocal(slot) => {
+                self.symbolic.bools.insert(*slot, truth);
+            }
+            CallerPredicate::CompareLocal(slot, op, value) => {
+                let fact = if truth { *op } else { negate_compare(*op) };
+                let facts = self.symbolic.ints.entry(*slot).or_default();
+                if !facts.contains(&(fact, *value)) {
+                    facts.push((fact, *value));
+                }
+            }
+            CallerPredicate::Not(expr) => self.assume_predicate(expr, !truth),
+            CallerPredicate::And(left, right) if truth => {
+                self.assume_predicate(left, true);
+                self.assume_predicate(right, true);
+            }
+            CallerPredicate::Or(left, right) if !truth => {
+                self.assume_predicate(left, false);
+                self.assume_predicate(right, false);
             }
             _ => {}
         }
@@ -1333,6 +1461,11 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn symbolic_bool_expr(&self, expr: &HirExpr) -> Option<bool> {
+        if matches!(&expr.kind, HirExprKind::Call { .. }) {
+            return self
+                .caller_predicate(expr)
+                .and_then(|predicate| self.caller_predicate_value(&predicate));
+        }
         match &expr.kind {
             HirExprKind::Bool(value) => Some(*value),
             HirExprKind::Local(slot) => self.symbolic.bools.get(slot).copied(),
@@ -2155,6 +2288,7 @@ fn ty_may_carry_loans(ty: &Ty) -> bool {
 struct RefSummary {
     params: BTreeSet<usize>,
     conditionals: Vec<ConditionalSummary>,
+    return_predicate: Option<InferredPredicate>,
 }
 
 #[derive(Clone, Debug)]
@@ -2183,6 +2317,10 @@ impl RefSummaries {
         self.by_id.get(id)
     }
 
+    fn predicate(&self, id: &str) -> Option<&InferredPredicate> {
+        self.by_id.get(id)?.return_predicate.as_ref()
+    }
+
     fn summary(
         &self,
         program: &HirProgram,
@@ -2195,8 +2333,12 @@ impl RefSummaries {
         let Some(function) = program.functions.get(id) else {
             return RefSummary::default();
         };
+        let return_predicate = predicate_summary(program, function);
         if !ty_may_carry_loans(&function.ret) {
-            return RefSummary::default();
+            return RefSummary {
+                return_predicate,
+                ..RefSummary::default()
+            };
         }
         let required_lifetimes = required_return_lifetimes(&function.ret);
         let relations = build_lifetime_outlives(&function.generics);
@@ -2216,6 +2358,7 @@ impl RefSummaries {
             return RefSummary {
                 params: reference_params,
                 conditionals: Vec::new(),
+                return_predicate: predicate_summary(program, function),
             };
         }
         let (mut params, conditions) = match &function.body {
@@ -2259,6 +2402,7 @@ impl RefSummaries {
         RefSummary {
             params,
             conditionals,
+            return_predicate,
         }
     }
 
@@ -2777,6 +2921,146 @@ impl SummaryTracer<'_> {
 enum SeedValue {
     Bool(bool),
     Int(i128),
+}
+
+fn predicate_summary(_program: &HirProgram, function: &HirFunction) -> Option<InferredPredicate> {
+    if function.ret != Ty::Bool {
+        return None;
+    }
+    let body = function.body.as_ref()?;
+    let params = function
+        .params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| (param.slot, index))
+        .collect::<HashMap<_, _>>();
+    let mut returns = Vec::new();
+    let mut complete = true;
+    collect_predicate_returns(body, &params, &mut returns, &mut complete);
+    if !complete || returns.is_empty() {
+        return None;
+    }
+    let first = returns.first()?.clone();
+    if returns.iter().all(|predicate| predicate == &first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn collect_predicate_returns(
+    block: &HirBlock,
+    params: &HashMap<LocalId, usize>,
+    returns: &mut Vec<InferredPredicate>,
+    complete: &mut bool,
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Return(Some(expr)) => match predicate_from_expr(expr, params) {
+                Some(predicate) => returns.push(predicate),
+                None => *complete = false,
+            },
+            HirStmtKind::Return(None) => *complete = false,
+            HirStmtKind::Expr(HirExpr {
+                kind:
+                    HirExprKind::If {
+                        then_block,
+                        else_branch,
+                        ..
+                    },
+                ..
+            }) => {
+                collect_predicate_returns(then_block, params, returns, complete);
+                if let Some(branch) = else_branch {
+                    match &branch.kind {
+                        HirExprKind::Block(block) => {
+                            collect_predicate_returns(block, params, returns, complete)
+                        }
+                        _ => match predicate_from_expr(branch, params) {
+                            Some(predicate) => returns.push(predicate),
+                            None => *complete = false,
+                        },
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        match predicate_from_expr(tail, params) {
+            Some(predicate) => returns.push(predicate),
+            None => *complete = false,
+        }
+    }
+}
+
+fn block_has_outer_break(block: &HirBlock) -> bool {
+    block
+        .statements
+        .iter()
+        .any(|statement| match &statement.kind {
+            HirStmtKind::Break => true,
+            HirStmtKind::Expr(expr) => expr_has_outer_break(expr),
+            HirStmtKind::Return(value) => value.as_ref().is_some_and(expr_has_outer_break),
+            HirStmtKind::Let { init, .. } => init.as_ref().is_some_and(expr_has_outer_break),
+            HirStmtKind::While { .. } | HirStmtKind::For { .. } | HirStmtKind::Loop { .. } => false,
+            HirStmtKind::Continue => false,
+        })
+        || block
+            .tail
+            .as_ref()
+            .is_some_and(|tail| expr_has_outer_break(tail))
+}
+
+fn expr_has_outer_break(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_outer_break(condition)
+                || block_has_outer_break(then_block)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| expr_has_outer_break(branch))
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            expr_has_outer_break(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_has_outer_break)
+                        || expr_has_outer_break(&arm.body)
+                })
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => block_has_outer_break(block),
+        HirExprKind::Array(values) => values.iter().any(expr_has_outer_break),
+        HirExprKind::StructLit { fields, .. } | HirExprKind::EnumCtor { fields, .. } => {
+            fields.iter().any(expr_has_outer_break)
+        }
+        HirExprKind::Field { base, .. } => expr_has_outer_break(base),
+        HirExprKind::Index { base, index } => {
+            expr_has_outer_break(base) || expr_has_outer_break(index)
+        }
+        HirExprKind::Unary { expr: inner, .. }
+        | HirExprKind::Cast { expr: inner }
+        | HirExprKind::Borrow { expr: inner, .. }
+        | HirExprKind::Deref(inner)
+        | HirExprKind::Await(inner)
+        | HirExprKind::Old(inner) => expr_has_outer_break(inner),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_outer_break(lhs) || expr_has_outer_break(rhs)
+        }
+        HirExprKind::Assign { value, .. } => expr_has_outer_break(value),
+        HirExprKind::Call { args, .. } => args.iter().any(expr_has_outer_break),
+        HirExprKind::Range { start, end, .. } => {
+            start
+                .as_ref()
+                .is_some_and(|expr| expr_has_outer_break(expr))
+                || end.as_ref().is_some_and(|expr| expr_has_outer_break(expr))
+        }
+        HirExprKind::Closure { .. } => false,
+        _ => false,
+    }
 }
 
 fn const_bool_expr(

@@ -109,6 +109,8 @@ pub struct InterfaceFunction {
     pub return_from_params: Vec<(String, Vec<usize>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_return_from_params: Vec<ConditionalReturnSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_predicate: Option<PredicateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_params: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -602,7 +604,11 @@ fn function_return_from_params(
     function: &HirFunction,
     param_lifetimes: &[Vec<String>],
     inferred: Option<&crate::borrow::InferredReturnSources>,
-) -> (Vec<(String, Vec<usize>)>, Vec<ConditionalReturnSource>) {
+) -> (
+    Vec<(String, Vec<usize>)>,
+    Vec<ConditionalReturnSource>,
+    Option<PredicateSpec>,
+) {
     let bounds = lifetime_bounds(&function.generics);
     let return_lifetimes = ty_lifetimes(program, &function.ret)
         .into_iter()
@@ -658,7 +664,10 @@ fn function_return_from_params(
             }
         }
     }
-    (sources, conditionals)
+    let return_predicate = inferred
+        .and_then(|inferred| inferred.return_predicate.as_ref())
+        .map(predicate_spec);
+    (sources, conditionals, return_predicate)
 }
 
 fn method_lifetime_summary(
@@ -940,12 +949,13 @@ impl ModuleInterface {
                 .iter()
                 .map(|param| ty_lifetimes(program, &param.ty))
                 .collect::<Vec<_>>();
-            let (return_from_params, conditional_return_from_params) = function_return_from_params(
-                program,
-                function,
-                &param_lifetimes,
-                inferred_return_sources.get(&function.id),
-            );
+            let (return_from_params, conditional_return_from_params, return_predicate) =
+                function_return_from_params(
+                    program,
+                    function,
+                    &param_lifetimes,
+                    inferred_return_sources.get(&function.id),
+                );
             functions.push(InterfaceFunction {
                 name: function.name.clone(),
                 symbol: function.abi.clone().unwrap_or_else(|| {
@@ -995,6 +1005,7 @@ impl ModuleInterface {
                 return_lifetimes: ty_lifetimes(program, &function.ret),
                 return_from_params,
                 conditional_return_from_params,
+                return_predicate,
                 higher_ranked_params: function
                     .params
                     .iter()
@@ -1336,7 +1347,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 16,
+            abi_version: 17,
         }
     }
 
@@ -1403,6 +1414,9 @@ impl ModuleInterface {
                         ));
                     }
                 }
+            }
+            if let Some(predicate) = &function.return_predicate {
+                validate_predicate(predicate, function, &mut errors);
             }
             for conditional in &function.conditional_return_from_params {
                 validate_predicate(&conditional.predicate, function, &mut errors);

@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Interprocedural predicate propagation through helper calls and loop-carried
-  symbolic facts beyond branch-local assumptions.
+- Multi-level helper predicate composition and loop invariants across complex
+  break/continue control flow.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

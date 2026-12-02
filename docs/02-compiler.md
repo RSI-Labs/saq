@@ -106,8 +106,13 @@ union-find-style table with occurs check.
   enclosing `if`/`else` (bool locals and integer comparison facts, including
   negated else facts) select the matching branch. Unknown arguments use the
   merged map. Symbolic facts are intersected at control-flow joins and cleared
-  on local assignment. Dynamic indices and assignments through dereferences
-  fall back to conservative root-origin unions.
+  on local assignment. Bool-returning helpers publish a `return_predicate`
+  summarizing their result as a predicate over parameters; call-site symbolic
+  evaluation resolves helper calls (`identity_flag(flag)`,
+  `is_positive(count)`) and applies the resulting facts to the caller's locals.
+  Loop bodies assume the loop condition true, and break-free loops add the
+  negated condition fact at the exit. Dynamic indices and assignments through
+  dereferences fall back to conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

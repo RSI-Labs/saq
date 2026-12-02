@@ -1667,3 +1667,229 @@ fn main() -> i64 { return use_it(1); }
         result.diagnostics
     );
 }
+
+#[test]
+fn helper_and_loop_carried_predicate_reasoning() {
+    let library = r#"module lib.symhelp;
+export fn identity_flag(flag: bool) -> bool effect pure {
+    return flag;
+}
+export fn negate_flag(flag: bool) -> bool effect pure {
+    return !flag;
+}
+export fn is_positive(count: i64) -> bool effect pure {
+    return count > 0;
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.symhelp;
+fn use_helper(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.symhelp.identity_flag(flag) {
+        let selected = lib.symhelp.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    if lib.symhelp.negate_flag(flag) {
+        let selected = lib.symhelp.choose(flag, &mut first, &mut second);
+        *selected = 41;
+        first = 43;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_count_helper(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.symhelp.is_positive(count) {
+        let selected = lib.symhelp.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_loop(flag: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+    }
+    let selected = lib.symhelp.choose(current, &mut first, &mut second);
+    *selected = 46;
+    first = 47;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_helper(true));
+    print("\n");
+    print(use_count_helper(1));
+    print("\n");
+    print(use_loop(true));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.symhelp").expect("library interface");
+    let identity = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "identity_flag")
+        .expect("identity_flag interface");
+    assert_eq!(
+        identity.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::BoolParam { index: 0 })
+    );
+    let positive = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "is_positive")
+        .expect("is_positive interface");
+    assert_eq!(
+        positive.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::Compare {
+            index: 0,
+            op: "gt".to_string(),
+            value: 0,
+        })
+    );
+
+    let bad_helper_bool = r#"module app.bad;
+import lib.symhelp;
+fn use_it(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.symhelp.identity_flag(flag) {
+        let selected = lib.symhelp.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_helper_bool),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "helper bool predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_helper_count = r#"module app.bad;
+import lib.symhelp;
+fn use_it(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.symhelp.is_positive(count) {
+        let selected = lib.symhelp.choose_count(count, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(1); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_helper_count),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "helper integer predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_loop_exit = r#"module app.bad;
+import lib.symhelp;
+fn use_it(flag: bool) -> i64 {
+    let mut current = flag;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while current {
+        current = false;
+    }
+    let selected = lib.symhelp.choose(current, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_loop_exit),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "loop-exit predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}
