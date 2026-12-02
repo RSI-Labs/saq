@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 5
+  "abi_version": 6
 }
 ```
 
@@ -111,7 +111,7 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 }
 ```
 
-Function interfaces also expose `constructor_params` for higher-kinded
+Function and trait interfaces expose `constructor_params` for higher-kinded
 type-constructor parameters (`F<_>`), plus `lifetime_params`, `param_lifetimes`,
 `return_lifetimes`, and `return_from_params` (return lifetime -> parameter
 indices). Structs expose `field_lifetimes`; enums expose `variant_lifetimes`.
@@ -157,7 +157,7 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 5` in every interface (drop specialization metadata,
+- `abi_version = 6` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, and lifetime
   contracts).
 - `compiler_version` records the producing compiler.

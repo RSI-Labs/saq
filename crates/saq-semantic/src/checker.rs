@@ -4090,6 +4090,7 @@ impl<'a> FunctionChecker<'a> {
                     HirImpl {
                         trait_id: None,
                         trait_lifetimes: Vec::new(),
+                        trait_args: Vec::new(),
                         self_ty: type_ty.clone(),
                         generics: Vec::new(),
                         associated_types: BTreeMap::new(),
@@ -5315,6 +5316,19 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
             subst
                 .types
                 .insert("Self".into(), implementation.self_ty.clone());
+            for (generic, arg) in trait_def
+                .generics
+                .iter()
+                .filter(|generic| generic.name != "Self")
+                .zip(&implementation.trait_args)
+            {
+                if matches!(
+                    generic.kind,
+                    GenericKind::Type | GenericKind::Constructor(_)
+                ) {
+                    subst.types.insert(generic.name.clone(), arg.clone());
+                }
+            }
             for (name, value) in &implementation.associated_types {
                 let params = value
                     .generics

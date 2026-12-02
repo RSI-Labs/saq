@@ -732,10 +732,11 @@ impl Parser {
                 TypeKind::Named {
                     path: trait_path,
                     lifetimes,
-                    ..
+                    args,
                 } => {
                     let mut path = trait_path.clone();
                     path.lifetimes = lifetimes.clone();
+                    path.args = args.clone();
                     path
                 }
                 _ => {
@@ -2596,10 +2597,7 @@ impl Parser {
                     path.lifetimes
                         .push(self.parse_lifetime_name("trait lifetime argument")?);
                 } else {
-                    return self.error(
-                        "P026",
-                        "trait type arguments are not supported; only lifetime arguments",
-                    );
+                    path.args.push(self.parse_type()?);
                 }
                 if !self.eat(&TokenKind::Comma) {
                     break;

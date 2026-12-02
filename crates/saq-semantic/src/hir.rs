@@ -795,6 +795,7 @@ pub struct HirTraitMethod {
 pub struct HirImpl {
     pub trait_id: Option<TraitId>,
     pub trait_lifetimes: Vec<Lifetime>,
+    pub trait_args: Vec<Ty>,
     pub self_ty: Ty,
     pub generics: Vec<GenericInfo>,
     pub associated_types: BTreeMap<String, HirAssociatedValue>,

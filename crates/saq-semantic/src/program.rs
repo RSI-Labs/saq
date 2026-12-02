@@ -1071,6 +1071,72 @@ impl ProgramContext {
                 );
             }
         }
+        let trait_args = if let (Some(trait_id), Some(trait_path)) = (&trait_id, &decl.trait_path) {
+            let trait_generics = self
+                .hir
+                .traits
+                .get(trait_id)
+                .map(|definition| definition.generics.clone())
+                .unwrap_or_default();
+            let type_generics = trait_generics
+                .iter()
+                .filter(|generic| {
+                    generic.name != "Self"
+                        && matches!(
+                            generic.kind,
+                            GenericKind::Type | GenericKind::Constructor(_)
+                        )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if trait_path.args.len() != type_generics.len() {
+                self.error(
+                    "T102",
+                    format!(
+                        "trait `{trait_id}` expects {} type argument(s), found {}",
+                        type_generics.len(),
+                        trait_path.args.len()
+                    ),
+                    decl.span,
+                );
+            }
+            let mut resolved = Vec::new();
+            for (arg, generic) in trait_path.args.iter().zip(type_generics) {
+                match generic.kind {
+                    GenericKind::Constructor(arity) => {
+                        match self.resolve_constructor_type(module, arg, &generic_names) {
+                            Ok(Ty::Ctor { arity: actual, .. }) if actual == arity => {
+                                resolved.push(
+                                    self.resolve_constructor_type(module, arg, &generic_names)
+                                        .unwrap_or(Ty::Error),
+                                );
+                            }
+                            Ok(_) => {
+                                self.error(
+                                    "T129",
+                                    "trait type-constructor argument has the wrong kind",
+                                    arg.span,
+                                );
+                                resolved.push(Ty::Error);
+                            }
+                            Err(diagnostic) => {
+                                self.diagnostics.push(diagnostic);
+                                resolved.push(Ty::Error);
+                            }
+                        }
+                    }
+                    _ => resolved.push(self.resolve_type_checked(
+                        module,
+                        arg,
+                        &generic_names,
+                        Some(&self_ty),
+                    )),
+                }
+            }
+            resolved
+        } else {
+            Vec::new()
+        };
         let trait_lifetimes = if let Some(trait_id) = &trait_id {
             let allowed = generics
                 .iter()
@@ -1089,6 +1155,7 @@ impl ProgramContext {
         let implementation = HirImpl {
             trait_id: trait_id.clone(),
             trait_lifetimes,
+            trait_args,
             self_ty: self_ty.clone(),
             generics: generics.clone(),
             associated_types: associated_types.clone(),

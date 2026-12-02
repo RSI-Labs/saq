@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 58 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 59 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 59 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 60 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -98,7 +98,10 @@ module interface. HKT coverage (`hkt_type_constructor.saq` and the build
 integration `cross_module_higher_kinded_type_constructors`) parses `F<_>`,
 applies `F<T>`, resolves a concrete `Box` constructor, lowers to `Box<i64>`,
 and checks `constructor_params`/`generics` interface metadata; wrong kind,
-unapplied constructors and application arity report `T129`. Cross-module lifetime coverage builds `lib.lifetime` with
+unapplied constructors and application arity report `T129`. `hkt_trait.saq`
+and the same build integration add `trait Mapper<F<_>>` /
+`impl Mapper<Box>`, exercising trait/impl-position constructor arguments,
+trait method signature matching and static dispatch. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
 `return_lifetimes`, `return_from_params`, `field_lifetimes` and `abi_version=4`
@@ -119,7 +122,7 @@ baseline and `gc_live() == 0`.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 94 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 95 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -245,10 +248,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (58 programs + @test file, via `saq test`) + errors (94 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
+| driver | native conformance (59 programs + @test file, via `saq test`) + errors (95 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
 | build | 3 unit + 22 integration |
 | server | 12 integration |
-| **Total test functions** | 115 Rust test functions (114 passed, 1 native-conformance runner ignored) + 59 native conformance programs + 94 diagnostic cases + fuzz |
+| **Total test functions** | 115 Rust test functions (114 passed, 1 native-conformance runner ignored) + 60 native conformance programs + 95 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

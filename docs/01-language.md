@@ -162,8 +162,13 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   ```
   `F<T>` is a type-constructor application. Function calls supply concrete
   generic struct/enum constructors (`Box`) and kind/arity errors report
-  `T129`. Interface metadata records `constructor_params`; trait/impl-position
-  constructor parameters remain future work.
+  `T129`. Trait and impl positions also accept constructors:
+  ```saq
+  trait Mapper<F<_>> { fn map_i64(self: &Self, value: F<i64>) -> F<i64>; }
+  impl Mapper<Box> for Identity { ... }
+  ```
+  Interface metadata records `constructor_params` on functions and traits;
+  dynamic trait-object HKT projection remains future work.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

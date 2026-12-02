@@ -520,6 +520,15 @@ entry = "src/main.saq"
         &root.join("src/lib.saq"),
         r#"module lib.hkt;
 export struct Box<T> { value: T; }
+export trait Mapper<F<_>> {
+    fn map_i64(self: &Self, value: F<i64>) -> F<i64>;
+}
+export struct Identity {}
+impl Mapper<Box> for Identity {
+    fn map_i64(self: &Identity, value: Box<i64>) -> Box<i64> effect pure {
+        return value;
+    }
+}
 export fn pass<F<_>, T>(value: F<T>) -> F<T> effect pure {
     return value;
 }
@@ -533,6 +542,10 @@ export fn main() -> i64 {
     let boxed = lib.hkt.pass<lib.hkt.Box, i64>(lib.hkt.Box { value: 9i64 });
     print(boxed.value);
     print("\n");
+    let identity = lib.hkt.Identity {};
+    let mapped = identity.map_i64(lib.hkt.Box { value: 8i64 });
+    print(mapped.value);
+    print("\n");
     return 0;
 }
 "#,
@@ -541,7 +554,7 @@ export fn main() -> i64 {
     let executable = root.join("hktproj");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "9\n");
+    assert_eq!(run(&executable), "9\n8\n");
 
     let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_hkt.json")).unwrap();
     let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
@@ -553,6 +566,14 @@ export fn main() -> i64 {
         .expect("pass interface");
     assert_eq!(pass["constructor_params"], serde_json::json!([["F", 1]]));
     assert_eq!(pass["generics"], serde_json::json!(["F<_>", "T"]));
+    let mapper = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Mapper")
+        .expect("Mapper interface");
+    assert_eq!(mapper["generics"], serde_json::json!(["F<_>"]));
+    assert_eq!(mapper["constructor_params"], serde_json::json!([["F", 1]]));
 }
 
 #[test]
@@ -617,7 +638,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(5)
+        Some(6)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -965,7 +986,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(5)
+        Some(6)
     );
 }
 

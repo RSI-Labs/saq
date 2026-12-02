@@ -111,6 +111,8 @@ pub struct InterfaceTrait {
     pub name: String,
     #[serde(default)]
     pub generics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructor_params: Vec<(String, usize)>,
     #[serde(default)]
     pub supertraits: Vec<String>,
     #[serde(default)]
@@ -570,7 +572,19 @@ impl ModuleInterface {
                     .filter(|generic| generic.name != "Self")
                     .map(|generic| match generic.kind {
                         GenericKind::Lifetime => format!("'{}", generic.name),
+                        GenericKind::Constructor(arity) => {
+                            format!("{}<{}>", generic.name, vec!["_"; arity].join(", "))
+                        }
                         _ => generic.name.clone(),
+                    })
+                    .collect(),
+                constructor_params: trait_def
+                    .generics
+                    .iter()
+                    .filter(|generic| generic.name != "Self")
+                    .filter_map(|generic| match generic.kind {
+                        GenericKind::Constructor(arity) => Some((generic.name.clone(), arity)),
+                        _ => None,
                     })
                     .collect(),
                 supertraits: trait_def
@@ -747,7 +761,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 5,
+            abi_version: 6,
         }
     }
 

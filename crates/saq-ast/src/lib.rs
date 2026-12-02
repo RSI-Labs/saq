@@ -8,11 +8,14 @@ use saq_common::Span;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Path {
     pub segments: Vec<String>,
     /// Lifetime arguments on trait paths, e.g. `Borrow<'a>`.
     pub lifetimes: Vec<String>,
+    /// Type/constructor arguments on trait paths (HKT impls).
+    #[serde(default)]
+    pub args: Vec<Type>,
     pub span: Span,
 }
 
@@ -21,6 +24,7 @@ impl Path {
         Self {
             segments: segments.into_iter().collect(),
             lifetimes: Vec::new(),
+            args: Vec::new(),
             span,
         }
     }
@@ -29,6 +33,7 @@ impl Path {
         Self {
             segments: vec![name.into()],
             lifetimes: Vec::new(),
+            args: Vec::new(),
             span,
         }
     }
@@ -43,14 +48,23 @@ impl Path {
 
     pub fn display(&self) -> String {
         let mut text = self.segments.join(".");
-        if !self.lifetimes.is_empty() {
+        if !self.lifetimes.is_empty() || !self.args.is_empty() {
             text.push('<');
-            for (index, lifetime) in self.lifetimes.iter().enumerate() {
-                if index > 0 {
+            let mut first = true;
+            for lifetime in &self.lifetimes {
+                if !first {
                     text.push_str(", ");
                 }
+                first = false;
                 text.push('\'');
                 text.push_str(lifetime);
+            }
+            for arg in &self.args {
+                if !first {
+                    text.push_str(", ");
+                }
+                first = false;
+                text.push_str(&arg.to_string());
             }
             text.push('>');
         }

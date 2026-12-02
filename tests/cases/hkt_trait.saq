@@ -1,0 +1,27 @@
+// expect: 7
+// expect: 8
+module test.hkt_trait;
+
+trait Mapper<F<_>> {
+    fn map_i64(self: &Self, value: F<i64>) -> F<i64>;
+}
+
+struct Box<T> { value: T; }
+struct Identity {}
+
+impl Mapper<Box> for Identity {
+    fn map_i64(self: &Identity, value: Box<i64>) -> Box<i64> effect pure {
+        return value;
+    }
+}
+
+fn main() -> i64 {
+    let identity = Identity {};
+    let first = identity.map_i64(Box { value: 7i64 });
+    print(first.value);
+    print("\n");
+    let second = identity.map_i64(Box { value: 8i64 });
+    print(second.value);
+    print("\n");
+    return 0;
+}
