@@ -515,6 +515,7 @@ dependencies = [
 name = "saq-server"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustls",
  "rustls-pemfile",
  "saq-common",

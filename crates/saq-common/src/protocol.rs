@@ -2,6 +2,7 @@
 
 use crate::CompileOptions;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteSourceUnit {
@@ -59,4 +60,25 @@ impl RemoteActionStatus {
     pub fn is_terminal(&self) -> bool {
         self.status == "completed" || self.status == "failed"
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryKeyEntry {
+    pub id: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Signed transparency manifest for registry key rotation and revocation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryKeyManifest {
+    pub generation: u64,
+    pub issued_at: u64,
+    #[serde(default)]
+    pub keys: Vec<RegistryKeyEntry>,
+    #[serde(default)]
+    pub revoked: Vec<String>,
+    #[serde(default)]
+    pub regions: BTreeMap<String, Vec<String>>,
 }

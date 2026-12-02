@@ -46,6 +46,9 @@ pub struct RegistrySettings {
     /// Bundles carry a `key_id` in the index; only pinned keys are trusted.
     #[serde(default)]
     pub trusted_keys: Vec<RegistryKey>,
+    /// Root keys used to verify the signed key-transparency manifest.
+    #[serde(default)]
+    pub root_keys: Vec<RegistryKey>,
     /// Optional CA certificate PEM for HTTPS registries.
     #[serde(default)]
     pub ca_cert: Option<String>,

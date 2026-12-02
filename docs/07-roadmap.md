@@ -72,8 +72,8 @@ policy, not the local resolution/download/vendor path.
   difference terms, 7+ local matrices, non-pairwise invariants, and SMT/heap
   predicates.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
-- Public hosted registry operations, root-signed global key rotation/revocation
-  and key transparency beyond pinned multi-region key rings.
+- Public hosted registry deployment operations, multi-tenant key ceremonies,
+  and transparency-log gossip beyond the signed per-registry key manifest.
 - Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
   runtime port, x86-64 MSVC ABI lowering and Zig/MinGW PE cross-link are
   implemented and tested).
@@ -81,7 +81,7 @@ policy, not the local resolution/download/vendor path.
   abstract interpreter (nonlinear arithmetic, quantified invariants, heap
   predicates).
 - Cross-version sharing beyond the stable interface/ABI boundary (e.g. generic
-  layout or async-state-machine changes) and key rotation/revocation policy.
+  layout or async-state-machine changes).
 
 ## Roadmap
 

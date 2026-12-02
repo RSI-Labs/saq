@@ -19,6 +19,7 @@ use crate::manifest::{DependencySpec, Manifest};
 use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use saq_common::protocol::RegistryKeyManifest;
 use saq_common::{hash_bytes, Diagnostic};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,12 @@ struct RegistryTransport {
     ca_cert: Option<PathBuf>,
     token: Option<String>,
     trusted_keys: BTreeMap<String, String>,
+    root_keys: BTreeMap<String, String>,
+    manifest_keys: RefCell<BTreeMap<String, String>>,
+    revoked_keys: RefCell<BTreeSet<String>>,
+    manifest_generation: RefCell<Option<u64>>,
+    manifest_digest: RefCell<Option<String>>,
+    manifest_error: RefCell<Option<String>>,
     discovered_keys: RefCell<BTreeMap<String, String>>,
     regions: RefCell<Vec<String>>,
     health: RefCell<BTreeMap<String, SourceHealth>>,
@@ -258,6 +265,20 @@ impl RegistryTransport {
                 .entry("default".to_string())
                 .or_insert_with(|| public_key.to_string());
         }
+        let mut root_keys = BTreeMap::new();
+        for key in &manifest.registry.root_keys {
+            if key.id.trim().is_empty() || key.public_key.trim().is_empty() {
+                return Err("registry root key requires non-empty id and public_key".into());
+            }
+            if let Some(existing) = root_keys.insert(key.id.clone(), key.public_key.clone()) {
+                if existing != key.public_key {
+                    return Err(format!(
+                        "registry root key id `{}` is configured with conflicting keys",
+                        key.id
+                    ));
+                }
+            }
+        }
         let mut mirrors = manifest
             .registry
             .mirrors
@@ -271,11 +292,75 @@ impl RegistryTransport {
             ca_cert,
             token,
             trusted_keys,
+            root_keys,
+            manifest_keys: RefCell::new(BTreeMap::new()),
+            revoked_keys: RefCell::new(BTreeSet::new()),
+            manifest_generation: RefCell::new(None),
+            manifest_digest: RefCell::new(None),
+            manifest_error: RefCell::new(None),
             discovered_keys: RefCell::new(BTreeMap::new()),
             regions: RefCell::new(Vec::new()),
             health: RefCell::new(BTreeMap::new()),
             discovered: RefCell::new(BTreeMap::new()),
         })
+    }
+
+    fn apply_key_manifest(
+        &self,
+        manifest: &RegistryKeyManifest,
+        signature: &str,
+    ) -> Result<(), String> {
+        verify_key_manifest(manifest, signature, &self.root_keys)?;
+        let canonical = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
+        let digest = hash_bytes(&canonical);
+        if let Some(current) = *self.manifest_generation.borrow() {
+            if manifest.generation < current {
+                return Err(format!(
+                    "registry key manifest rolled back from generation {current} to {}",
+                    manifest.generation
+                ));
+            }
+            if manifest.generation == current
+                && self.manifest_digest.borrow().as_deref() != Some(digest.as_str())
+            {
+                return Err(format!(
+                    "registry key manifest for generation {} is equivocal",
+                    manifest.generation
+                ));
+            }
+        }
+        let revoked = manifest
+            .revoked
+            .iter()
+            .cloned()
+            .chain(
+                manifest
+                    .keys
+                    .iter()
+                    .filter(|key| key.revoked)
+                    .map(|key| key.id.clone()),
+            )
+            .collect::<BTreeSet<_>>();
+        let keys = manifest
+            .keys
+            .iter()
+            .filter(|key| !revoked.contains(&key.id))
+            .map(|key| (key.id.clone(), key.public_key.clone()))
+            .collect::<BTreeMap<_, _>>();
+        *self.manifest_keys.borrow_mut() = keys;
+        *self.revoked_keys.borrow_mut() = revoked;
+        *self.manifest_generation.borrow_mut() = Some(manifest.generation);
+        *self.manifest_digest.borrow_mut() = Some(digest);
+        let mut regions = self.regions.borrow_mut();
+        for mirrors in manifest.regions.values() {
+            for mirror in mirrors {
+                let mirror = mirror.trim_end_matches('/').to_string();
+                if !mirror.is_empty() && !regions.contains(&mirror) {
+                    regions.push(mirror);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn record_success(&self, source: &str, elapsed: Duration) {
@@ -324,6 +409,18 @@ impl RegistryTransport {
                     self.record_success(&candidate, started.elapsed());
                     if let Ok(document) = serde_json::from_slice::<DiscoveryDocument>(&bytes) {
                         ttl = document.ttl_seconds.clamp(1, 300);
+                        if !self.root_keys.is_empty() {
+                            let result = match (
+                                document.key_manifest.as_ref(),
+                                document.key_signature.as_deref(),
+                            ) {
+                                (Some(manifest), Some(signature)) => {
+                                    self.apply_key_manifest(manifest, signature)
+                                }
+                                _ => Err("registry returned no signed key manifest".to_string()),
+                            };
+                            *self.manifest_error.borrow_mut() = result.err();
+                        }
                         for mirror in document.mirrors {
                             let mirror = mirror.trim_end_matches('/').to_string();
                             if !mirror.is_empty()
@@ -421,6 +518,10 @@ struct DiscoveryDocument {
     regions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     keys: Vec<DiscoveryKey>,
+    #[serde(default)]
+    key_manifest: Option<RegistryKeyManifest>,
+    #[serde(default)]
+    key_signature: Option<String>,
     #[serde(default = "default_discovery_ttl")]
     ttl_seconds: u64,
 }
@@ -1172,6 +1273,29 @@ fn safe_relative_path(path: &str) -> Result<PathBuf, String> {
     Ok(candidate.to_path_buf())
 }
 
+fn verify_key_manifest(
+    manifest: &RegistryKeyManifest,
+    signature: &str,
+    root_keys: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if signature.is_empty() {
+        return Err("registry key manifest has no signature".into());
+    }
+    let bytes = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
+    let signature =
+        hex_decode(signature).map_err(|error| format!("invalid key signature: {error}"))?;
+    for key in root_keys.values() {
+        let key = hex_decode(key).map_err(|error| format!("invalid root key: {error}"))?;
+        if UnparsedPublicKey::new(&ED25519, key)
+            .verify(&bytes, &signature)
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("registry key manifest signature is not trusted".into())
+}
+
 fn verify_signature(
     bytes: &[u8],
     signature: &str,
@@ -1179,6 +1303,17 @@ fn verify_signature(
     public_key: Option<&str>,
     transport: &RegistryTransport,
 ) -> Result<(), String> {
+    if !transport.root_keys.is_empty() {
+        if let Some(error) = transport.manifest_error.borrow().as_ref() {
+            return Err(format!("registry key manifest: {error}"));
+        }
+        if transport.manifest_generation.borrow().is_none() {
+            return Err("registry key manifest is unavailable".into());
+        }
+    }
+    if !key_id.is_empty() && transport.revoked_keys.borrow().contains(key_id) {
+        return Err(format!("registry key `{key_id}` is revoked"));
+    }
     if signature.is_empty() {
         if public_key.is_some() || !transport.trusted_keys.is_empty() {
             return Err("registry bundle has no signature but a trusted key is configured".into());
@@ -1188,6 +1323,9 @@ fn verify_signature(
     let signature = hex_decode(signature).map_err(|error| format!("invalid signature: {error}"))?;
     let mut candidates = Vec::new();
     if !key_id.is_empty() {
+        if let Some(key) = transport.manifest_keys.borrow().get(key_id) {
+            candidates.push(key.clone());
+        }
         if let Some(key) = transport.trusted_keys.get(key_id) {
             candidates.push(key.clone());
         }
@@ -1652,6 +1790,12 @@ pub fn publish_bundle_with_key(
         ca_cert,
         token,
         trusted_keys: BTreeMap::new(),
+        root_keys: BTreeMap::new(),
+        manifest_keys: RefCell::new(BTreeMap::new()),
+        revoked_keys: RefCell::new(BTreeSet::new()),
+        manifest_generation: RefCell::new(None),
+        manifest_digest: RefCell::new(None),
+        manifest_error: RefCell::new(None),
         discovered_keys: RefCell::new(BTreeMap::new()),
         regions: RefCell::new(Vec::new()),
         health: RefCell::new(BTreeMap::new()),

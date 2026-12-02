@@ -253,6 +253,14 @@ without re-reading source.
 Limits: metadata provenance is checked, not behavior. Untrusted binaries still
 need OS sandboxing; the interface is a contract, not a proof.
 
+## Registry transparency
+
+The registry key metadata is distributed as a signed manifest
+`{generation, issued_at, keys, revoked, regions}`. `root_keys` in the project
+manifest pin the trust anchors; active keys rotate by increasing `generation`, and
+revoked key IDs are rejected even if a cached package signature still verifies.
+This is separate from the module `ABI_VERSION` boundary.
+
 ## Versioning
 
 - `abi_version = 19` in every interface (drop specialization metadata,

@@ -4,7 +4,7 @@
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use saq_common::hash_bytes;
-use saq_common::protocol::RemoteCompileAction;
+use saq_common::protocol::{RegistryKeyEntry, RegistryKeyManifest, RemoteCompileAction};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,6 +56,19 @@ pub struct ServerConfig {
     /// Region name to ordered mirror URLs.
     #[serde(default)]
     pub registry_regions: BTreeMap<String, Vec<String>>,
+    /// Monotonic key-manifest generation.
+    #[serde(default = "default_key_generation")]
+    pub registry_key_generation: u64,
+    /// Key IDs revoked by this registry generation.
+    #[serde(default)]
+    pub registry_key_revocations: Vec<String>,
+    /// PKCS#8 Ed25519 key used to sign the transparency manifest.
+    #[serde(default)]
+    pub registry_key_signing_key: Option<String>,
+}
+
+fn default_key_generation() -> u64 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +115,9 @@ impl Default for ServerConfig {
             registry_mirrors: Vec::new(),
             registry_keys: Vec::new(),
             registry_regions: BTreeMap::new(),
+            registry_key_generation: default_key_generation(),
+            registry_key_revocations: Vec::new(),
+            registry_key_signing_key: None,
         }
     }
 }
@@ -1435,6 +1451,54 @@ fn handle_connection<S: Read + Write>(
     }
 }
 
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn signed_key_manifest(config: &ServerConfig) -> (RegistryKeyManifest, String) {
+    let revoked = config
+        .registry_key_revocations
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let keys = config
+        .registry_keys
+        .iter()
+        .map(|key| RegistryKeyEntry {
+            id: key.id.clone(),
+            public_key: key.public_key.clone(),
+            revoked: revoked.contains(&key.id),
+        })
+        .collect::<Vec<_>>();
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let manifest = RegistryKeyManifest {
+        generation: config.registry_key_generation,
+        issued_at,
+        keys,
+        revoked: revoked.into_iter().collect(),
+        regions: config.registry_regions.clone(),
+    };
+    let signature = config
+        .registry_key_signing_key
+        .as_deref()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| ring::signature::Ed25519KeyPair::from_pkcs8(&bytes).ok())
+        .and_then(|key| {
+            serde_json::to_vec(&manifest)
+                .ok()
+                .map(|bytes| hex_encode_bytes(key.sign(&bytes).as_ref()))
+        })
+        .unwrap_or_default();
+    (manifest, signature)
+}
+
 enum Response {
     Json(u16, serde_json::Value),
     Html(u16, String),
@@ -1463,6 +1527,7 @@ fn route(
         return Response::Json(200, state.status_json());
     }
     if method == "GET" && path == "/v1/discovery" {
+        let (key_manifest, key_signature) = signed_key_manifest(&state.state.config);
         return Response::Json(
             200,
             serde_json::json!({
@@ -1472,17 +1537,22 @@ fn route(
                 "mirrors": state.state.config.registry_mirrors,
                 "regions": state.state.config.registry_regions,
                 "keys": state.state.config.registry_keys,
+                "key_manifest": key_manifest,
+                "key_signature": key_signature,
                 "ttl_seconds": 30,
             }),
         );
     }
     if method == "GET" && path == "/v1/keys" {
+        let (key_manifest, key_signature) = signed_key_manifest(&state.state.config);
         return Response::Json(
             200,
             serde_json::json!({
                 "service": "saq-registry",
                 "regions": state.state.config.registry_regions,
                 "keys": state.state.config.registry_keys,
+                "key_manifest": key_manifest,
+                "key_signature": key_signature,
             }),
         );
     }

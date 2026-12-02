@@ -5245,3 +5245,176 @@ mathlib = {{ version = "=1.0.1" }}
     );
     handle.stop();
 }
+
+#[test]
+fn hosted_registry_key_rotation_revocation_and_transparency() {
+    let rng = SystemRandom::new();
+    let root_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let root_key = Ed25519KeyPair::from_pkcs8(root_pkcs8.as_ref()).unwrap();
+    let old_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let old_key = Ed25519KeyPair::from_pkcs8(old_pkcs8.as_ref()).unwrap();
+    let new_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let new_key = Ed25519KeyPair::from_pkcs8(new_pkcs8.as_ref()).unwrap();
+    let root_public = hex_encode(root_key.public_key().as_ref());
+    let old_public = hex_encode(old_key.public_key().as_ref());
+    let new_public = hex_encode(new_key.public_key().as_ref());
+    let wrong_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let wrong_root = Ed25519KeyPair::from_pkcs8(wrong_pkcs8.as_ref()).unwrap();
+    let wrong_public = hex_encode(wrong_root.public_key().as_ref());
+
+    let signing_dir = tempfile::tempdir().unwrap();
+    let signing_key = signing_dir.path().join("root.pk8");
+    fs::write(&signing_key, root_pkcs8.as_ref()).unwrap();
+
+    let publish_mathlib = |addr: &str, version: &str, key: &Ed25519KeyPair, key_id: &str| {
+        let bundle = PackageBundle {
+            name: "mathlib".into(),
+            version: version.into(),
+            files: [
+                (
+                    "saq.toml".to_string(),
+                    format!("[package]\nname = \"mathlib\"\nversion = \"{version}\"\n"),
+                ),
+                (
+                    "src/math.saq".to_string(),
+                    "module lib.math;\nexport fn answer() -> i64 effect pure { return 42; }\n"
+                        .to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let bytes = bundle.encode().unwrap();
+        let signature = hex_encode(key.sign(&bytes).as_ref());
+        let url = format!("http://{addr}");
+        saq_build::registry::publish_bundle_with_key(&url, &bytes, &signature, key_id, None, None)
+            .unwrap();
+    };
+
+    let registry_a_dir = tempfile::tempdir().unwrap();
+    let mut config_a = saq_server::ServerConfig::default();
+    config_a.bind = "127.0.0.1:0".into();
+    config_a.root = registry_a_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config_a.registry_keys = vec![saq_server::RegistryKeyConfig {
+        id: "old-2026".into(),
+        public_key: old_public.clone(),
+    }];
+    config_a.registry_key_generation = 1;
+    config_a.registry_key_signing_key = Some(signing_key.to_string_lossy().to_string());
+    let server_a = saq_server::Server::bind(config_a).unwrap();
+    let addr_a = server_a.addr.to_string();
+    let url_a = format!("http://{addr_a}");
+    let handle_a = server_a.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let registry_b_dir = tempfile::tempdir().unwrap();
+    let mut config_b = saq_server::ServerConfig::default();
+    config_b.bind = "127.0.0.1:0".into();
+    config_b.root = registry_b_dir
+        .path()
+        .join("server")
+        .to_string_lossy()
+        .to_string();
+    config_b.registry_keys = vec![
+        saq_server::RegistryKeyConfig {
+            id: "old-2026".into(),
+            public_key: old_public.clone(),
+        },
+        saq_server::RegistryKeyConfig {
+            id: "new-2026".into(),
+            public_key: new_public.clone(),
+        },
+    ];
+    config_b.registry_key_generation = 2;
+    config_b.registry_key_revocations = vec!["old-2026".into()];
+    config_b.registry_key_signing_key = Some(signing_key.to_string_lossy().to_string());
+    let server_b = saq_server::Server::bind(config_b).unwrap();
+    let addr_b = server_b.addr.to_string();
+    let url_b = format!("http://{addr_b}");
+    let handle_b = server_b.serve().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    publish_mathlib(&addr_a, "1.0.0", &old_key, "old-2026");
+    publish_mathlib(&addr_b, "1.0.0", &old_key, "old-2026");
+    publish_mathlib(&addr_b, "2.0.0", &new_key, "new-2026");
+
+    let keys_a = registry_request(&addr_a, "GET", "/v1/keys", None);
+    let keys_a = String::from_utf8_lossy(&keys_a);
+    assert!(keys_a.contains("key_manifest"), "{keys_a}");
+    assert!(keys_a.contains("key_signature"), "{keys_a}");
+    assert!(keys_a.contains("old-2026"), "{keys_a}");
+    let keys_b = registry_request(&addr_b, "GET", "/v1/keys", None);
+    let keys_b = String::from_utf8_lossy(&keys_b);
+    assert!(keys_b.contains("\"generation\":2"), "{keys_b}");
+    assert!(keys_b.contains("new-2026"), "{keys_b}");
+    assert!(keys_b.contains("revoked"), "{keys_b}");
+
+    let project = |root: &Path, url: &str, root_key: &str, requirement: &str| {
+        write(
+            &root.join("saq.toml"),
+            &format!(
+                r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[registry]
+url = "{url}"
+root_keys = [{{ id = "root", public_key = "{root_key}" }}]
+
+[dependencies]
+mathlib = {{ version = "{requirement}" }}
+"#
+            ),
+        );
+        write(
+            &root.join("src/main.saq"),
+            "module app.main;\nimport lib.math;\nexport fn main() -> i64 { print(lib.math.answer()); return 0; }\n",
+        );
+    };
+
+    let a_project = tempfile::tempdir().unwrap();
+    project(a_project.path(), &url_a, &root_public, "=1.0.0");
+    let a = Project::load(a_project.path()).unwrap();
+    assert_eq!(a.resolved_packages.len(), 1);
+    assert_eq!(a.resolved_packages[0].key_id, "old-2026");
+
+    let b_project = tempfile::tempdir().unwrap();
+    project(b_project.path(), &url_b, &root_public, "=2.0.0");
+    let b = Project::load(b_project.path()).unwrap();
+    assert_eq!(b.resolved_packages.len(), 1);
+    assert_eq!(b.resolved_packages[0].key_id, "new-2026");
+
+    let revoked_project = tempfile::tempdir().unwrap();
+    project(revoked_project.path(), &url_b, &root_public, "=1.0.0");
+    let error = match Project::load(revoked_project.path()) {
+        Ok(_) => panic!("revoked key should be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B116" && diagnostic.message.contains("revoked")),
+        "{error:?}"
+    );
+
+    let untrusted_project = tempfile::tempdir().unwrap();
+    project(untrusted_project.path(), &url_b, &wrong_public, "=2.0.0");
+    let error = match Project::load(untrusted_project.path()) {
+        Ok(_) => panic!("untrusted key manifest should be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B116" && diagnostic.message.contains("manifest")),
+        "{error:?}"
+    );
+
+    handle_b.stop();
+    handle_a.stop();
+}

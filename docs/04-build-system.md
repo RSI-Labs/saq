@@ -26,6 +26,9 @@ trusted_keys = [                  # multi-region pinned key ring
   { id = "eu-2026", public_key = "..." },
   { id = "us-2026", public_key = "..." },
 ]
+root_keys = [                     # trust anchors for signed key manifests
+  { id = "root-2026", public_key = "..." },
+]
 vendor = "vendor"                 # optional, default vendor/
 
 [dependencies]
@@ -60,10 +63,13 @@ server, every request needs `Authorization: Bearer <token>`:
 The client tries the configured `url` and each `mirrors` entry for both index
 and download requests. It also calls `/v1/discovery` on the primary or configured
 mirrors and merges advertised `mirrors` and named `regions` URLs into the source
-set for the discovery TTL. `GET /v1/keys` distributes `{id, public_key}` entries
-for regions; clients only trust keys pinned in `trusted_keys` (or the legacy
+set for the discovery TTL. `GET /v1/keys` and `/v1/discovery` distribute a
+root-signed `key_manifest` with a monotonic `generation`, active/revoked key
+IDs and regions. Clients with `root_keys` verify the manifest signature, reject
+rollbacks/equivocation, trust only active manifest keys, and reject revoked
+keys. Without `root_keys`, keys remain pinned via `trusted_keys` (or legacy
 `public_key`). Package indexes carry a `key_id`, and a bundle signed by an
-unpinned region key fails with `B116`. Each source has in-process health state
+untrusted/revoked region key fails with `B116`. Each source has in-process health state
 (failures, latency, cooldown):
 failed endpoints are demoted, retried with exponential backoff/cooldown, and
 re-promoted after a success. Empty index responses from one mirror do not stop
