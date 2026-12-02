@@ -1,9 +1,10 @@
 //! Stable module interface metadata.
 
 use crate::hir::*;
-use crate::ty::{Ty, TypePath};
+use crate::ty::{Lifetime, Ty, TypePath};
+use saq_common::Diagnostic;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModuleInterface {
@@ -61,6 +62,14 @@ pub struct InterfaceFunction {
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_lifetimes: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_lifetimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_from_params: Vec<(String, Vec<usize>)>,
     pub contract: bool,
 }
 
@@ -75,6 +84,8 @@ pub struct InterfaceStruct {
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_lifetimes: Vec<Vec<String>>,
     pub invariants: usize,
 }
 
@@ -89,6 +100,8 @@ pub struct InterfaceEnum {
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_lifetimes: Vec<(String, Vec<Vec<String>>)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -216,6 +229,140 @@ fn lifetime_bounds(generics: &[GenericInfo]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn add_lifetime(lifetime: &Lifetime, out: &mut BTreeSet<String>) {
+    if let Some(name) = lifetime.name() {
+        out.insert(format!("'{name}"));
+    }
+}
+
+fn collect_ty_lifetimes(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::Ref {
+            lifetime, inner, ..
+        } => {
+            add_lifetime(lifetime, out);
+            collect_ty_lifetimes(inner, out);
+        }
+        Ty::Struct(path) | Ty::Enum(path) => {
+            for lifetime in &path.lifetimes {
+                add_lifetime(lifetime, out);
+            }
+            for arg in &path.args {
+                collect_ty_lifetimes(arg, out);
+            }
+        }
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Rc(element)
+        | Ty::Gc(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => collect_ty_lifetimes(element, out),
+        Ty::Fn {
+            binders,
+            params,
+            ret,
+        } => {
+            for binder in binders {
+                add_lifetime(binder, out);
+            }
+            for param in params {
+                collect_ty_lifetimes(param, out);
+            }
+            collect_ty_lifetimes(ret, out);
+        }
+        Ty::Closure { params, ret } => {
+            for param in params {
+                collect_ty_lifetimes(param, out);
+            }
+            collect_ty_lifetimes(ret, out);
+        }
+        Ty::Dyn(traits) => {
+            for dynamic_trait in traits {
+                for lifetime in &dynamic_trait.lifetimes {
+                    add_lifetime(lifetime, out);
+                }
+            }
+        }
+        Ty::Assoc {
+            base,
+            args,
+            lifetimes,
+            ..
+        } => {
+            collect_ty_lifetimes(base, out);
+            for lifetime in lifetimes {
+                add_lifetime(lifetime, out);
+            }
+            for arg in args {
+                collect_ty_lifetimes(arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ty_lifetimes(ty: &Ty) -> Vec<String> {
+    let mut lifetimes = BTreeSet::new();
+    collect_ty_lifetimes(ty, &mut lifetimes);
+    lifetimes.into_iter().collect()
+}
+
+fn function_lifetime_params(generics: &[GenericInfo]) -> Vec<String> {
+    generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+        .map(|generic| format!("'{}", generic.name))
+        .collect()
+}
+
+fn lifetime_outlives(bounds: &[(String, String)], from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut pending = vec![from.to_string()];
+    let mut visited = BTreeSet::new();
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        for (source, target) in bounds {
+            if source == &current {
+                if target == to {
+                    return true;
+                }
+                pending.push(target.clone());
+            }
+        }
+    }
+    false
+}
+
+fn function_return_from_params(
+    function: &HirFunction,
+    param_lifetimes: &[Vec<String>],
+) -> Vec<(String, Vec<usize>)> {
+    let bounds = lifetime_bounds(&function.generics);
+    ty_lifetimes(&function.ret)
+        .into_iter()
+        .filter(|lifetime| lifetime != "'static")
+        .map(|lifetime| {
+            let sources = param_lifetimes
+                .iter()
+                .enumerate()
+                .filter(|(_, lifetimes)| {
+                    lifetimes.contains(&lifetime)
+                        || lifetimes
+                            .iter()
+                            .any(|actual| lifetime_outlives(&bounds, actual, &lifetime))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            (lifetime, sources)
+        })
+        .collect()
+}
+
 impl ModuleInterface {
     pub fn from_program(program: &HirProgram, module: &str) -> Self {
         let mut functions = Vec::new();
@@ -294,6 +441,21 @@ impl ModuleInterface {
                 lifetime_bounds: lifetime_bounds(&function.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &function.generics),
                 trait_bounds: trait_bounds(program, &function.generics),
+                lifetime_params: function_lifetime_params(&function.generics),
+                param_lifetimes: function
+                    .params
+                    .iter()
+                    .map(|param| ty_lifetimes(&param.ty))
+                    .collect::<Vec<_>>(),
+                return_lifetimes: ty_lifetimes(&function.ret),
+                return_from_params: function_return_from_params(
+                    function,
+                    &function
+                        .params
+                        .iter()
+                        .map(|param| ty_lifetimes(&param.ty))
+                        .collect::<Vec<_>>(),
+                ),
                 contract: !function.contract.is_empty(),
             });
         }
@@ -322,6 +484,11 @@ impl ModuleInterface {
                 lifetime_bounds: lifetime_bounds(&structure.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &structure.generics),
                 trait_bounds: trait_bounds(program, &structure.generics),
+                field_lifetimes: structure
+                    .fields
+                    .iter()
+                    .map(|field| ty_lifetimes(&field.ty))
+                    .collect(),
                 invariants: structure.invariants.len(),
             });
         }
@@ -359,6 +526,20 @@ impl ModuleInterface {
                 lifetime_bounds: lifetime_bounds(&enumeration.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &enumeration.generics),
                 trait_bounds: trait_bounds(program, &enumeration.generics),
+                variant_lifetimes: enumeration
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        (
+                            variant.name.clone(),
+                            variant
+                                .fields
+                                .iter()
+                                .map(|field| ty_lifetimes(&field.ty))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
             });
         }
         enums.sort_by(|a, b| a.name.cmp(&b.name));
@@ -553,8 +734,129 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 3,
+            abi_version: 4,
         }
+    }
+
+    /// Validate the stable lifetime/outlives summary in this interface.
+    pub fn verify_lifetime_contracts(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for function in &self.functions {
+            let declared = function
+                .lifetime_params
+                .iter()
+                .cloned()
+                .chain(std::iter::once("'static".to_string()))
+                .collect::<BTreeSet<_>>();
+            let parameter_lifetimes = function
+                .param_lifetimes
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            for lifetime in &function.return_lifetimes {
+                if lifetime == "'static" {
+                    continue;
+                }
+                if !declared.contains(lifetime) && !parameter_lifetimes.contains(lifetime) {
+                    errors.push(format!(
+                        "function `{}` returns unbound lifetime `{lifetime}`",
+                        function.name
+                    ));
+                    continue;
+                }
+                let Some((_, sources)) = function
+                    .return_from_params
+                    .iter()
+                    .find(|(formal, _)| formal == lifetime)
+                else {
+                    errors.push(format!(
+                        "function `{}` has no return-source map for lifetime `{lifetime}`",
+                        function.name
+                    ));
+                    continue;
+                };
+                if sources.is_empty() {
+                    errors.push(format!(
+                        "function `{}` return lifetime `{lifetime}` is not tied to a parameter",
+                        function.name
+                    ));
+                }
+                for source in sources {
+                    let okay = function
+                        .param_lifetimes
+                        .get(*source)
+                        .map(|set| {
+                            set.contains(lifetime)
+                                || set.iter().any(|actual| {
+                                    lifetime_outlives(&function.lifetime_bounds, actual, lifetime)
+                                })
+                        })
+                        .unwrap_or(false);
+                    if !okay {
+                        errors.push(format!(
+                            "function `{}` return-source {} does not carry lifetime `{lifetime}`",
+                            function.name, source
+                        ));
+                    }
+                }
+            }
+        }
+        errors
+    }
+
+    /// Validate one cross-module call against this callee's stable lifetime
+    /// summary. Empty/elided actual lifetime sets are accepted because NLL has
+    /// already inferred them; explicit sets must respect the recorded
+    /// return-source relation.
+    pub fn check_call_lifetimes(
+        &self,
+        function: &InterfaceFunction,
+        argument_lifetimes: &[Vec<String>],
+        result_lifetimes: &[String],
+    ) -> Result<(), String> {
+        for lifetime in result_lifetimes {
+            if lifetime == "'static" {
+                continue;
+            }
+            let Some((_, sources)) = function
+                .return_from_params
+                .iter()
+                .find(|(formal, _)| formal == lifetime)
+            else {
+                return Err(format!(
+                    "callee returns lifetime `{lifetime}` without a return-source entry"
+                ));
+            };
+            if sources.is_empty() {
+                return Err(format!(
+                    "callee return lifetime `{lifetime}` is not tied to a parameter"
+                ));
+            }
+            let mut explicit = 0usize;
+            for source in sources {
+                let Some(actual) = argument_lifetimes.get(*source) else {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` refers to missing argument {source}"
+                    ));
+                };
+                if actual.is_empty() {
+                    continue;
+                }
+                explicit += 1;
+                if !actual.iter().any(|actual| {
+                    actual == lifetime
+                        || actual == "'static"
+                        || lifetime_outlives(&function.lifetime_bounds, actual, lifetime)
+                }) {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` is not carried by argument {source}"
+                    ));
+                }
+            }
+            let _ = explicit;
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> String {
@@ -566,4 +868,217 @@ impl ModuleInterface {
         map.insert("interface", self.to_json());
         saq_common::hash_bytes(self.to_json().as_bytes())
     }
+}
+
+/// Validate stable lifetime contracts for every interface and every explicit
+/// cross-module call in the whole program.
+pub fn check_cross_module_lifetimes(
+    program: &HirProgram,
+    interfaces: &BTreeMap<String, ModuleInterface>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for interface in interfaces.values() {
+        for error in interface.verify_lifetime_contracts() {
+            diagnostics.push(
+                Diagnostic::error("B126", error)
+                    .note_line(format!("module `{}` lifetime interface", interface.module)),
+            );
+        }
+    }
+    for function in program.functions.values() {
+        if let Some(body) = &function.body {
+            walk_lifetime_block(body, function, interfaces, &mut diagnostics);
+        }
+    }
+    diagnostics
+}
+
+fn walk_lifetime_block(
+    block: &HirBlock,
+    caller: &HirFunction,
+    interfaces: &BTreeMap<String, ModuleInterface>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { init, .. } => {
+                if let Some(init) = init {
+                    walk_lifetime_expr(init, caller, interfaces, diagnostics);
+                }
+            }
+            HirStmtKind::Expr(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+            HirStmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    walk_lifetime_expr(expr, caller, interfaces, diagnostics);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                walk_lifetime_expr(condition, caller, interfaces, diagnostics);
+                walk_lifetime_block(body, caller, interfaces, diagnostics);
+            }
+            HirStmtKind::For { iter, body, .. } => {
+                walk_lifetime_expr(iter, caller, interfaces, diagnostics);
+                walk_lifetime_block(body, caller, interfaces, diagnostics);
+            }
+            HirStmtKind::Loop { body } => {
+                walk_lifetime_block(body, caller, interfaces, diagnostics)
+            }
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        walk_lifetime_expr(tail, caller, interfaces, diagnostics);
+    }
+}
+
+fn walk_lifetime_place(
+    place: &HirPlace,
+    caller: &HirFunction,
+    interfaces: &BTreeMap<String, ModuleInterface>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match place {
+        HirPlace::Local(_) => {}
+        HirPlace::Field { base, .. } => walk_lifetime_place(base, caller, interfaces, diagnostics),
+        HirPlace::Index { base, index } => {
+            walk_lifetime_place(base, caller, interfaces, diagnostics);
+            walk_lifetime_expr(index, caller, interfaces, diagnostics);
+        }
+        HirPlace::Deref(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+    }
+}
+
+fn walk_lifetime_expr(
+    expr: &HirExpr,
+    caller: &HirFunction,
+    interfaces: &BTreeMap<String, ModuleInterface>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &expr.kind {
+        HirExprKind::Call { target, args } => {
+            if let CallTarget::Function { id, .. } = target {
+                if let Some(callee_fn) = program_function(interfaces, id) {
+                    if let Some(interface) = interfaces.get(&callee_fn.0) {
+                        if let Some(signature) = interface
+                            .functions
+                            .iter()
+                            .find(|function| function.name == callee_fn.1)
+                        {
+                            let arguments = args
+                                .iter()
+                                .map(|argument| ty_lifetimes(&argument.ty))
+                                .collect::<Vec<_>>();
+                            let result = ty_lifetimes(&expr.ty);
+                            if let Err(message) =
+                                interface.check_call_lifetimes(signature, &arguments, &result)
+                            {
+                                let mut diagnostic = Diagnostic::error(
+                                    "B126",
+                                    format!(
+                                        "cross-module lifetime contract violation for `{}`: {message}",
+                                        callee_fn.1
+                                    ),
+                                )
+                                .at(expr.span);
+                                if let Some(path) = &caller.path {
+                                    diagnostic = diagnostic.in_file(path.clone());
+                                }
+                                diagnostics.push(diagnostic);
+                            }
+                        }
+                    }
+                }
+            }
+            for arg in args {
+                walk_lifetime_expr(arg, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Array(items)
+        | HirExprKind::StructLit { fields: items, .. }
+        | HirExprKind::EnumCtor { fields: items, .. } => {
+            for item in items {
+                walk_lifetime_expr(item, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Field { base, .. } => {
+            walk_lifetime_expr(base, caller, interfaces, diagnostics)
+        }
+        HirExprKind::Index { base, index } => {
+            walk_lifetime_expr(base, caller, interfaces, diagnostics);
+            walk_lifetime_expr(index, caller, interfaces, diagnostics);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr)
+        | HirExprKind::Old(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            walk_lifetime_expr(lhs, caller, interfaces, diagnostics);
+            walk_lifetime_expr(rhs, caller, interfaces, diagnostics);
+        }
+        HirExprKind::Assign { target, value, .. } => {
+            walk_lifetime_place(target, caller, interfaces, diagnostics);
+            walk_lifetime_expr(value, caller, interfaces, diagnostics);
+        }
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            walk_lifetime_expr(condition, caller, interfaces, diagnostics);
+            walk_lifetime_block(then_block, caller, interfaces, diagnostics);
+            if let Some(branch) = else_branch {
+                walk_lifetime_expr(branch, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            walk_lifetime_expr(scrutinee, caller, interfaces, diagnostics);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    walk_lifetime_expr(guard, caller, interfaces, diagnostics);
+                }
+                walk_lifetime_expr(&arm.body, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            walk_lifetime_block(block, caller, interfaces, diagnostics)
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                walk_lifetime_expr(&capture.source, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                walk_lifetime_expr(start, caller, interfaces, diagnostics);
+            }
+            if let Some(end) = end {
+                walk_lifetime_expr(end, caller, interfaces, diagnostics);
+            }
+        }
+        HirExprKind::Int { .. }
+        | HirExprKind::Float { .. }
+        | HirExprKind::Bool(_)
+        | HirExprKind::Char(_)
+        | HirExprKind::Str(_)
+        | HirExprKind::Unit
+        | HirExprKind::SizeOf(_)
+        | HirExprKind::Local(_)
+        | HirExprKind::Const(_)
+        | HirExprKind::FnRef { .. } => {}
+    }
+}
+
+fn program_function<'a>(
+    interfaces: &'a BTreeMap<String, ModuleInterface>,
+    id: &str,
+) -> Option<(String, String)> {
+    // HIR ids are `module::name` (impl methods have additional segments).
+    let module = id.split("::").next()?.to_string();
+    if !interfaces.contains_key(&module) {
+        return None;
+    }
+    let name = id.rsplit("::").next()?.to_string();
+    Some((module, name))
 }

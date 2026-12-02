@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 3
+  "abi_version": 4
 }
 ```
 
@@ -111,6 +111,12 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 }
 ```
 
+Function interfaces also expose `lifetime_params`, `param_lifetimes`,
+`return_lifetimes`, and `return_from_params` (return lifetime -> parameter
+indices). Structs expose `field_lifetimes`; enums expose `variant_lifetimes`.
+These fields form the stable lifetime/outlives ABI used by cross-module
+build-time validation.
+
 Trait interface entries include associated type names/bounds and a separate
 `associated_type_params` / `associated_type_lifetimes` lists for generic
 associated types (GATs), for example `[["Item", ["T"]]]` and
@@ -150,8 +156,9 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 3` in every interface (drop specialization metadata,
-  `drop_arg`, and dynamic `roots_arg`/`root_count_arg` entries).
+- `abi_version = 4` in every interface (drop specialization metadata,
+  `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, and lifetime
+  contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

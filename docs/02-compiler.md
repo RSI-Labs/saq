@@ -70,6 +70,12 @@ union-find-style table with occurs check.
   `associated_type_lifetimes`.
 - Associated-type generic arity (type + lifetime) is checked against the trait
   declaration (`S058`); const GAT parameters report `S059`.
+- Module interfaces expose stable lifetime summaries: `lifetime_params`,
+  `param_lifetimes`, `return_lifetimes`, `return_from_params`, plus
+  `field_lifetimes`/`variant_lifetimes`. `saq build` validates those summaries
+  and checks explicit-lifetime cross-module calls against them, reporting
+  `B126` when a return lifetime is not carried by its source argument.
+
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
   and erased dictionaries include supertrait method pointers.

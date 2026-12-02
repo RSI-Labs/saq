@@ -506,6 +506,106 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_lifetime_propagation_and_interface_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "lifetimeproj"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lifetime.saq"),
+        r#"module lib.lifetime;
+export fn borrow<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+export fn outlives<'a, 'b: 'a>(value: &'b i64) -> &'a i64 effect pure {
+    return value;
+}
+export struct Borrowed<'a> { value: &'a i64; }
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.lifetime;
+fn use_it<'a>(value: &'a i64) -> i64 {
+    let direct = lib.lifetime.borrow(value);
+    let out = lib.lifetime.outlives(value);
+    let borrowed = lib.lifetime.Borrowed { value: direct };
+    return *borrowed.value + *out;
+}
+export fn main() -> i64 {
+    let baseline = alloc_balance();
+    let value: i64 = 21;
+    print(use_it(&value));
+    print("\n");
+    {
+        let text = "lifetime";
+        print(text);
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("lifetimeproj");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\nlifetime\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_lifetime.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    assert_eq!(
+        interface
+            .get("abi_version")
+            .and_then(|value| value.as_u64()),
+        Some(4)
+    );
+    let borrow = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "borrow")
+        .expect("borrow interface");
+    assert_eq!(borrow["lifetime_params"], serde_json::json!(["'a"]));
+    assert_eq!(borrow["param_lifetimes"], serde_json::json!([["'a"]]));
+    assert_eq!(borrow["return_lifetimes"], serde_json::json!(["'a"]));
+    assert_eq!(
+        borrow["return_from_params"],
+        serde_json::json!([["'a", [0]]])
+    );
+    let outlives = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "outlives")
+        .expect("outlives interface");
+    assert_eq!(
+        outlives["lifetime_bounds"],
+        serde_json::json!([["'b", "'a"]])
+    );
+    assert_eq!(
+        outlives["return_from_params"],
+        serde_json::json!([["'a", [0]]])
+    );
+    let borrowed = interface["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|structure| structure["name"] == "Borrowed")
+        .expect("Borrowed interface");
+    assert_eq!(borrowed["field_lifetimes"], serde_json::json!([["'a"]]));
+}
+
+#[test]
 fn generic_associated_types_cross_modules_and_interface_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -815,7 +915,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(3)
+        Some(4)
     );
 }
 

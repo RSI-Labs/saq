@@ -7,7 +7,7 @@ use saq_common::{
 };
 use saq_driver::SourceUnit;
 use saq_parser::parse_file;
-use saq_semantic::interface::ModuleInterface;
+use saq_semantic::interface::{check_cross_module_lifetimes, ModuleInterface};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -527,6 +527,21 @@ impl Project {
                 module.clone(),
                 hash_parts([path.as_bytes(), source.as_bytes()]),
             );
+        }
+
+        let lifetime_diagnostics = check_cross_module_lifetimes(&program, &interfaces);
+        diagnostics.extend(lifetime_diagnostics);
+        if diagnostics.iter().any(Diagnostic::is_error) {
+            return BuildResult {
+                executable: None,
+                modules: Vec::new(),
+                diagnostics,
+                compiled: 0,
+                cache_hits: 0,
+                remote_hits: 0,
+                remote_executions: 0,
+                interface_dir: None,
+            };
         }
 
         // Transitive source hashes keep generic instantiations and inline

@@ -94,7 +94,12 @@ GAT coverage (`trait_gat.saq` and the build integration
 `generic_associated_types_cross_modules_and_interface_metadata`) declares
 `type Item<T>`, implements it as `Pair<T>`, calls a generic projection
 `M.Item<i64>` from another module, and checks `associated_type_params` in the
-module interface. Lifetime GAT coverage (`trait_gat_lifetime.saq`) uses
+module interface. Cross-module lifetime coverage builds `lib.lifetime` with
+`borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
+explicit-lifetime consumer. The interface fields `param_lifetimes`,
+`return_lifetimes`, `return_from_params`, `field_lifetimes` and `abi_version=4`
+are asserted, and `cross_module_lifetime_contracts_are_consumed_and_checked`
+tampers with a return-source map to require `B126`. Lifetime GAT coverage (`trait_gat_lifetime.saq`) uses
 `type Item<'a> = &'a i64`, a trait lifetime and `V.Item<'a>` from a generic
 function; interface `associated_type_lifetimes` is checked. An arity mismatch
 reports `S058`.
@@ -236,10 +241,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (57 programs + @test file, via `saq test`) + errors (91 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
-| build | 3 unit + 20 integration |
+| driver | native conformance (57 programs + @test file, via `saq test`) + errors (91 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
+| build | 3 unit + 21 integration |
 | server | 12 integration |
-| **Total test functions** | 112 Rust test functions (111 passed, 1 native-conformance runner ignored) + 58 native conformance programs + 91 diagnostic cases + fuzz |
+| **Total test functions** | 114 Rust test functions (113 passed, 1 native-conformance runner ignored) + 58 native conformance programs + 91 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

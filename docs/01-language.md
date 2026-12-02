@@ -164,6 +164,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   vtable places the trait's own methods first, then supertraits in declaration
   order. Associated types declared by supertraits are inherited by projections
   on the subtrait bound.
+- Lifetime/outlives metadata is part of the module interface. Exported
+  functions record lifetime parameters, per-parameter lifetime sets, return
+  lifetimes and the parameters each return lifetime may borrow from; structs
+  record field lifetime sets. `saq build` validates explicit-lifetime
+  cross-module calls against this contract and reports `B126` on a mismatch.
+
 - Static generic bounds require a matching `impl`.
 - Dynamic dispatch is explicit:
 

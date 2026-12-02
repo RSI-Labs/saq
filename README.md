@@ -22,7 +22,7 @@ cargo build --workspace
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、supertrait/arbitrary-subset trait-object upcasting、coherent specialization（structural subsumption/overlap diagnostics）、negative overlap reasoning、trait bounds、supertrait 继承、associated types/associated-type bounds/generic associated types (GAT, type/lifetime constructors)、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
-| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate/erased-generic root maps、parallel/concurrent collect、mutator stress）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、跨模块 lifetime contract metadata、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate/erased-generic root maps、parallel/concurrent collect、mutator stress）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 111 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 113 passed, 1 ignored
 ./target/debug/saq test .                    # 58 passed
 ```
 
@@ -229,7 +229,7 @@ draft/                  原始设计稿
 - `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
 - package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、`/v1/discovery` mirror 自动发现、health/cooldown failover、`saq.lock` 和 `saq vendor`。`saq server` 可直接作为 hosted registry/global cache；公共托管服务和全局 key distribution 仍需部署运维。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
-- 函数/struct/type path 支持显式 lifetime 参数与 `&'a T` / `&'a mut T` 标注；`'a: 'b` bounds（含 where 子句）参与返回 lifetime 检查，类型参数 `T: 'a` 在泛型函数调用和 named-type 实例化处校验，named-type lifetime args 会替换进 struct field 类型，`for<'a> fn(...) -> ...` higher-ranked function types 会进入 HIR/ABI 并参与 NLL 返回值传播，`T: for<'a> Trait<'a>` 形式的 higher-ranked trait bound 及 lifetime-parameterized trait path 会保留并参与 impl/bound 检查。`dyn Trait<'a>` 的 lifetime 参数、vtable 选择和动态方法 lifetime 替换已实现；supertrait trait-object upcasting 和 concrete-over-blanket impl specialization 已实现。structural subsumption 驱动的 specialization coherence、重叠/等价 impl 诊断和 deterministic impl selection 已实现；非连续/重排 trait-set upcast 通过 vtable remap adapter 已实现；跨外部 crate 的 whole-program lifetime 推理仍未实现。
+- 函数/struct/type path 支持显式 lifetime 参数与 `&'a T` / `&'a mut T` 标注；`'a: 'b` bounds（含 where 子句）参与返回 lifetime 检查，类型参数 `T: 'a` 在泛型函数调用和 named-type 实例化处校验，named-type lifetime args 会替换进 struct field 类型，`for<'a> fn(...) -> ...` higher-ranked function types 会进入 HIR/ABI 并参与 NLL 返回值传播，`T: for<'a> Trait<'a>` 形式的 higher-ranked trait bound 及 lifetime-parameterized trait path 会保留并参与 impl/bound 检查。`dyn Trait<'a>` 的 lifetime 参数、vtable 选择和动态方法 lifetime 替换已实现；supertrait trait-object upcasting 和 concrete-over-blanket impl specialization 已实现。structural subsumption 驱动的 specialization coherence、重叠/等价 impl 诊断和 deterministic impl selection 已实现；非连续/重排 trait-set upcast 通过 vtable remap adapter 已实现；模块 interface 记录 lifetime params、参数/返回 lifetime 集和 return-source 关系，build 时对显式 lifetime 的跨模块调用执行 `B126` 校验；跨外部 crate 的完整全程序 lifetime 推理仍是后续方向。
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承、generic bound 上的 `T.Item` projection、concrete-over-blanket specialization，以及 contiguous/non-contiguous supertrait trait-object upcasting（runtime vtable remap）；generic associated types（type/lifetime-parameterized projections、impl template substitution、interface metadata）、structural specialization coherence、negative overlap reasoning 和 deterministic maximal-impl selection 已实现；更高阶 type-constructor trait parameters 和更复杂的 projection 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 TLS mirror 运维仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
