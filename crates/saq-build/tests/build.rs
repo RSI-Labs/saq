@@ -1278,6 +1278,94 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_relational_loop_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "relationalloop"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.relloop;
+export fn at_least(left: i64, right: i64) -> bool effect pure {
+    return left >= right;
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.relloop;
+fn run(start: i64, bound: i64) -> i64 {
+    let mut i = start;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < bound {
+        i = i + 1;
+    }
+    let selected = lib.relloop.choose(i >= bound, &mut first, &mut second);
+    *selected = 70;
+    second = 71;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    if lib.relloop.at_least(i, bound) {
+        let selected2 = lib.relloop.choose(i >= bound, &mut first, &mut second);
+        *selected2 = 72;
+        second = 73;
+        print(second);
+        print("\n");
+        print(*selected2);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(run(0, 3));
+    print("\n");
+    print(run(5, 3));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("relationalloop");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "71\n70\n73\n72\n0\n71\n70\n73\n72\n0\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_relloop.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let at_least = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "at_least")
+        .expect("at_least interface");
+    assert_eq!(
+        at_least["return_predicate"],
+        serde_json::json!({
+            "kind": "compare_params",
+            "left": 0,
+            "right": 1,
+            "op": "ge"
+        })
+    );
+}
+
+#[test]
 fn cross_module_partial_constructor_parameters() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -2570,7 +2658,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(18)
+        Some(19)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -2647,7 +2735,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(18)
+        Some(19)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -2995,7 +3083,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(18)
+        Some(19)
     );
 }
 

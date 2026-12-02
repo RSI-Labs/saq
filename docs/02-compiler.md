@@ -126,10 +126,14 @@ union-find-style table with occurs check.
   Assignments to bool/integer locals record constant facts for these
   intersections. A value-dependent loop solver iterates numeric/boolean states
   (`i = i + 1`, comparisons, branch-local assignments, break/continue paths)
-  to a bounded fixed point and supplies the resulting exit facts; loops whose
-  bounds remain symbolic fall back to the conservative entry/body intersection.
-  Dynamic indices and assignments through dereferences fall back to
-  conservative root-origin unions.
+  to a bounded fixed point and supplies the resulting exit facts. Relational
+  facts between locals (`i < bound`, `i >= bound`) are also tracked on
+  assumption/exit edges, so unbounded loops publish `i >= bound` at the exit
+  even when the loop can execute zero times. Relational helper predicates use
+  `compare_params` summaries across modules. Loops whose bounds remain symbolic
+  preserve the conservative entry/body intersection. Dynamic indices and
+  assignments through dereferences fall back to conservative root-origin
+  unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

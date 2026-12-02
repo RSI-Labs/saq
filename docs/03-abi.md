@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 18
+  "abi_version": 19
 }
 ```
 
@@ -147,7 +147,9 @@ predicate:
 ```
 
 Predicates support `bool_param`, integer `compare` (`eq`/`ne`/`lt`/`le`/`gt`/
-`ge`), `not`, `and`, and `or`. A call with literal/constant arguments satisfying
+`ge`), relational `compare_params` (for example
+`{"kind":"compare_params","left":0,"right":1,"op":"ge"}`), `not`, `and`, and
+`or`. A call with literal/constant arguments satisfying
 or falsifying the predicate selects the matching source set; unknown arguments
 fall back to the merged `return_from_params` map. Bool-returning functions may
 also publish `return_predicate`, for example
@@ -219,11 +221,11 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 18` in every interface (drop specialization metadata,
+- `abi_version = 19` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
   lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
   body-inferred, path-, field-, constant-condition- and compound/non-boolean
-  predicate-sensitive return sources, helper/trait return predicates,
+  predicate-sensitive return sources, helper/trait/relational return predicates,
   associated type-constructor metadata, and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible

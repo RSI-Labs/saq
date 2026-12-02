@@ -61,6 +61,11 @@ pub enum PredicateSpec {
         op: String,
         value: i64,
     },
+    CompareParams {
+        left: usize,
+        right: usize,
+        op: String,
+    },
     Not {
         expr: Box<PredicateSpec>,
     },
@@ -552,6 +557,19 @@ fn predicate_spec(predicate: &crate::borrow::InferredPredicate) -> PredicateSpec
             .to_string(),
             value: *value,
         },
+        InferredPredicate::CompareParams { left, right, op } => PredicateSpec::CompareParams {
+            left: *left,
+            right: *right,
+            op: match op {
+                InferredCompareOp::Eq => "eq",
+                InferredCompareOp::Ne => "ne",
+                InferredCompareOp::Lt => "lt",
+                InferredCompareOp::Le => "le",
+                InferredCompareOp::Gt => "gt",
+                InferredCompareOp::Ge => "ge",
+            }
+            .to_string(),
+        },
         InferredPredicate::Not { expr } => PredicateSpec::Not {
             expr: Box::new(predicate_spec(expr)),
         },
@@ -591,6 +609,16 @@ fn validate_predicate(
                     "function `{}` conditional predicate references missing parameter {index}",
                     function.name
                 ));
+            }
+        }
+        PredicateSpec::CompareParams { left, right, .. } => {
+            for index in [left, right] {
+                if *index >= function.params.len() {
+                    errors.push(format!(
+                        "function `{}` conditional predicate references missing parameter {index}",
+                        function.name
+                    ));
+                }
             }
         }
         PredicateSpec::Not { expr } => validate_predicate(expr, function, errors),
@@ -1387,7 +1415,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 18,
+            abi_version: 19,
         }
     }
 

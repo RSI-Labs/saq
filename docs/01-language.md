@@ -275,6 +275,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   assignments are iterated until the exit condition is known. A loop that
   increments `i` from 0 to 3 proves `i == 3` and any flag set at that point
   after the loop.
+
+  Relational facts between locals are tracked as well. For an unbounded loop
+  `while i < bound { i = i + 1 }`, the exit edge implies `i >= bound` even when
+  the bound is a runtime parameter or the loop executes zero times. Bool helpers
+  can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
+  publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

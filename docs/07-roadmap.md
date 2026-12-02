@@ -68,7 +68,7 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Fixed points over symbolic/unbounded loop bounds and relational state, plus
+- Full relational fixed points beyond loop exit-condition facts, plus
   predicate summaries through associated-type projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.

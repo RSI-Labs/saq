@@ -2850,3 +2850,151 @@ fn main() -> i64 { return 0; }
         result.diagnostics
     );
 }
+
+#[test]
+fn relational_unbounded_loop_and_predicate_reasoning() {
+    let library = r#"module lib.relloop;
+export fn at_least(left: i64, right: i64) -> bool effect pure {
+    return left >= right;
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.relloop;
+fn run(start: i64, bound: i64) -> i64 {
+    let mut i = start;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < bound {
+        i = i + 1;
+    }
+    let selected = lib.relloop.choose(i >= bound, &mut first, &mut second);
+    *selected = 70;
+    second = 71;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    if lib.relloop.at_least(i, bound) {
+        let selected2 = lib.relloop.choose(i >= bound, &mut first, &mut second);
+        *selected2 = 72;
+        second = 73;
+        print(second);
+        print("\n");
+        print(*selected2);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(run(0, 3));
+    print("\n");
+    print(run(5, 3));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.relloop").expect("library interface");
+    let at_least = library_interface
+        .functions
+        .iter()
+        .find(|function| function.name == "at_least")
+        .expect("at_least interface");
+    assert_eq!(
+        at_least.return_predicate,
+        Some(saq_semantic::interface::PredicateSpec::CompareParams {
+            left: 0,
+            right: 1,
+            op: "ge".to_string(),
+        })
+    );
+
+    let bad_loop = r#"module app.bad;
+import lib.relloop;
+fn run(start: i64, bound: i64) -> i64 {
+    let mut i = start;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < bound {
+        i = i + 1;
+    }
+    let selected = lib.relloop.choose(i >= bound, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return run(0, 3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_loop),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "unbounded loop relation did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_helper = r#"module app.bad;
+import lib.relloop;
+fn run(start: i64, bound: i64) -> i64 {
+    let mut i = start;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while i < bound {
+        i = i + 1;
+    }
+    if lib.relloop.at_least(i, bound) {
+        let selected = lib.relloop.choose(i >= bound, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(0, 3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_helper),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "relational helper predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}

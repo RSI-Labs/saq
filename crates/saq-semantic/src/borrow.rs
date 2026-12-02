@@ -62,6 +62,11 @@ pub enum InferredPredicate {
         op: InferredCompareOp,
         value: i64,
     },
+    CompareParams {
+        left: usize,
+        right: usize,
+        op: InferredCompareOp,
+    },
     Not {
         expr: Box<InferredPredicate>,
     },
@@ -281,6 +286,7 @@ struct Event {
 struct SymbolicFacts {
     bools: BTreeMap<LocalId, bool>,
     ints: BTreeMap<LocalId, Vec<(InferredCompareOp, i128)>>,
+    relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
 }
 
 impl SymbolicFacts {
@@ -294,6 +300,40 @@ impl SymbolicFacts {
             facts.retain(|fact| other_facts.contains(fact));
             !facts.is_empty()
         });
+        self.relations.retain(|relation| {
+            other
+                .relations
+                .iter()
+                .any(|other| relation_equiv(relation, other))
+        });
+    }
+
+    fn add_relation(&mut self, left: LocalId, op: InferredCompareOp, right: LocalId) {
+        if !self
+            .relations
+            .iter()
+            .any(|relation| relation_equiv(relation, &(left, op, right)))
+        {
+            self.relations.push((left, op, right));
+        }
+    }
+
+    fn relation_holds(&self, left: LocalId, op: InferredCompareOp, right: LocalId) -> Option<bool> {
+        if self
+            .relations
+            .iter()
+            .any(|relation| relation_equiv(relation, &(left, op, right)))
+        {
+            return Some(true);
+        }
+        if self
+            .relations
+            .iter()
+            .any(|relation| relation_equiv(relation, &(left, negate_compare(op), right)))
+        {
+            return Some(false);
+        }
+        None
     }
 
     fn merge_proven(&mut self, other: &Self) {
@@ -324,11 +364,42 @@ impl SymbolicFacts {
                 }
             }
         }
+        for relation in &other.relations {
+            self.add_relation(relation.0, relation.1, relation.2);
+        }
     }
 
     fn clear_local(&mut self, slot: LocalId) {
         self.bools.remove(&slot);
         self.ints.remove(&slot);
+        self.relations
+            .retain(|(left, _, right)| *left != slot && *right != slot);
+    }
+}
+
+fn relation_equiv(
+    left: &(LocalId, InferredCompareOp, LocalId),
+    right: &(LocalId, InferredCompareOp, LocalId),
+) -> bool {
+    if left == right {
+        return true;
+    }
+    match left.1 {
+        InferredCompareOp::Eq | InferredCompareOp::Ne => {
+            right.0 == left.2 && right.1 == left.1 && right.2 == left.0
+        }
+        InferredCompareOp::Lt => {
+            right.0 == left.2 && right.1 == InferredCompareOp::Gt && right.2 == left.0
+        }
+        InferredCompareOp::Le => {
+            right.0 == left.2 && right.1 == InferredCompareOp::Ge && right.2 == left.0
+        }
+        InferredCompareOp::Gt => {
+            right.0 == left.2 && right.1 == InferredCompareOp::Lt && right.2 == left.0
+        }
+        InferredCompareOp::Ge => {
+            right.0 == left.2 && right.1 == InferredCompareOp::Le && right.2 == left.0
+        }
     }
 }
 
@@ -363,6 +434,7 @@ impl LoopValueState {
                 .iter()
                 .map(|(slot, value)| (*slot, vec![(InferredCompareOp::Eq, *value)]))
                 .collect(),
+            relations: Vec::new(),
         }
     }
 
@@ -613,6 +685,7 @@ enum CallerPredicate {
     Const(bool),
     BoolLocal(LocalId),
     CompareLocal(LocalId, InferredCompareOp, i128),
+    CompareLocals(LocalId, InferredCompareOp, LocalId),
     Not(Box<CallerPredicate>),
     And(Box<CallerPredicate>, Box<CallerPredicate>),
     Or(Box<CallerPredicate>, Box<CallerPredicate>),
@@ -1748,6 +1821,19 @@ impl<'a> BorrowChecker<'a> {
                 | BinaryOp::Ge => {
                     if let Some((slot, op, value)) = local_compare_fact(expr) {
                         Some(CallerPredicate::CompareLocal(slot, op, value))
+                    } else if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
+                        (&lhs.kind, &rhs.kind)
+                    {
+                        let op = match op {
+                            BinaryOp::Eq => InferredCompareOp::Eq,
+                            BinaryOp::Ne => InferredCompareOp::Ne,
+                            BinaryOp::Lt => InferredCompareOp::Lt,
+                            BinaryOp::Le => InferredCompareOp::Le,
+                            BinaryOp::Gt => InferredCompareOp::Gt,
+                            BinaryOp::Ge => InferredCompareOp::Ge,
+                            _ => return None,
+                        };
+                        Some(CallerPredicate::CompareLocals(*left, op, *right))
                     } else if let (Some(left), Some(right)) = (
                         const_int_expr(lhs, &HashMap::new()),
                         const_int_expr(rhs, &HashMap::new()),
@@ -1826,6 +1912,30 @@ impl<'a> BorrowChecker<'a> {
                     )))
                 }
             }
+            InferredPredicate::CompareParams { left, right, op } => {
+                let left_arg = args.get(*left)?;
+                let right_arg = args.get(*right)?;
+                match (&left_arg.kind, &right_arg.kind) {
+                    (HirExprKind::Local(a), HirExprKind::Local(b)) => {
+                        Some(CallerPredicate::CompareLocals(*a, *op, *b))
+                    }
+                    (HirExprKind::Local(a), _) => Some(CallerPredicate::CompareLocal(
+                        *a,
+                        *op,
+                        const_int_expr(right_arg, &HashMap::new())?,
+                    )),
+                    (_, HirExprKind::Local(b)) => Some(CallerPredicate::CompareLocal(
+                        *b,
+                        flip_compare(*op),
+                        const_int_expr(left_arg, &HashMap::new())?,
+                    )),
+                    _ => Some(CallerPredicate::Const(compare_values(
+                        *op,
+                        const_int_expr(left_arg, &HashMap::new())?,
+                        const_int_expr(right_arg, &HashMap::new())?,
+                    ))),
+                }
+            }
             InferredPredicate::Not { expr } => Some(CallerPredicate::Not(Box::new(
                 self.caller_predicate_from_formal(expr, args)?,
             ))),
@@ -1844,6 +1954,26 @@ impl<'a> BorrowChecker<'a> {
         match predicate {
             CallerPredicate::Const(value) => Some(*value),
             CallerPredicate::BoolLocal(slot) => self.symbolic.bools.get(slot).copied(),
+            CallerPredicate::CompareLocals(left, op, right) => self
+                .symbolic
+                .relation_holds(*left, *op, *right)
+                .or_else(|| {
+                    let left_value = self
+                        .symbolic
+                        .ints
+                        .get(left)?
+                        .iter()
+                        .find(|(fact, _)| *fact == InferredCompareOp::Eq)
+                        .map(|(_, value)| *value)?;
+                    let right_value = self
+                        .symbolic
+                        .ints
+                        .get(right)?
+                        .iter()
+                        .find(|(fact, _)| *fact == InferredCompareOp::Eq)
+                        .map(|(_, value)| *value)?;
+                    Some(compare_values(*op, left_value, right_value))
+                }),
             CallerPredicate::CompareLocal(slot, op, value) => {
                 let facts = self.symbolic.ints.get(slot)?;
                 if facts.iter().any(|(fact, v)| fact == op && v == value) {
@@ -1886,6 +2016,10 @@ impl<'a> BorrowChecker<'a> {
                     facts.push((fact, *value));
                 }
             }
+            CallerPredicate::CompareLocals(left, op, right) => {
+                let relation = if truth { *op } else { negate_compare(*op) };
+                self.symbolic.add_relation(*left, relation, *right);
+            }
             CallerPredicate::Not(expr) => self.assume_predicate(expr, !truth),
             CallerPredicate::And(left, right) if truth => {
                 self.assume_predicate(left, true);
@@ -1908,6 +2042,17 @@ impl<'a> BorrowChecker<'a> {
             InferredPredicate::BoolParam { index } => self.symbolic_bool_expr(args.get(*index)?),
             InferredPredicate::Compare { index, op, value } => {
                 self.symbolic_compare_expr(args.get(*index)?, *op, *value as i128)
+            }
+            InferredPredicate::CompareParams { left, right, op } => {
+                let left = args.get(*left)?;
+                let right = args.get(*right)?;
+                if let (HirExprKind::Local(a), HirExprKind::Local(b)) = (&left.kind, &right.kind) {
+                    self.caller_predicate_value(&CallerPredicate::CompareLocals(*a, *op, *b))
+                } else {
+                    let left = const_int_expr(left, &HashMap::new())?;
+                    let right = const_int_expr(right, &HashMap::new())?;
+                    Some(compare_values(*op, left, right))
+                }
             }
             InferredPredicate::Not { expr } => Some(!self.symbolic_predicate_value(expr, args)?),
             InferredPredicate::And { left, right } => Some(
@@ -1956,7 +2101,13 @@ impl<'a> BorrowChecker<'a> {
                         BinaryOp::Ge => InferredCompareOp::Ge,
                         _ => return None,
                     };
-                    if let Some(value) = const_int_expr(rhs, &HashMap::new()) {
+                    if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
+                        (&lhs.kind, &rhs.kind)
+                    {
+                        self.caller_predicate_value(&CallerPredicate::CompareLocals(
+                            *left, op, *right,
+                        ))
+                    } else if let Some(value) = const_int_expr(rhs, &HashMap::new()) {
                         self.symbolic_compare_expr(lhs, op, value)
                     } else if let Some(value) = const_int_expr(lhs, &HashMap::new()) {
                         self.symbolic_compare_expr(rhs, flip_compare(op), value)
@@ -3613,6 +3764,34 @@ fn predicate_with_args(
                 None
             }
         }
+        InferredPredicate::CompareParams { left, right, op } => {
+            let left_arg = args.get(*left)?;
+            let right_arg = args.get(*right)?;
+            match (&left_arg.kind, &right_arg.kind) {
+                (HirExprKind::Local(a), HirExprKind::Local(b)) => {
+                    Some(InferredPredicate::CompareParams {
+                        left: *params.get(a)?,
+                        right: *params.get(b)?,
+                        op: *op,
+                    })
+                }
+                (HirExprKind::Local(a), HirExprKind::Int { value, .. }) => {
+                    params.get(a).map(|index| InferredPredicate::Compare {
+                        index: *index,
+                        op: *op,
+                        value: *value as i64,
+                    })
+                }
+                (HirExprKind::Int { value, .. }, HirExprKind::Local(b)) => {
+                    params.get(b).map(|index| InferredPredicate::Compare {
+                        index: *index,
+                        op: flip_compare(*op),
+                        value: *value as i64,
+                    })
+                }
+                _ => None,
+            }
+        }
         InferredPredicate::Not { expr } => Some(InferredPredicate::Not {
             expr: Box::new(predicate_with_args(program, expr, args, params, visiting)?),
         }),
@@ -3757,6 +3936,13 @@ fn predicate_compare(
                 value: *value as i64,
             })
         }
+        (HirExprKind::Local(left), HirExprKind::Local(right)) => {
+            Some(InferredPredicate::CompareParams {
+                left: *params.get(left)?,
+                right: *params.get(right)?,
+                op,
+            })
+        }
         _ => None,
     }
 }
@@ -3866,6 +4052,17 @@ fn collect_predicate_values(
                 }
             }
         }
+        InferredPredicate::CompareParams { left, right, .. } => {
+            for index in [left, right] {
+                let values = variables.entry(*index).or_default();
+                for candidate in [0i128, 1, -1] {
+                    let value = SeedValue::Int(candidate);
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+            }
+        }
         InferredPredicate::Not { expr } => collect_predicate_values(expr, variables),
         InferredPredicate::And { left, right } | InferredPredicate::Or { left, right } => {
             collect_predicate_values(left, variables);
@@ -3887,6 +4084,17 @@ fn predicate_value(
             SeedValue::Int(actual) => Some(compare_values(*op, *actual, *value as i128)),
             SeedValue::Bool(_) => None,
         },
+        InferredPredicate::CompareParams { left, right, op } => {
+            let left = match values.get(left)? {
+                SeedValue::Int(value) => *value,
+                SeedValue::Bool(_) => return None,
+            };
+            let right = match values.get(right)? {
+                SeedValue::Int(value) => *value,
+                SeedValue::Bool(_) => return None,
+            };
+            Some(compare_values(*op, left, right))
+        }
         InferredPredicate::Not { expr } => Some(!predicate_value(expr, values)?),
         InferredPredicate::And { left, right } => {
             Some(predicate_value(left, values)? && predicate_value(right, values)?)
@@ -3910,6 +4118,11 @@ fn predicate_value_from_args(
         InferredPredicate::Compare { index, op, value } => {
             let actual = const_int_expr(args.get(*index)?, const_ints)?;
             Some(compare_values(*op, actual, *value as i128))
+        }
+        InferredPredicate::CompareParams { left, right, op } => {
+            let left = const_int_expr(args.get(*left)?, const_ints)?;
+            let right = const_int_expr(args.get(*right)?, const_ints)?;
+            Some(compare_values(*op, left, right))
         }
         InferredPredicate::Not { expr } => Some(!predicate_value_from_args(
             expr, args, const_env, const_ints,
