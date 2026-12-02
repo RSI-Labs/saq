@@ -460,6 +460,7 @@ impl ProgramContext {
                 name: "Self".into(),
                 kind: GenericKind::Type,
                 bounds: Vec::new(),
+                lifetime_bounds: Vec::new(),
                 span: decl.span,
             });
             let generic_names = generic_names(&generics);
@@ -1138,8 +1139,25 @@ impl ProgramContext {
         params: &[GenericParam],
         _self_ty: Option<&Ty>,
     ) -> Vec<GenericInfo> {
+        let lifetime_names = params
+            .iter()
+            .filter(|param| matches!(param.kind, GenericParamKind::Lifetime))
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>();
         let mut result = Vec::new();
         for param in params {
+            for bound in &param.lifetime_bounds {
+                if bound != "static" && !lifetime_names.iter().any(|name| name == bound) {
+                    self.error(
+                        "S052",
+                        format!(
+                            "unknown lifetime bound `'{bound}` on parameter `{}`",
+                            param.name
+                        ),
+                        param.span,
+                    );
+                }
+            }
             let kind = match &param.kind {
                 GenericParamKind::Type => GenericKind::Type,
                 GenericParamKind::Const(ty) => {
@@ -1164,6 +1182,7 @@ impl ProgramContext {
                 name: param.name.clone(),
                 kind,
                 bounds,
+                lifetime_bounds: param.lifetime_bounds.clone(),
                 span: param.span,
             });
         }
@@ -1280,7 +1299,11 @@ impl ProgramContext {
                 }
                 Ok(Ty::Dyn(flattened))
             }
-            TypeKind::Named { path, args } => {
+            TypeKind::Named {
+                path,
+                lifetimes,
+                args,
+            } => {
                 if path.segments.len() == 2 && generics.contains(&path.segments[0]) {
                     return Ok(Ty::Param(format!(
                         "{}.{}",
@@ -1314,12 +1337,15 @@ impl ProgramContext {
                         .get(&(module.to_string(), name.to_string()))
                         .cloned()
                     {
-                        return self.expand_alias(module, &alias, args, generics, self_ty, depth);
+                        return self.expand_alias(
+                            module, &alias, lifetimes, args, generics, self_ty, depth,
+                        );
                     }
                     if let Some(id) = self.struct_id(module, name) {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.structs.get(&id).cloned();
                         let arity = decl
+                            .as_ref()
                             .map(|decl| {
                                 decl.generics
                                     .iter()
@@ -1339,9 +1365,17 @@ impl ProgramContext {
                             )
                             .at(path.span));
                         }
+                        let lifetime_args = self.resolve_lifetime_args(
+                            lifetimes,
+                            generics,
+                            decl.as_ref().map(|decl| decl.generics.as_slice()),
+                            name,
+                            path.span,
+                        )?;
                         return Ok(Ty::Struct(TypePath {
                             module: module.to_string(),
                             name: name.to_string(),
+                            lifetimes: lifetime_args,
                             args,
                         }));
                     }
@@ -1349,6 +1383,7 @@ impl ProgramContext {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.enums.get(&id).cloned();
                         let arity = decl
+                            .as_ref()
                             .map(|decl| {
                                 decl.generics
                                     .iter()
@@ -1368,9 +1403,17 @@ impl ProgramContext {
                             )
                             .at(path.span));
                         }
+                        let lifetime_args = self.resolve_lifetime_args(
+                            lifetimes,
+                            generics,
+                            decl.as_ref().map(|decl| decl.generics.as_slice()),
+                            name,
+                            path.span,
+                        )?;
                         return Ok(Ty::Enum(TypePath {
                             module: module.to_string(),
                             name: name.to_string(),
+                            lifetimes: lifetime_args,
                             args,
                         }));
                     }
@@ -1393,6 +1436,7 @@ impl ProgramContext {
                             return self.expand_alias(
                                 &target_module,
                                 &alias,
+                                lifetimes,
                                 args,
                                 generics,
                                 self_ty,
@@ -1402,7 +1446,18 @@ impl ProgramContext {
                         if let Some(id) = self.struct_id(&target_module, name) {
                             let decl = self.structs.get(&id).cloned();
                             let arity = decl
-                                .map(|decl| decl.generics.len())
+                                .as_ref()
+                                .map(|decl| {
+                                    decl.generics
+                                        .iter()
+                                        .filter(|param| {
+                                            !matches!(
+                                                param.kind,
+                                                saq_ast::GenericParamKind::Lifetime
+                                            )
+                                        })
+                                        .count()
+                                })
                                 .unwrap_or(imported_args.len());
                             if arity != imported_args.len() {
                                 return Err(Diagnostic::error(
@@ -1414,16 +1469,35 @@ impl ProgramContext {
                                 )
                                 .at(path.span));
                             }
+                            let lifetime_args = self.resolve_lifetime_args(
+                                lifetimes,
+                                generics,
+                                decl.as_ref().map(|decl| decl.generics.as_slice()),
+                                name,
+                                path.span,
+                            )?;
                             return Ok(Ty::Struct(TypePath {
                                 module: target_module,
                                 name: name.to_string(),
+                                lifetimes: lifetime_args,
                                 args: imported_args,
                             }));
                         }
                         if let Some(id) = self.enum_id(&target_module, name) {
                             let decl = self.enums.get(&id).cloned();
                             let arity = decl
-                                .map(|decl| decl.generics.len())
+                                .as_ref()
+                                .map(|decl| {
+                                    decl.generics
+                                        .iter()
+                                        .filter(|param| {
+                                            !matches!(
+                                                param.kind,
+                                                saq_ast::GenericParamKind::Lifetime
+                                            )
+                                        })
+                                        .count()
+                                })
                                 .unwrap_or(imported_args.len());
                             if arity != imported_args.len() {
                                 return Err(Diagnostic::error(
@@ -1435,9 +1509,17 @@ impl ProgramContext {
                                 )
                                 .at(path.span));
                             }
+                            let lifetime_args = self.resolve_lifetime_args(
+                                lifetimes,
+                                generics,
+                                decl.as_ref().map(|decl| decl.generics.as_slice()),
+                                name,
+                                path.span,
+                            )?;
                             return Ok(Ty::Enum(TypePath {
                                 module: target_module,
                                 name: name.to_string(),
+                                lifetimes: lifetime_args,
                                 args: imported_args,
                             }));
                         }
@@ -1462,6 +1544,7 @@ impl ProgramContext {
                         return self.expand_alias(
                             &target_module,
                             &alias,
+                            lifetimes,
                             args,
                             generics,
                             self_ty,
@@ -1472,6 +1555,7 @@ impl ProgramContext {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.structs.get(&id).cloned();
                         let arity = decl
+                            .as_ref()
                             .map(|decl| {
                                 decl.generics
                                     .iter()
@@ -1491,9 +1575,17 @@ impl ProgramContext {
                             )
                             .at(path.span));
                         }
+                        let lifetime_args = self.resolve_lifetime_args(
+                            lifetimes,
+                            generics,
+                            decl.as_ref().map(|decl| decl.generics.as_slice()),
+                            &name,
+                            path.span,
+                        )?;
                         return Ok(Ty::Struct(TypePath {
                             module: target_module,
                             name,
+                            lifetimes: lifetime_args,
                             args,
                         }));
                     }
@@ -1501,6 +1593,7 @@ impl ProgramContext {
                         let args = self.resolve_args(module, args, generics, self_ty, depth)?;
                         let decl = self.enums.get(&id).cloned();
                         let arity = decl
+                            .as_ref()
                             .map(|decl| {
                                 decl.generics
                                     .iter()
@@ -1520,9 +1613,17 @@ impl ProgramContext {
                             )
                             .at(path.span));
                         }
+                        let lifetime_args = self.resolve_lifetime_args(
+                            lifetimes,
+                            generics,
+                            decl.as_ref().map(|decl| decl.generics.as_slice()),
+                            &name,
+                            path.span,
+                        )?;
                         return Ok(Ty::Enum(TypePath {
                             module: target_module,
                             name,
+                            lifetimes: lifetime_args,
                             args,
                         }));
                     }
@@ -1594,15 +1695,67 @@ impl ProgramContext {
             .collect()
     }
 
+    fn resolve_lifetime_args(
+        &self,
+        lifetime_args: &[String],
+        outer_generics: &[String],
+        generics: Option<&[GenericParam]>,
+        type_name: &str,
+        span: Span,
+    ) -> Result<Vec<crate::ty::Lifetime>, Diagnostic> {
+        let declared = generics
+            .map(|generics| {
+                generics
+                    .iter()
+                    .filter(|param| matches!(param.kind, GenericParamKind::Lifetime))
+                    .count()
+            })
+            .unwrap_or(0);
+        if lifetime_args.is_empty() {
+            return Ok(vec![crate::ty::Lifetime::default(); declared]);
+        }
+        if lifetime_args.len() != declared {
+            return Err(Diagnostic::error(
+                "S051",
+                format!(
+                    "type `{type_name}` expects {declared} lifetime argument(s), found {}",
+                    lifetime_args.len()
+                ),
+            )
+            .at(span));
+        }
+        let mut resolved = Vec::new();
+        for name in lifetime_args {
+            if name == "static" || outer_generics.iter().any(|generic| generic == name) {
+                resolved.push(crate::ty::Lifetime::named(name));
+            } else {
+                return Err(Diagnostic::error(
+                    "S050",
+                    format!("unknown lifetime parameter `'{name}`"),
+                )
+                .at(span));
+            }
+        }
+        Ok(resolved)
+    }
+
     fn expand_alias(
         &mut self,
         module: &str,
         alias: &TypeAliasDecl,
+        lifetimes: &[String],
         args: &[Type],
         outer_generics: &[String],
         self_ty: Option<&Ty>,
         depth: usize,
     ) -> Result<Ty, Diagnostic> {
+        let resolved_lifetimes = self.resolve_lifetime_args(
+            lifetimes,
+            outer_generics,
+            Some(alias.generics.as_slice()),
+            &alias.name,
+            alias.span,
+        )?;
         let resolved_args = self.resolve_args(module, args, outer_generics, self_ty, depth)?;
         let alias_arity = alias
             .generics
@@ -1633,6 +1786,17 @@ impl ProgramContext {
             .zip(resolved_args)
         {
             subst.types.insert(param.name.clone(), arg);
+        }
+        for (param, arg) in alias
+            .generics
+            .iter()
+            .filter(|param| matches!(param.kind, saq_ast::GenericParamKind::Lifetime))
+            .zip(resolved_lifetimes)
+        {
+            subst.lifetimes.insert(
+                param.name.clone(),
+                arg.name().map(str::to_string).unwrap_or_default(),
+            );
         }
         let ty = self.resolve_type(module, &alias.ty, &alias_generics, self_ty, depth + 1)?;
         Ok(ty.substitute(&subst))

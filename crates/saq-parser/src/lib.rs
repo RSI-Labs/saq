@@ -944,6 +944,7 @@ impl Parser {
                 let self_ty = Type::new(
                     TypeKind::Named {
                         path: Path::single("Self", self.span_since(param_start)),
+                        lifetimes: Vec::new(),
                         args: Vec::new(),
                     },
                     self.span_since(param_start),
@@ -970,6 +971,7 @@ impl Parser {
                     Type::new(
                         TypeKind::Named {
                             path: Path::single("Self", self.span_since(param_start)),
+                            lifetimes: Vec::new(),
                             args: Vec::new(),
                         },
                         self.span_since(param_start),
@@ -1001,6 +1003,15 @@ impl Parser {
         Ok(params)
     }
 
+    fn parse_lifetime_name(&mut self, context: &str) -> PResult<String> {
+        if let TokenKind::Lifetime(name) = self.peek().kind.clone() {
+            self.bump();
+            Ok(name)
+        } else {
+            self.error("P024", format!("expected {context}"))
+        }
+    }
+
     fn parse_generic_params(&mut self) -> PResult<Vec<GenericParam>> {
         let mut params = Vec::new();
         if !self.eat(&TokenKind::Lt) {
@@ -1010,10 +1021,20 @@ impl Parser {
             let start = self.pos;
             if let TokenKind::Lifetime(name) = self.peek().kind.clone() {
                 self.bump();
+                let mut lifetime_bounds = Vec::new();
+                if self.eat(&TokenKind::Colon) {
+                    loop {
+                        lifetime_bounds.push(self.parse_lifetime_name("lifetime bound")?);
+                        if !self.eat(&TokenKind::Plus) {
+                            break;
+                        }
+                    }
+                }
                 params.push(GenericParam {
                     name,
                     kind: GenericParamKind::Lifetime,
                     bounds: Vec::new(),
+                    lifetime_bounds,
                     span: self.span_since(start),
                 });
             } else if self.eat(&TokenKind::Const) {
@@ -1024,14 +1045,20 @@ impl Parser {
                     name,
                     kind: GenericParamKind::Const(ty),
                     bounds: Vec::new(),
+                    lifetime_bounds: Vec::new(),
                     span: self.span_since(start),
                 });
             } else {
                 let (name, _) = self.parse_ident("generic parameter name")?;
                 let mut bounds = Vec::new();
+                let mut lifetime_bounds = Vec::new();
                 if self.eat(&TokenKind::Colon) {
                     loop {
-                        bounds.push(self.parse_path()?);
+                        if matches!(self.peek().kind, TokenKind::Lifetime(_)) {
+                            lifetime_bounds.push(self.parse_lifetime_name("lifetime bound")?);
+                        } else {
+                            bounds.push(self.parse_path()?);
+                        }
                         if !self.eat(&TokenKind::Plus) {
                             break;
                         }
@@ -1041,6 +1068,7 @@ impl Parser {
                     name,
                     kind: GenericParamKind::Type,
                     bounds,
+                    lifetime_bounds,
                     span: self.span_since(start),
                 });
             }
@@ -1059,9 +1087,22 @@ impl Parser {
         let start = self.pos;
         self.bump();
         let mut bounds = Vec::new();
+        let mut lifetime_bounds = Vec::new();
         let mut value_constraints = Vec::new();
         loop {
-            if self.at_ident() && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+            if matches!(self.peek().kind, TokenKind::Lifetime(_))
+                && matches!(self.peek_at(1).kind, TokenKind::Colon)
+            {
+                let name = self.parse_lifetime_name("where-clause lifetime parameter")?;
+                self.bump(); // colon
+                loop {
+                    lifetime_bounds
+                        .push((name.clone(), self.parse_lifetime_name("lifetime bound")?));
+                    if !self.eat(&TokenKind::Plus) {
+                        break;
+                    }
+                }
+            } else if self.at_ident() && matches!(self.peek_at(1).kind, TokenKind::Colon) {
                 let (name, _) = self.parse_ident("where-clause type parameter")?;
                 self.bump(); // colon
                 let mut names = Vec::new();
@@ -1082,6 +1123,7 @@ impl Parser {
         }
         Ok(Some(WhereClause {
             bounds,
+            lifetime_bounds,
             value_constraints,
             span: self.span_since(start),
         }))
@@ -1469,6 +1511,7 @@ impl Parser {
             return Ok(Type::new(
                 TypeKind::Named {
                     path: Path::new(segments, self.span_since(start)),
+                    lifetimes: Vec::new(),
                     args: Vec::new(),
                 },
                 self.span_since(start),
@@ -1484,9 +1527,13 @@ impl Parser {
                 return Ok(Type::primitive(primitive, self.span_since(start)));
             }
             let path = self.parse_path()?;
-            let args = self.parse_type_args()?;
+            let (lifetimes, args) = self.parse_type_args()?;
             return Ok(Type::new(
-                TypeKind::Named { path, args },
+                TypeKind::Named {
+                    path,
+                    lifetimes,
+                    args,
+                },
                 self.span_since(start),
             ));
         }
@@ -1518,15 +1565,17 @@ impl Parser {
         }
     }
 
-    fn parse_type_args(&mut self) -> PResult<Vec<Type>> {
+    fn parse_type_args(&mut self) -> PResult<(Vec<String>, Vec<Type>)> {
         if !self.at(&TokenKind::Lt) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         self.bump();
+        let mut lifetimes = Vec::new();
         let mut args = Vec::new();
         while !self.at_gt() && !self.at(&TokenKind::Eof) {
-            if let TokenKind::Lifetime(_) = self.peek().kind {
+            if let TokenKind::Lifetime(name) = self.peek().kind.clone() {
                 self.bump();
+                lifetimes.push(name);
             } else {
                 args.push(self.parse_type()?);
             }
@@ -1535,7 +1584,7 @@ impl Parser {
             }
         }
         self.expect_gt("`>` after type arguments")?;
-        Ok(args)
+        Ok((lifetimes, args))
     }
 
     // ---------------------------------------------------------------------
@@ -2486,6 +2535,13 @@ fn merge_where_bounds(generics: &mut [GenericParam], where_clause: &WhereClause)
                 {
                     param.bounds.push(bound.clone());
                 }
+            }
+        }
+    }
+    for (name, bound) in &where_clause.lifetime_bounds {
+        if let Some(param) = generics.iter_mut().find(|param| &param.name == name) {
+            if !param.lifetime_bounds.contains(bound) {
+                param.lifetime_bounds.push(bound.clone());
             }
         }
     }

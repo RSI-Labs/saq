@@ -8,11 +8,13 @@ fn inference_handles_nested_structures() {
     let expected = Ty::Struct(TypePath {
         module: "m".into(),
         name: "Pair".into(),
+        lifetimes: Vec::new(),
         args: vec![Ty::I64, Ty::String],
     });
     let actual = Ty::Struct(TypePath {
         module: "m".into(),
         name: "Pair".into(),
+        lifetimes: Vec::new(),
         args: vec![item.clone(), Ty::String],
     });
     assert!(inference.unify(&expected, &actual).is_ok());
@@ -52,6 +54,7 @@ fn copy_classification_is_conservative() {
     assert!(!Ty::Struct(TypePath {
         module: "m".into(),
         name: "S".into(),
+        lifetimes: Vec::new(),
         args: vec![]
     })
     .is_copy());

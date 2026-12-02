@@ -3,6 +3,9 @@
 // expect: 42
 // expect: 41
 // expect: 41
+// expect: 41
+// expect: 41
+// expect: 41
 module test.lifetimes;
 
 fn identity<'a>(value: &'a i64) -> &'a i64 effect pure {
@@ -23,6 +26,18 @@ fn second<'a>(left: &'a i64, right: &'a i64) -> &'a i64 effect pure {
 
 fn reborrow<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return &mut *value;
+}
+
+fn direct<'a, 'b: 'a>(value: &'b i64) -> &'a i64 effect pure {
+    return value;
+}
+
+fn transitive<'a, 'b: 'a, 'c: 'b>(value: &'c i64) -> &'a i64 effect pure {
+    return value;
+}
+
+fn where_bound<'a, 'b>(value: &'b i64) -> &'a i64 where 'b: 'a effect pure {
+    return value;
 }
 
 fn elided(value: &i64) -> &i64 effect pure {
@@ -52,6 +67,12 @@ fn main() -> i64 {
     print("\n");
     let borrowed = borrow(&x);
     print(*borrowed.value);
+    print("\n");
+    print(*direct(&x));
+    print("\n");
+    print(*transitive(&x));
+    print("\n");
+    print(*where_bound(&x));
     print("\n");
     return 0;
 }

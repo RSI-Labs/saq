@@ -196,8 +196,14 @@ match status {
   ```
   Lifetime names are preserved in HIR and ABI interface metadata. An explicit
   return lifetime must be tied to a parameter with that lifetime (or to
-  `'static`); unknown names are rejected. Lifetime bounds (`'a: 'b`), HRTB and
-  lifetime parameters on structs/type paths are not yet fully modelled.
+  `'static`); unknown names are rejected. Outlives bounds are supported:
+  ```saq
+  fn borrow<'a, 'b: 'a>(value: &'b i64) -> &'a i64 { return value; }
+  fn borrow_where<'a, 'b>(value: &'b i64) -> &'a i64 where 'b: 'a { ... }
+  ```
+  Lifetime arguments on named types are preserved (`Borrowed<'a>`), and a
+  bounded parameter lifetime may satisfy a shorter return lifetime. HRTB and
+  type-parameter lifetime-bound enforcement are not yet implemented.
 - Rules enforced:
   - use after move;
   - move while borrowed;

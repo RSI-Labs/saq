@@ -289,6 +289,8 @@ pub struct GenericParam {
     pub name: String,
     pub kind: GenericParamKind,
     pub bounds: Vec<Path>,
+    /// Lifetime bounds such as `'a: 'b` (names stored without the apostrophe).
+    pub lifetime_bounds: Vec<String>,
     pub span: Span,
 }
 
@@ -304,6 +306,7 @@ pub enum GenericParamKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WhereClause {
     pub bounds: Vec<(String, Vec<Path>)>,
+    pub lifetime_bounds: Vec<(String, String)>,
     pub value_constraints: Vec<Expr>,
     pub span: Span,
 }
@@ -762,6 +765,7 @@ pub enum TypeKind {
     Primitive(PrimitiveType),
     Named {
         path: Path,
+        lifetimes: Vec<String>,
         args: Vec<Type>,
     },
     Array {
@@ -793,14 +797,27 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             TypeKind::Primitive(p) => f.write_str(p.name()),
-            TypeKind::Named { path, args } => {
+            TypeKind::Named {
+                path,
+                lifetimes,
+                args,
+            } => {
                 write!(f, "{path}")?;
-                if !args.is_empty() {
+                if !lifetimes.is_empty() || !args.is_empty() {
                     write!(f, "<")?;
-                    for (i, arg) in args.iter().enumerate() {
-                        if i > 0 {
+                    let mut first = true;
+                    for lifetime in lifetimes {
+                        if !first {
                             write!(f, ", ")?;
                         }
+                        first = false;
+                        write!(f, "'{lifetime}")?;
+                    }
+                    for arg in args {
+                        if !first {
+                            write!(f, ", ")?;
+                        }
+                        first = false;
                         write!(f, "{arg}")?;
                     }
                     write!(f, ">")?;

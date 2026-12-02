@@ -21,7 +21,7 @@ use crate::hir::*;
 use crate::ty::Ty;
 use saq_ast::BinaryOp;
 use saq_common::{Diagnostic, Span};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 pub fn check_program(program: &HirProgram) -> Vec<Diagnostic> {
     let mut summaries = RefSummaries::default();
@@ -233,6 +233,7 @@ struct BorrowChecker<'a> {
     mutable: HashMap<LocalId, bool>,
     types: HashMap<LocalId, Ty>,
     params: BTreeSet<LocalId>,
+    lifetime_outlives: BTreeMap<String, BTreeSet<String>>,
     moved: BTreeSet<LocalId>,
     uninitialized: BTreeSet<LocalId>,
     refs: HashMap<LocalId, RefSet>,
@@ -263,6 +264,7 @@ impl<'a> BorrowChecker<'a> {
             mutable: HashMap::new(),
             types: HashMap::new(),
             params: BTreeSet::new(),
+            lifetime_outlives: build_lifetime_outlives(&function.generics),
             moved: BTreeSet::new(),
             uninitialized: BTreeSet::new(),
             refs: HashMap::new(),
@@ -732,7 +734,10 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn check_return_reference(&mut self, expr: &HirExpr, refs: &RefSet) {
-        if !ty_is_reference_like(&expr.ty) {
+        let required_lifetimes = required_return_lifetimes(&self.function.ret);
+        let needs_check =
+            ty_is_reference_like(&expr.ty) || !required_lifetimes.is_empty() || !refs.is_empty();
+        if !needs_check {
             return;
         }
         if refs.is_empty() {
@@ -743,11 +748,24 @@ impl<'a> BorrowChecker<'a> {
                         "cannot return a reference to a local value",
                         expr.span,
                     );
+                } else {
+                    let source_ty = self.types.get(&root).cloned().unwrap_or(Ty::Error);
+                    for required in &required_lifetimes {
+                        if !ty_satisfies_lifetime(&source_ty, required, &self.lifetime_outlives) {
+                            self.error(
+                                "B014",
+                                format!(
+                                    "returned reference requires lifetime `'{required}`, but parameter `{root}` has type `{source_ty}`"
+                                ),
+                                expr.span,
+                            );
+                            return;
+                        }
+                    }
                 }
             }
             return;
         }
-        let return_lifetime = explicit_ref_lifetime(&self.function.ret).map(str::to_string);
         for loan in refs {
             let Some(loan) = self.loans.get(*loan) else {
                 continue;
@@ -766,10 +784,9 @@ impl<'a> BorrowChecker<'a> {
                     );
                     return;
                 }
-                if let Some(required) = &return_lifetime {
-                    let source_ty = self.types.get(&root).cloned().unwrap_or(Ty::Error);
-                    if !self.params.contains(&root) || !ty_satisfies_lifetime(&source_ty, required)
-                    {
+                let source_ty = self.types.get(&root).cloned().unwrap_or(Ty::Error);
+                for required in &required_lifetimes {
+                    if !ty_satisfies_lifetime(&source_ty, required, &self.lifetime_outlives) {
                         self.error(
                             "B014",
                             format!(
@@ -1645,38 +1662,132 @@ fn reachable(start: NodeId, count: usize, successors: &[Vec<NodeId>]) -> BTreeSe
     result
 }
 
-fn explicit_ref_lifetime(ty: &Ty) -> Option<&str> {
-    match ty {
-        Ty::Ref { lifetime, .. } => lifetime.name(),
-        _ => None,
+fn build_lifetime_outlives(generics: &[GenericInfo]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for generic in generics {
+        if !matches!(generic.kind, GenericKind::Lifetime) {
+            continue;
+        }
+        let entry = direct.entry(generic.name.clone()).or_default();
+        for bound in &generic.lifetime_bounds {
+            entry.insert(bound.clone());
+        }
+    }
+    let names = direct.keys().cloned().collect::<Vec<_>>();
+    let mut closure = BTreeMap::new();
+    for name in names {
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::from([name.clone()]);
+        while let Some(current) = queue.pop_front() {
+            for bound in direct.get(&current).into_iter().flatten() {
+                if seen.insert(bound.clone()) {
+                    queue.push_back(bound.clone());
+                }
+            }
+        }
+        closure.insert(name, seen);
+    }
+    closure
+}
+
+fn lifetime_outlives(
+    relations: &BTreeMap<String, BTreeSet<String>>,
+    source: &str,
+    required: &str,
+) -> bool {
+    source == "static"
+        || source == required
+        || relations
+            .get(source)
+            .map(|bounds| bounds.contains(required))
+            .unwrap_or(false)
+}
+
+fn lifetime_satisfies(
+    lifetime: &crate::ty::Lifetime,
+    required: &str,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    match lifetime.name() {
+        Some(name) => lifetime_outlives(relations, name, required),
+        None => false,
     }
 }
 
-fn ty_satisfies_lifetime(ty: &Ty, required: &str) -> bool {
+fn ty_satisfies_lifetime(
+    ty: &Ty,
+    required: &str,
+    relations: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
     match ty {
         Ty::Ref {
             lifetime, inner, ..
         } => {
-            lifetime.is_static()
-                || lifetime.name() == Some(required)
-                || ty_satisfies_lifetime(inner, required)
+            lifetime_satisfies(lifetime, required, relations)
+                || ty_satisfies_lifetime(inner, required, relations)
         }
         Ty::Array(element, _)
         | Ty::Slice(element)
         | Ty::Ptr(element)
         | Ty::Task(element)
-        | Ty::Range(element) => ty_satisfies_lifetime(element, required),
-        Ty::Struct(path) | Ty::Enum(path) => path
-            .args
-            .iter()
-            .any(|argument| ty_satisfies_lifetime(argument, required)),
+        | Ty::Range(element) => ty_satisfies_lifetime(element, required, relations),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            path.lifetimes
+                .iter()
+                .any(|lifetime| lifetime_satisfies(lifetime, required, relations))
+                || path
+                    .args
+                    .iter()
+                    .any(|argument| ty_satisfies_lifetime(argument, required, relations))
+        }
         Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
             params
                 .iter()
-                .any(|parameter| ty_satisfies_lifetime(parameter, required))
-                || ty_satisfies_lifetime(ret, required)
+                .any(|parameter| ty_satisfies_lifetime(parameter, required, relations))
+                || ty_satisfies_lifetime(ret, required, relations)
         }
         _ => false,
+    }
+}
+
+fn required_return_lifetimes(ty: &Ty) -> BTreeSet<String> {
+    let mut lifetimes = BTreeSet::new();
+    collect_return_lifetimes(ty, &mut lifetimes);
+    lifetimes
+}
+
+fn collect_return_lifetimes(ty: &Ty, lifetimes: &mut BTreeSet<String>) {
+    match ty {
+        Ty::Ref {
+            lifetime, inner, ..
+        } => {
+            if let Some(name) = lifetime.name() {
+                lifetimes.insert(name.to_string());
+            }
+            collect_return_lifetimes(inner, lifetimes);
+        }
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => collect_return_lifetimes(element, lifetimes),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            for lifetime in &path.lifetimes {
+                if let Some(name) = lifetime.name() {
+                    lifetimes.insert(name.to_string());
+                }
+            }
+            for argument in &path.args {
+                collect_return_lifetimes(argument, lifetimes);
+            }
+        }
+        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            for parameter in params {
+                collect_return_lifetimes(parameter, lifetimes);
+            }
+            collect_return_lifetimes(ret, lifetimes);
+        }
+        _ => {}
     }
 }
 
@@ -1690,7 +1801,9 @@ fn ty_may_carry_loans(ty: &Ty) -> bool {
         Ty::Array(element, _) | Ty::Task(element) | Ty::Range(element) => {
             ty_may_carry_loans(element)
         }
-        Ty::Struct(path) | Ty::Enum(path) => path.args.iter().any(ty_may_carry_loans),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            !path.lifetimes.is_empty() || path.args.iter().any(ty_may_carry_loans)
+        }
         Ty::Fn { params, ret } => params.iter().any(ty_may_carry_loans) || ty_may_carry_loans(ret),
         _ => false,
     }
@@ -1738,16 +1851,17 @@ impl RefSummaries {
         if !ty_may_carry_loans(&function.ret) {
             return RefSummary::default();
         }
-        let return_lifetime = explicit_ref_lifetime(&function.ret);
+        let required_lifetimes = required_return_lifetimes(&function.ret);
+        let relations = build_lifetime_outlives(&function.generics);
         let reference_params = function
             .params
             .iter()
             .enumerate()
             .filter(|(_, param)| matches!(param.ty, Ty::Ref { .. }))
             .filter(|(_, param)| {
-                return_lifetime
-                    .map(|required| ty_satisfies_lifetime(&param.ty, required))
-                    .unwrap_or(true)
+                required_lifetimes
+                    .iter()
+                    .all(|required| ty_satisfies_lifetime(&param.ty, required, &relations))
             })
             .map(|(index, _)| index)
             .collect::<BTreeSet<_>>();

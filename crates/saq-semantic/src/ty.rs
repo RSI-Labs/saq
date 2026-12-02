@@ -8,21 +8,26 @@ use std::fmt;
 pub struct TypePath {
     pub module: String,
     pub name: String,
+    pub lifetimes: Vec<Lifetime>,
     pub args: Vec<Ty>,
 }
 
 impl TypePath {
     pub fn display(&self) -> String {
-        if self.args.is_empty() {
+        if self.lifetimes.is_empty() && self.args.is_empty() {
+            return self.name.clone();
+        }
+        let mut parameters = Vec::new();
+        for lifetime in &self.lifetimes {
+            if let Some(name) = lifetime.name() {
+                parameters.push(format!("'{name}"));
+            }
+        }
+        parameters.extend(self.args.iter().map(|arg| arg.to_string()));
+        if parameters.is_empty() {
             self.name.clone()
         } else {
-            let args = self
-                .args
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}<{args}>", self.name)
+            format!("{}<{}>", self.name, parameters.join(", "))
         }
     }
 }
@@ -66,6 +71,17 @@ impl Lifetime {
 
     pub fn is_static(&self) -> bool {
         self.name() == Some("static")
+    }
+
+    pub fn substitute(&self, subst: &Subst) -> Lifetime {
+        let Some(name) = self.name() else {
+            return self.clone();
+        };
+        match subst.lifetimes.get(name) {
+            Some(value) if value.is_empty() => Lifetime::default(),
+            Some(value) => Lifetime::named(value),
+            None => self.clone(),
+        }
     }
 }
 
@@ -283,11 +299,21 @@ impl Ty {
             Self::Struct(path) => Self::Struct(TypePath {
                 module: path.module.clone(),
                 name: path.name.clone(),
+                lifetimes: path
+                    .lifetimes
+                    .iter()
+                    .map(|lifetime| lifetime.substitute(subst))
+                    .collect(),
                 args: path.args.iter().map(|arg| arg.substitute(subst)).collect(),
             }),
             Self::Enum(path) => Self::Enum(TypePath {
                 module: path.module.clone(),
                 name: path.name.clone(),
+                lifetimes: path
+                    .lifetimes
+                    .iter()
+                    .map(|lifetime| lifetime.substitute(subst))
+                    .collect(),
                 args: path.args.iter().map(|arg| arg.substitute(subst)).collect(),
             }),
             Self::Array(element, size) => Self::Array(
@@ -301,7 +327,7 @@ impl Ty {
                 inner,
             } => Self::Ref {
                 mutable: *mutable,
-                lifetime: lifetime.clone(),
+                lifetime: lifetime.substitute(subst),
                 inner: Box::new(inner.substitute(subst)),
             },
             Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(subst))),
@@ -428,11 +454,12 @@ impl fmt::Display for Ty {
 pub struct Subst {
     pub types: BTreeMap<String, Ty>,
     pub consts: BTreeMap<String, u64>,
+    pub lifetimes: BTreeMap<String, String>,
 }
 
 impl Subst {
     pub fn is_empty(&self) -> bool {
-        self.types.is_empty() && self.consts.is_empty()
+        self.types.is_empty() && self.consts.is_empty() && self.lifetimes.is_empty()
     }
 
     pub fn with_type(name: impl Into<String>, ty: Ty) -> Self {
@@ -447,6 +474,9 @@ impl Subst {
         }
         for (name, value) in &other.consts {
             self.consts.insert(name.clone(), *value);
+        }
+        for (name, value) in &other.lifetimes {
+            self.lifetimes.insert(name.clone(), value.clone());
         }
     }
 }
@@ -474,11 +504,13 @@ impl Inference {
             Ty::Struct(path) => Ty::Struct(TypePath {
                 module: path.module.clone(),
                 name: path.name.clone(),
+                lifetimes: path.lifetimes.clone(),
                 args: path.args.iter().map(|arg| self.resolve(arg)).collect(),
             }),
             Ty::Enum(path) => Ty::Enum(TypePath {
                 module: path.module.clone(),
                 name: path.name.clone(),
+                lifetimes: path.lifetimes.clone(),
                 args: path.args.iter().map(|arg| self.resolve(arg)).collect(),
             }),
             Ty::Array(element, size) => Ty::Array(Box::new(self.resolve(element)), size.clone()),
@@ -665,11 +697,13 @@ mod tests {
         let left = Ty::Struct(TypePath {
             module: "m".into(),
             name: "Pair".into(),
+            lifetimes: Vec::new(),
             args: vec![a.clone(), Ty::Bool],
         });
         let right = Ty::Struct(TypePath {
             module: "m".into(),
             name: "Pair".into(),
+            lifetimes: Vec::new(),
             args: vec![Ty::I32, Ty::Bool],
         });
         assert!(inference.unify(&left, &right).is_ok());

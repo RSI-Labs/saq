@@ -408,6 +408,13 @@ export fn apply_super<T: Scale>(value: T) -> i64 effect pure {
 export fn borrow_identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return value;
 }
+export struct Borrowed<'a> { value: &'a i64; }
+export fn wrap<'a>(value: &'a i64) -> Borrowed<'a> effect pure {
+    return Borrowed { value: value };
+}
+export fn outlives<'a, 'b: 'a>(value: &'b i64) -> &'a i64 effect pure {
+    return value;
+}
 export fn identity_contract<T>(value: T) -> T effect pure
     contract {
         ensures true;
@@ -441,6 +448,11 @@ export fn main() -> i64 {
     *lifetime_ref += 2;
     print(lifetime_value);
     print("\n");
+    let wrapped = lib.generic.wrap(&lifetime_value);
+    print(*wrapped.value);
+    print("\n");
+    print(*lib.generic.outlives(&lifetime_value));
+    print("\n");
     return 0;
 }
 "#,
@@ -449,7 +461,10 @@ export fn main() -> i64 {
     let executable = root.join("genericproj");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "42\nopaque\n9\nfallback\n10\n22\n");
+    assert_eq!(
+        run(&executable),
+        "42\nopaque\n9\nfallback\n10\n22\n22\n22\n"
+    );
 
     let lib_ir = std::fs::read_to_string(
         result
@@ -535,6 +550,34 @@ export fn main() -> i64 {
     );
     assert_eq!(borrow_identity["ret"], "&'a mut i64");
     assert_eq!(borrow_identity["generics"], serde_json::json!(["'a"]));
+    let outlives = interface_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "outlives")
+        .expect("bounded lifetime interface");
+    assert_eq!(
+        outlives["lifetime_bounds"],
+        serde_json::json!([["'b", "'a"]])
+    );
+    let wrap = interface_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "wrap")
+        .expect("struct lifetime interface");
+    assert_eq!(wrap["ret"], "Borrowed<'a>");
+    let borrowed = interface_json["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|structure| structure["name"] == "Borrowed")
+        .expect("Borrowed struct interface");
+    assert_eq!(borrowed["generics"], serde_json::json!(["'a"]));
+    assert_eq!(
+        borrowed["fields"],
+        serde_json::json!([["value", "&'a i64"]])
+    );
     assert!(
         interface.contains("\"name\": \"identity_contract\"")
             && interface.contains("\"erased_compatible\": false"),

@@ -265,6 +265,8 @@ pub struct GenericInfo {
     pub name: String,
     pub kind: GenericKind,
     pub bounds: Vec<TraitId>,
+    /// Outlives bounds such as `'a: 'b` on a lifetime parameter.
+    pub lifetime_bounds: Vec<String>,
     pub span: Span,
 }
 
@@ -796,6 +798,7 @@ pub fn type_path(module: &str, name: &str, args: Vec<Ty>) -> TypePath {
     TypePath {
         module: module.to_string(),
         name: name.to_string(),
+        lifetimes: Vec::new(),
         args,
     }
 }

@@ -1370,7 +1370,12 @@ impl<'a> FunctionChecker<'a> {
         let subst = type_args_subst(&struct_def.generics, &args);
         Some((
             struct_id,
-            Ty::Struct(TypePath { module, name, args }),
+            Ty::Struct(TypePath {
+                module,
+                name,
+                lifetimes: Vec::new(),
+                args,
+            }),
             subst,
         ))
     }
@@ -1450,7 +1455,12 @@ impl<'a> FunctionChecker<'a> {
             args = self.fresh_type_args(&enum_def.generics);
         }
         Some((
-            Ty::Enum(TypePath { module, name, args }),
+            Ty::Enum(TypePath {
+                module,
+                name,
+                lifetimes: Vec::new(),
+                args,
+            }),
             enum_def.variants[variant_index].clone(),
         ))
     }
@@ -2507,7 +2517,15 @@ impl<'a> FunctionChecker<'a> {
         } else {
             self.fresh_type_args(&enum_def.generics)
         };
-        Some((Ty::Enum(TypePath { module, name, args }), variant))
+        Some((
+            Ty::Enum(TypePath {
+                module,
+                name,
+                lifetimes: Vec::new(),
+                args,
+            }),
+            variant,
+        ))
     }
 
     fn check_closure(
@@ -4307,12 +4325,22 @@ impl<'a> FunctionChecker<'a> {
         let struct_id = format!("{module}::{name}");
         if let Some(definition) = self.ctx.hir.structs.get(&struct_id).cloned() {
             let args = self.fresh_type_args(&definition.generics);
-            return Some(Ty::Struct(TypePath { module, name, args }));
+            return Some(Ty::Struct(TypePath {
+                module,
+                name,
+                lifetimes: Vec::new(),
+                args,
+            }));
         }
         let enum_id = format!("{module}::{name}");
         if let Some(definition) = self.ctx.hir.enums.get(&enum_id).cloned() {
             let args = self.fresh_type_args(&definition.generics);
-            return Some(Ty::Enum(TypePath { module, name, args }));
+            return Some(Ty::Enum(TypePath {
+                module,
+                name,
+                lifetimes: Vec::new(),
+                args,
+            }));
         }
         if segments.len() == 1 {
             if let Some((target, public)) =
@@ -4327,6 +4355,7 @@ impl<'a> FunctionChecker<'a> {
                     return Some(Ty::Struct(TypePath {
                         module: target,
                         name: segments[0].clone(),
+                        lifetimes: Vec::new(),
                         args,
                     }));
                 }
@@ -4336,6 +4365,7 @@ impl<'a> FunctionChecker<'a> {
                     return Some(Ty::Enum(TypePath {
                         module: target,
                         name: segments[0].clone(),
+                        lifetimes: Vec::new(),
                         args,
                     }));
                 }
@@ -4622,6 +4652,7 @@ fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
         let self_ty = Ty::Struct(TypePath {
             module: definition.module.clone(),
             name: definition.name.clone(),
+            lifetimes: Vec::new(),
             args: definition
                 .generics
                 .iter()

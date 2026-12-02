@@ -33,6 +33,8 @@ pub struct InterfaceFunction {
     pub is_unsafe: bool,
     pub abi: Option<String>,
     pub generics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_bounds: Vec<(String, String)>,
     pub contract: bool,
 }
 
@@ -41,6 +43,8 @@ pub struct InterfaceStruct {
     pub name: String,
     pub fields: Vec<(String, String)>,
     pub generics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_bounds: Vec<(String, String)>,
     pub invariants: usize,
 }
 
@@ -49,6 +53,8 @@ pub struct InterfaceEnum {
     pub name: String,
     pub variants: Vec<(String, Vec<(String, String)>)>,
     pub generics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_bounds: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -65,6 +71,18 @@ pub struct InterfaceTrait {
 pub struct InterfaceConst {
     pub name: String,
     pub ty: String,
+}
+
+fn lifetime_bounds(generics: &[GenericInfo]) -> Vec<(String, String)> {
+    generics
+        .iter()
+        .flat_map(|generic| {
+            generic
+                .lifetime_bounds
+                .iter()
+                .map(|bound| (format!("'{}", generic.name), format!("'{bound}")))
+        })
+        .collect()
 }
 
 impl ModuleInterface {
@@ -137,6 +155,7 @@ impl ModuleInterface {
                         _ => generic.name.clone(),
                     })
                     .collect(),
+                lifetime_bounds: lifetime_bounds(&function.generics),
                 contract: !function.contract.is_empty(),
             });
         }
@@ -157,8 +176,12 @@ impl ModuleInterface {
                 generics: structure
                     .generics
                     .iter()
-                    .map(|generic| generic.name.clone())
+                    .map(|generic| match generic.kind {
+                        GenericKind::Lifetime => format!("'{}", generic.name),
+                        _ => generic.name.clone(),
+                    })
                     .collect(),
+                lifetime_bounds: lifetime_bounds(&structure.generics),
                 invariants: structure.invariants.len(),
             });
         }
@@ -188,8 +211,12 @@ impl ModuleInterface {
                 generics: enumeration
                     .generics
                     .iter()
-                    .map(|generic| generic.name.clone())
+                    .map(|generic| match generic.kind {
+                        GenericKind::Lifetime => format!("'{}", generic.name),
+                        _ => generic.name.clone(),
+                    })
                     .collect(),
+                lifetime_bounds: lifetime_bounds(&enumeration.generics),
             });
         }
         enums.sort_by(|a, b| a.name.cmp(&b.name));

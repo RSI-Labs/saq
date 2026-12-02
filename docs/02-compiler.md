@@ -110,12 +110,16 @@ parent use, rejects using the parent while the child is live, and tracks
 disjoint fields/indexes precisely (dynamic indexes overlap conservatively).
 Reference parameters start with an external loan, and function summaries
 propagate returned references back to the caller's argument loans. Explicit
-lifetimes are stored in `Ty::Ref` (`Lifetime`) and survive substitution and
-interface serialization. Resolution rejects undeclared lifetime names (`S050`);
-an explicit return lifetime must be satisfied by every returned loan's parameter
-origin, otherwise `B014` is reported. Type compatibility intentionally ignores
-lifetime names because actual regions are inferred by the NLL pass. Branch joins
-merge moved/ref states; loops merge the pre-state with the body state.
+lifetimes are stored in `Ty::Ref` (`Lifetime`) and named-type lifetime arguments
+are stored in `TypePath::lifetimes`; both survive substitution and interface
+serialization. Resolution rejects undeclared lifetime names (`S050`), checks
+lifetime-argument arity (`S051`) and validates lifetime bounds (`S052`). The
+borrow checker builds a transitive outlives relation from `GenericInfo
+.lifetime_bounds` (including where-clause bounds); an explicit return lifetime
+must be satisfied by every returned loan's parameter origin, otherwise `B014` is
+reported. Type compatibility intentionally ignores lifetime names because actual
+regions are inferred by the NLL pass. Branch joins merge moved/ref states; loops
+merge the pre-state with the body state.
 
 Checked errors include use-after-move, move/borrow conflicts, reading while
 mutably borrowed, immutable assignment, `&mut` of immutable place, dangling

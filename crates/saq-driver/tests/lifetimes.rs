@@ -7,8 +7,15 @@ use saq_semantic::ty::{Lifetime, Ty};
 #[test]
 fn explicit_lifetimes_survive_hir_and_interface() {
     let source = r#"module test.lifetimeapi;
+export struct Borrowed<'a> { value: &'a i64; }
 export fn identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return value;
+}
+export fn outlives<'a, 'b: 'a>(value: &'b i64) -> &'a i64 effect pure {
+    return value;
+}
+export fn make<'a>(value: &'a i64) -> Borrowed<'a> effect pure {
+    return Borrowed { value: value };
 }
 fn main() -> i64 { return 0; }
 "#;
@@ -42,6 +49,54 @@ fn main() -> i64 { return 0; }
     assert_eq!(interface_function.params, vec!["&'a mut i64"]);
     assert_eq!(interface_function.ret, "&'a mut i64");
     assert_eq!(interface_function.generics, vec!["'a"]);
+
+    let outlives = program
+        .functions
+        .values()
+        .find(|function| function.name == "outlives")
+        .expect("outlives function");
+    let bound = outlives
+        .generics
+        .iter()
+        .find(|generic| generic.name == "b")
+        .expect("'b generic");
+    assert_eq!(bound.lifetime_bounds, vec!["a"]);
+
+    let make = program
+        .functions
+        .values()
+        .find(|function| function.name == "make")
+        .expect("make function");
+    match &make.ret {
+        Ty::Struct(path) => assert_eq!(path.lifetimes[0].name(), Some("a")),
+        other => panic!("expected struct return, got {other:?}"),
+    }
+
+    let outlives_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "outlives")
+        .expect("outlives interface");
+    assert_eq!(
+        outlives_interface.lifetime_bounds,
+        vec![("'b".to_string(), "'a".to_string())]
+    );
+    let make_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "make")
+        .expect("make interface");
+    assert_eq!(make_interface.ret, "Borrowed<'a>");
+    let borrowed_interface = interface
+        .structs
+        .iter()
+        .find(|structure| structure.name == "Borrowed")
+        .expect("Borrowed interface");
+    assert_eq!(borrowed_interface.generics, vec!["'a"]);
+    assert_eq!(
+        borrowed_interface.fields,
+        vec![("value".to_string(), "&'a i64".to_string())]
+    );
 
     let first = Ty::Ref {
         mutable: false,

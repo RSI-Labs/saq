@@ -77,9 +77,10 @@ input/output boundary and can be cached independently.
 3. **CFG-based NLL region solver.** Borrows create loans with places and
    parent reborrow links. A loan region is the intersection of points reachable
    from its creation and points that can reach one of its uses, so borrows end
-   at their last use on each control-flow path. Disjoint field/index places and
-   function-reference summaries are supported; whole-program lifetime bounds
-   across external crates remain conservative.
+   at their last use on each control-flow path. Explicit lifetimes and `'a: 'b`
+   bounds survive HIR/interface serialization and participate in return checks;
+   disjoint field/index places and function-reference summaries are supported.
+   HRTB and whole-program propagation across external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
    trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.
