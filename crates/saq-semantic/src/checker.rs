@@ -369,8 +369,10 @@ impl<'a> FunctionChecker<'a> {
         let params = self.info.params.clone();
         for param in &params {
             self.validate_type_lifetime_bounds(&param.ty, param.span);
+            self.validate_type_kinds(&param.ty, param.span);
         }
         self.validate_type_lifetime_bounds(&ret, decl.span);
+        self.validate_type_kinds(&ret, decl.span);
 
         // `requires` clauses are checked in the parameter scope.
         self.contract_phase = ContractPhase::Requires;
@@ -4208,17 +4210,55 @@ impl<'a> FunctionChecker<'a> {
             subst.consts.insert(name.clone(), *value);
         }
         let mut type_generics = Vec::new();
+        let mut type_generic_kinds = Vec::new();
         for generic in &function.generics {
-            if let GenericKind::Type = generic.kind {
-                if !subst.types.contains_key(&generic.name) {
-                    type_generics.push(generic.name.clone());
-                }
+            if matches!(
+                generic.kind,
+                GenericKind::Type | GenericKind::Constructor(_)
+            ) && !subst.types.contains_key(&generic.name)
+            {
+                type_generics.push(generic.name.clone());
+                type_generic_kinds.push(generic.kind.clone());
             }
         }
-        let explicit = explicit_type_args
+        let generic_names = function
+            .generics
             .iter()
-            .map(|ty| self.resolve_type_ast(ty))
+            .map(|generic| generic.name.clone())
             .collect::<Vec<_>>();
+        let mut explicit = Vec::new();
+        for (index, ty) in explicit_type_args.iter().enumerate() {
+            match type_generic_kinds.get(index) {
+                Some(GenericKind::Constructor(arity)) => {
+                    let module = self.module().to_string();
+                    match self
+                        .ctx
+                        .resolve_constructor_type(&module, ty, &generic_names)
+                    {
+                        Ok(Ty::Ctor { arity: actual, .. }) if actual == *arity => {
+                            explicit.push(
+                                self.ctx
+                                    .resolve_constructor_type(&module, ty, &generic_names)
+                                    .unwrap_or(Ty::Error),
+                            );
+                        }
+                        Ok(_) => {
+                            self.error(
+                                "T129",
+                                "type-constructor argument has the wrong kind",
+                                ty.span,
+                            );
+                            explicit.push(Ty::Error);
+                        }
+                        Err(diagnostic) => {
+                            self.ctx.diagnostics.push(diagnostic);
+                            explicit.push(Ty::Error);
+                        }
+                    }
+                }
+                _ => explicit.push(self.resolve_type_ast(ty)),
+            }
+        }
         if !explicit.is_empty() && explicit.len() != type_generics.len() {
             self.error(
                 "T102",
@@ -4328,7 +4368,12 @@ impl<'a> FunctionChecker<'a> {
         let type_args = function
             .generics
             .iter()
-            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .filter(|generic| {
+                matches!(
+                    generic.kind,
+                    GenericKind::Type | GenericKind::Constructor(_)
+                )
+            })
             .filter_map(|generic| subst.types.get(&generic.name).cloned())
             .collect::<Vec<_>>();
         let const_args = function
@@ -4454,6 +4499,14 @@ impl<'a> FunctionChecker<'a> {
             _ => {
                 self.unify(&expected, &actual, span);
             }
+        }
+    }
+
+    fn validate_type_kinds(&mut self, ty: &Ty, span: Span) {
+        let mut errors = Vec::new();
+        check_type_kinds(ty, &self.info.generics, &mut errors, 0);
+        for message in errors {
+            self.error("T129", message, span);
         }
     }
 
@@ -6030,5 +6083,83 @@ fn is_exhaustive(ty: &Ty, coverage: &Coverage, program: &HirProgram) -> bool {
         }
         Ty::Error => true,
         _ => false,
+    }
+}
+
+fn check_type_kinds(ty: &Ty, generics: &[GenericInfo], errors: &mut Vec<String>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    match ty {
+        Ty::Apply { constructor, args } => {
+            match constructor.as_ref() {
+                Ty::Param(name) => {
+                    if let Some(generic) = generics.iter().find(|generic| &generic.name == name) {
+                        match generic.kind {
+                            GenericKind::Constructor(arity) => {
+                                if args.len() != arity {
+                                    errors.push(format!(
+                                        "type constructor `{name}` expects {arity} argument(s), found {}",
+                                        args.len()
+                                    ));
+                                }
+                            }
+                            _ => errors
+                                .push(format!("type parameter `{name}` is not a type constructor")),
+                        }
+                    }
+                }
+                Ty::Ctor { name, arity, .. } => {
+                    if args.len() != *arity {
+                        errors.push(format!(
+                            "type constructor `{name}` expects {arity} argument(s), found {}",
+                            args.len()
+                        ));
+                    }
+                }
+                other => check_type_kinds(other, generics, errors, depth + 1),
+            }
+            for arg in args {
+                check_type_kinds(arg, generics, errors, depth + 1);
+            }
+        }
+        Ty::Ctor { name, .. } => errors.push(format!(
+            "type constructor `{name}` must be applied with type arguments"
+        )),
+        Ty::Param(name) => {
+            if generics.iter().any(|generic| {
+                &generic.name == name && matches!(generic.kind, GenericKind::Constructor(_))
+            }) {
+                errors.push(format!(
+                    "type constructor `{name}` must be applied with type arguments"
+                ));
+            }
+        }
+        Ty::Struct(path) | Ty::Enum(path) => {
+            for arg in &path.args {
+                check_type_kinds(arg, generics, errors, depth + 1);
+            }
+        }
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Rc(element)
+        | Ty::Gc(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => check_type_kinds(element, generics, errors, depth + 1),
+        Ty::Ref { inner, .. } => check_type_kinds(inner, generics, errors, depth + 1),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            for param in params {
+                check_type_kinds(param, generics, errors, depth + 1);
+            }
+            check_type_kinds(ret, generics, errors, depth + 1);
+        }
+        Ty::Assoc { base, args, .. } => {
+            check_type_kinds(base, generics, errors, depth + 1);
+            for arg in args {
+                check_type_kinds(arg, generics, errors, depth + 1);
+            }
+        }
+        _ => {}
     }
 }

@@ -63,6 +63,8 @@ pub struct InterfaceFunction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_bounds: Vec<(String, Vec<String>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructor_params: Vec<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_params: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_lifetimes: Vec<Vec<String>>,
@@ -435,7 +437,18 @@ impl ModuleInterface {
                     .iter()
                     .map(|generic| match generic.kind {
                         GenericKind::Lifetime => format!("'{}", generic.name),
+                        GenericKind::Constructor(arity) => {
+                            format!("{}<{}>", generic.name, vec!["_"; arity].join(", "))
+                        }
                         _ => generic.name.clone(),
+                    })
+                    .collect(),
+                constructor_params: function
+                    .generics
+                    .iter()
+                    .filter_map(|generic| match generic.kind {
+                        GenericKind::Constructor(arity) => Some((generic.name.clone(), arity)),
+                        _ => None,
                     })
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&function.generics),
@@ -734,7 +747,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 4,
+            abi_version: 5,
         }
     }
 

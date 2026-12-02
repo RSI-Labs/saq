@@ -324,6 +324,8 @@ pub struct HigherRankedBound {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GenericParamKind {
     Type,
+    /// A higher-kinded type constructor parameter, e.g. `F<_>`.
+    TypeConstructor(usize),
     /// A compile-time value parameter, e.g. `const N: usize`.
     Const(Type),
     /// An explicit lifetime parameter, e.g. `'a`.

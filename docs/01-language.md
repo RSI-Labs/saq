@@ -152,8 +152,18 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   Projections with arguments are represented separately from plain type
   parameters and are instantiated from impl-provided templates (`Item<T>`).
   GAT parameters support type and lifetime parameters (for example
-  `type Item<'a> = &'a i64`); const GAT parameters and higher-kinded type
-  constructors are rejected.
+  `type Item<'a> = &'a i64`); const GAT parameters are rejected. Function-level
+  higher-kinded constructor parameters are supported separately below.
+- Function generics may declare higher-kinded type constructors:
+  ```saq
+  fn pass<F<_>, T>(value: F<T>) -> F<T> { return value; }
+  struct Box<T> { value: T; }
+  let boxed = pass<Box, i64>(Box { value: 7i64 });
+  ```
+  `F<T>` is a type-constructor application. Function calls supply concrete
+  generic struct/enum constructors (`Box`) and kind/arity errors report
+  `T129`. Interface metadata records `constructor_params`; trait/impl-position
+  constructor parameters remain future work.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

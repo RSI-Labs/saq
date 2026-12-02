@@ -1342,6 +1342,7 @@ impl ProgramContext {
             }
             let kind = match &param.kind {
                 GenericParamKind::Type => GenericKind::Type,
+                GenericParamKind::TypeConstructor(arity) => GenericKind::Constructor(*arity),
                 GenericParamKind::Const(ty) => {
                     let ty = self.resolve_type_checked(module, ty, &[], None);
                     GenericKind::Const(ty)
@@ -1643,7 +1644,14 @@ impl ProgramContext {
                         });
                     }
                     if generics.iter().any(|generic| generic == name) {
-                        return Ok(Ty::Param(name.to_string()));
+                        let resolved = self.resolve_args(module, args, generics, self_ty, depth)?;
+                        if resolved.is_empty() {
+                            return Ok(Ty::Param(name.to_string()));
+                        }
+                        return Ok(Ty::Apply {
+                            constructor: Box::new(Ty::Param(name.to_string())),
+                            args: resolved,
+                        });
                     }
                     // Current module type or alias.
                     if let Some(alias) = self
@@ -2167,6 +2175,117 @@ impl ProgramContext {
         }
         let ty = self.resolve_type(module, &alias.ty, &alias_generics, self_ty, depth + 1)?;
         Ok(ty.substitute(&subst))
+    }
+
+    /// Resolve a type-constructor argument such as `Box` in `call<Box, T>`.
+    pub fn resolve_constructor_type(
+        &mut self,
+        module: &str,
+        ty: &Type,
+        generics: &[String],
+    ) -> Result<Ty, Diagnostic> {
+        let TypeKind::Named { path, args, .. } = &ty.kind else {
+            return Err(Diagnostic::error(
+                "T129",
+                "expected a type constructor (a generic struct or enum name)",
+            )
+            .at(ty.span));
+        };
+        if path.segments.len() == 1 && generics.contains(&path.last().to_string()) {
+            return Ok(Ty::Param(path.last().to_string()));
+        }
+        if !args.is_empty() {
+            return Err(Diagnostic::error(
+                "T129",
+                "type-constructor arguments must be written without `<...>`",
+            )
+            .at(ty.span));
+        }
+        let Some((target_module, name, public)) =
+            self.resolve_qualified_symbol(module, &path.segments)
+        else {
+            return Err(
+                Diagnostic::error("S029", format!("unknown type `{}`", path.display()))
+                    .at(path.span),
+            );
+        };
+        if !public && target_module != module {
+            return Err(Diagnostic::error(
+                "S033",
+                format!("type `{name}` is private to module `{target_module}`"),
+            )
+            .at(path.span));
+        }
+        let (is_struct, arity) = if let Some(id) = self.struct_id(&target_module, &name) {
+            let arity = self
+                .structs
+                .get(&id)
+                .map(|decl| {
+                    decl.generics
+                        .iter()
+                        .filter(|param| {
+                            !matches!(
+                                param.kind,
+                                GenericParamKind::Lifetime | GenericParamKind::Const(_)
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            (true, arity)
+        } else if let Some(id) = self.enum_id(&target_module, &name) {
+            let arity = self
+                .enums
+                .get(&id)
+                .map(|decl| {
+                    decl.generics
+                        .iter()
+                        .filter(|param| {
+                            !matches!(
+                                param.kind,
+                                GenericParamKind::Lifetime | GenericParamKind::Const(_)
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            (false, arity)
+        } else {
+            return Err(Diagnostic::error(
+                "T129",
+                format!("`{name}` is not a generic struct or enum constructor"),
+            )
+            .at(path.span));
+        };
+        if arity == 0 {
+            return Err(
+                Diagnostic::error("T129", format!("`{name}` is not a type constructor"))
+                    .at(path.span),
+            );
+        }
+        let placeholders = (0..arity)
+            .map(|index| Ty::Param(format!("$ctor{index}")))
+            .collect::<Vec<_>>();
+        let template = if is_struct {
+            Ty::Struct(TypePath {
+                module: target_module,
+                name: name.clone(),
+                lifetimes: Vec::new(),
+                args: placeholders,
+            })
+        } else {
+            Ty::Enum(TypePath {
+                module: target_module,
+                name: name.clone(),
+                lifetimes: Vec::new(),
+                args: placeholders,
+            })
+        };
+        Ok(Ty::Ctor {
+            name,
+            arity,
+            template: Box::new(template),
+        })
     }
 
     pub fn resolve_trait_id(

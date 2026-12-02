@@ -1062,6 +1062,37 @@ impl Parser {
                 });
             } else {
                 let (name, _) = self.parse_ident("generic parameter name")?;
+                if self.eat(&TokenKind::Lt) {
+                    let mut arity = 0usize;
+                    while !self.at_gt() && !self.at(&TokenKind::Eof) {
+                        let (parameter, span) =
+                            self.parse_ident("`_` in type-constructor parameter")?;
+                        if parameter != "_" {
+                            return Err(ParseError::new(
+                                "P026",
+                                "type-constructor parameters use `<_>`",
+                                span,
+                            ));
+                        }
+                        arity += 1;
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt("`>` after type-constructor parameter")?;
+                    params.push(GenericParam {
+                        name,
+                        kind: GenericParamKind::TypeConstructor(arity),
+                        bounds: Vec::new(),
+                        higher_ranked_bounds: Vec::new(),
+                        lifetime_bounds: Vec::new(),
+                        span: self.span_since(start),
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
+                }
                 let mut bounds = Vec::new();
                 let mut higher_ranked_bounds = Vec::new();
                 let mut lifetime_bounds = Vec::new();

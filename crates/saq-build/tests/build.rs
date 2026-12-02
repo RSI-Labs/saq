@@ -506,6 +506,56 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_higher_kinded_type_constructors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "hktproj"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.hkt;
+export struct Box<T> { value: T; }
+export fn pass<F<_>, T>(value: F<T>) -> F<T> effect pure {
+    return value;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.hkt;
+export fn main() -> i64 {
+    let boxed = lib.hkt.pass<lib.hkt.Box, i64>(lib.hkt.Box { value: 9i64 });
+    print(boxed.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("hktproj");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "9\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_hkt.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let pass = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "pass")
+        .expect("pass interface");
+    assert_eq!(pass["constructor_params"], serde_json::json!([["F", 1]]));
+    assert_eq!(pass["generics"], serde_json::json!(["F<_>", "T"]));
+}
+
+#[test]
 fn cross_module_lifetime_propagation_and_interface_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -567,7 +617,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(4)
+        Some(5)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -915,7 +965,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(4)
+        Some(5)
     );
 }
 

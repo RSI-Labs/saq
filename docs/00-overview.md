@@ -33,7 +33,7 @@ input/output boundary and can be cached independently.
 | Structs, tagged-union enums, fixed arrays, slices | AST/HIR/codegen/layout |
 | Functions, async, unsafe, effects | parser + checker + runtime |
 | Static trait dispatch, `dyn Trait` vtable | `HirImpl` lookup, vtable generation |
-| Trait default methods + associated types | impl-specialized defaults, `Self.Item` mapping, generic associated types (GAT) |
+| Trait default methods + associated types | impl-specialized defaults, `Self.Item` mapping, generic associated types (GAT), function-level HKT (`F<_>`) |
 | Hybrid generics + const generics | in-module monomorphization; cross-module type-erased dictionary ABI |
 | Effect set propagation and policy | `effects.rs` fixed point |
 | Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |

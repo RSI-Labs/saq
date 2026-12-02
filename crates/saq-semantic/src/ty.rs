@@ -185,6 +185,17 @@ pub enum Ty {
     Range(Box<Ty>),
     /// A generic type parameter inside a template (`T`).
     Param(String),
+    /// A concrete type constructor used as a higher-kinded argument.
+    Ctor {
+        name: String,
+        arity: usize,
+        template: Box<Ty>,
+    },
+    /// Application of a type constructor: `F<T>` / `Box<T>`.
+    Apply {
+        constructor: Box<Ty>,
+        args: Vec<Ty>,
+    },
     /// An associated-type projection with type arguments, e.g. `T.Item<U>`.
     Assoc {
         base: Box<Ty>,
@@ -282,6 +293,8 @@ impl Ty {
             | Self::Task(_)
             | Self::Infer(_)
             | Self::Param(_)
+            | Self::Ctor { .. }
+            | Self::Apply { .. }
             | Self::Assoc { .. } => false,
         }
     }
@@ -306,6 +319,10 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_infer(),
             Self::Ref { inner, .. } => inner.contains_infer(),
+            Self::Ctor { .. } => false,
+            Self::Apply { constructor, args } => {
+                constructor.contains_infer() || args.iter().any(Self::contains_infer)
+            }
             Self::Assoc { base, args, .. } => {
                 base.contains_infer() || args.iter().any(Self::contains_infer)
             }
@@ -330,6 +347,10 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_param(),
             Self::Ref { inner, .. } => inner.contains_param(),
+            Self::Ctor { .. } => false,
+            Self::Apply { constructor, args } => {
+                constructor.contains_param() || args.iter().any(Self::contains_param)
+            }
             Self::Assoc { base, args, .. } => {
                 base.contains_param() || args.iter().any(Self::contains_param)
             }
@@ -394,6 +415,30 @@ impl Ty {
             },
             Self::Task(element) => Self::Task(Box::new(element.substitute(subst))),
             Self::Range(element) => Self::Range(Box::new(element.substitute(subst))),
+            Self::Ctor { .. } => self.clone(),
+            Self::Apply { constructor, args } => {
+                let constructor = constructor.substitute(subst);
+                let args = args
+                    .iter()
+                    .map(|arg| arg.substitute(subst))
+                    .collect::<Vec<_>>();
+                if let Self::Ctor {
+                    arity, template, ..
+                } = &constructor
+                {
+                    if args.len() == *arity {
+                        let mut local = subst.clone();
+                        for (index, arg) in args.into_iter().enumerate() {
+                            local.types.insert(format!("$ctor{index}"), arg);
+                        }
+                        return template.substitute(&local);
+                    }
+                }
+                Self::Apply {
+                    constructor: Box::new(constructor),
+                    args,
+                }
+            }
             Self::Assoc {
                 base,
                 name,
@@ -470,6 +515,13 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.collect_params(out),
             Self::Ref { inner, .. } => inner.collect_params(out),
+            Self::Ctor { .. } => {}
+            Self::Apply { constructor, args } => {
+                constructor.collect_params(out);
+                for arg in args {
+                    arg.collect_params(out);
+                }
+            }
             Self::Assoc { base, args, .. } => {
                 base.collect_params(out);
                 for arg in args {
@@ -581,6 +633,17 @@ impl fmt::Display for Ty {
             Self::Task(inner) => write!(f, "Task<{inner}>"),
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::Param(name) => f.write_str(name),
+            Self::Ctor { name, .. } => f.write_str(name),
+            Self::Apply { constructor, args } => {
+                write!(f, "{constructor}<")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                write!(f, ">")
+            }
             Self::Assoc {
                 base,
                 name,
@@ -759,6 +822,33 @@ impl Inference {
             {
                 self.unify_all(&a_path.args, &b_path.args)
             }
+            (
+                Ty::Apply {
+                    constructor: a_ctor,
+                    args: a_args,
+                },
+                Ty::Apply {
+                    constructor: b_ctor,
+                    args: b_args,
+                },
+            ) if a_args.len() == b_args.len() => {
+                if let UnifyResult::Error(message) = self.unify(a_ctor, b_ctor) {
+                    return UnifyResult::Error(message);
+                }
+                self.unify_all(a_args, b_args)
+            }
+            (
+                Ty::Ctor {
+                    name: a_name,
+                    arity: a_arity,
+                    ..
+                },
+                Ty::Ctor {
+                    name: b_name,
+                    arity: b_arity,
+                    ..
+                },
+            ) if a_name == b_name && a_arity == b_arity => UnifyResult::Ok,
             (
                 Ty::Assoc {
                     base: a_base,

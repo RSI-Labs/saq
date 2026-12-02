@@ -92,6 +92,12 @@ pub fn layout(
                 return Err(format!("unresolved generic type parameter `{name}`"));
             }
         }
+        Ty::Ctor { name, .. } => return Err(format!("type constructor `{name}` is not applied")),
+        Ty::Apply { constructor, .. } => {
+            return Err(format!(
+                "unresolved type-constructor application `{constructor}`"
+            ))
+        }
         Ty::Assoc { base, name, .. } => {
             return Err(format!(
                 "unresolved associated type projection `{base}.{name}`"
@@ -224,6 +230,12 @@ pub fn llvm_ty(program: &HirProgram, ty: &Ty, subst: &Subst) -> Result<String, S
             } else {
                 return Err(format!("unresolved generic type parameter `{name}`"));
             }
+        }
+        Ty::Ctor { name, .. } => return Err(format!("type constructor `{name}` is not applied")),
+        Ty::Apply { constructor, .. } => {
+            return Err(format!(
+                "unresolved type-constructor application `{constructor}`"
+            ))
         }
         Ty::Assoc { base, name, .. } => {
             return Err(format!(

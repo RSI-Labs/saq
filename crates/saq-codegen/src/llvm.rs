@@ -444,7 +444,12 @@ impl<'a> Backend<'a> {
         let type_generics = function
             .generics
             .iter()
-            .filter(|generic| matches!(generic.kind, GenericKind::Type))
+            .filter(|generic| {
+                matches!(
+                    generic.kind,
+                    GenericKind::Type | GenericKind::Constructor(_)
+                )
+            })
             .map(|generic| generic.name.clone())
             .collect::<Vec<_>>();
         let const_generics = function
@@ -6079,7 +6084,7 @@ fn subst_from_args(generics: &[GenericInfo], types: &[Ty], consts: &[u64]) -> Su
     let mut const_index = 0;
     for generic in generics {
         match generic.kind {
-            GenericKind::Type => {
+            GenericKind::Type | GenericKind::Constructor(_) => {
                 if let Some(ty) = types.get(type_index) {
                     subst.types.insert(generic.name.clone(), ty.clone());
                 }

@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 57 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 58 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 58 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 59 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -94,7 +94,11 @@ GAT coverage (`trait_gat.saq` and the build integration
 `generic_associated_types_cross_modules_and_interface_metadata`) declares
 `type Item<T>`, implements it as `Pair<T>`, calls a generic projection
 `M.Item<i64>` from another module, and checks `associated_type_params` in the
-module interface. Cross-module lifetime coverage builds `lib.lifetime` with
+module interface. HKT coverage (`hkt_type_constructor.saq` and the build
+integration `cross_module_higher_kinded_type_constructors`) parses `F<_>`,
+applies `F<T>`, resolves a concrete `Box` constructor, lowers to `Box<i64>`,
+and checks `constructor_params`/`generics` interface metadata; wrong kind,
+unapplied constructors and application arity report `T129`. Cross-module lifetime coverage builds `lib.lifetime` with
 `borrow<'a>`, `outlives<'a, 'b: 'a>` and `Borrowed<'a>`, then calls them from an
 explicit-lifetime consumer. The interface fields `param_lifetimes`,
 `return_lifetimes`, `return_from_params`, `field_lifetimes` and `abi_version=4`
@@ -115,7 +119,7 @@ baseline and `gc_live() == 0`.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 91 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 94 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -126,7 +130,7 @@ baseline and `gc_live() == 0`.
   type-argument lifetime-bound failures (`B015`), duplicate higher-ranked
   binders (`S053`), malformed higher-ranked types (`P025`), unknown trait-bound
   lifetimes (`S054`), trait lifetime-argument arity (`S055`), ambiguous
-  equivalent/incomparable impl overlaps (`S057`), invalid trait-object downcasts and missing target-trait upcasts (`T065`), GAT arity (`S058`), malformed
+  equivalent/incomparable impl overlaps (`S057`), invalid trait-object downcasts and missing target-trait upcasts (`T065`), GAT arity (`S058`), HKT kind/arity errors (`T129`), malformed
   `Rc<T>` arity (`S056`), smart-pointer intrinsic mismatches (`T128`), and
   use-after-move of `Rc<T>` (`B001`);
 - non-exhaustive match;
@@ -241,10 +245,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (57 programs + @test file, via `saq test`) + errors (91 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
-| build | 3 unit + 21 integration |
+| driver | native conformance (58 programs + @test file, via `saq test`) + errors (94 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
+| build | 3 unit + 22 integration |
 | server | 12 integration |
-| **Total test functions** | 114 Rust test functions (113 passed, 1 native-conformance runner ignored) + 58 native conformance programs + 91 diagnostic cases + fuzz |
+| **Total test functions** | 115 Rust test functions (114 passed, 1 native-conformance runner ignored) + 59 native conformance programs + 94 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -1,0 +1,19 @@
+// expect: 7
+// expect: 9
+module test.hkt_type_constructor;
+
+struct Box<T> { value: T; }
+
+fn pass<F<_>, T>(value: F<T>) -> F<T> {
+    return value;
+}
+
+fn main() -> i64 {
+    let first = pass<Box, i64>(Box { value: 7i64 });
+    print(first.value);
+    print("\n");
+    let second = pass<Box, i64>(Box { value: 9i64 });
+    print(second.value);
+    print("\n");
+    return 0;
+}

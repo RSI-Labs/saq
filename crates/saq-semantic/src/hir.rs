@@ -624,6 +624,7 @@ fn match_type_into(pattern: &Ty, concrete: &Ty, subst: &mut Subst) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenericKind {
     Type,
+    Constructor(usize),
     Const(Ty),
     Lifetime,
 }

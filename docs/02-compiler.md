@@ -76,6 +76,11 @@ union-find-style table with occurs check.
   and checks explicit-lifetime cross-module calls against them, reporting
   `B126` when a return lifetime is not carried by its source argument.
 
+- Function generics support higher-kinded constructor parameters
+  `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`; concrete
+  constructor arguments resolve to `Ty::Ctor { template }`, and substitution
+  reduces applications to `Box<T>`/`Enum<T>`. Kind/application arity is checked
+  in function signatures and call type arguments (`T129`).
 - Supertrait bounds are flattened depth-first (`trait_closure`): generic calls
   can resolve inherited methods, `dyn Child` contains base-trait method slots,
   and erased dictionaries include supertrait method pointers.
