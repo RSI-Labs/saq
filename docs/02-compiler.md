@@ -145,7 +145,9 @@ union-find-style table with occurs check.
   while `i >= 11` is not claimed. A pairwise difference domain tracks
   `left - right op offset`; assignments shift the offset for the updated side,
   so `i - j <= 5` survives `i = i + 1; j = j + 1` and is intersected with
-  zero-iteration exits. Relational helper predicates use
+  zero-iteration exits. Difference facts are closed transitively (Floyd-Warshall
+  over local pairs), so `i <= j` plus `j <= k` yields `i <= k` for three-local
+  loop invariants. Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

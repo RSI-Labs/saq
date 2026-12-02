@@ -329,6 +329,7 @@ impl SymbolicFacts {
         {
             self.relations.push((left, op, right));
         }
+        self.add_difference(left, op, right, 0);
     }
 
     fn add_difference(
@@ -362,21 +363,7 @@ impl SymbolicFacts {
         {
             return Some(false);
         }
-        if self
-            .differences
-            .iter()
-            .any(|difference| difference_equiv(difference, &(left, op, right, 0)))
-        {
-            return Some(true);
-        }
-        if self
-            .differences
-            .iter()
-            .any(|difference| difference_equiv(difference, &(left, negate_compare(op), right, 0)))
-        {
-            return Some(false);
-        }
-        None
+        self.difference_holds(left, op, right, 0)
     }
 
     fn difference_holds(
@@ -386,14 +373,14 @@ impl SymbolicFacts {
         right: LocalId,
         offset: i128,
     ) -> Option<bool> {
-        if self
-            .differences
+        let differences = difference_closure(&self.differences);
+        if differences
             .iter()
             .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
         {
             return Some(true);
         }
-        if self.differences.iter().any(|difference| {
+        if differences.iter().any(|difference| {
             difference_equiv(difference, &(left, negate_compare(op), right, offset))
         }) {
             return Some(false);
@@ -488,6 +475,79 @@ fn difference_equiv(left: &Difference, right: &Difference) -> bool {
         && right.1 == reverse
         && right.2 == left.0
         && right.3 == left.3.checked_neg().unwrap_or(left.3)
+}
+
+fn difference_closure(differences: &[Difference]) -> Vec<Difference> {
+    let mut nodes = BTreeSet::new();
+    let mut bounds: BTreeMap<(LocalId, LocalId), i128> = BTreeMap::new();
+    for (left, op, right, offset) in differences {
+        nodes.insert(*left);
+        nodes.insert(*right);
+        let mut insert = |left: LocalId, right: LocalId, bound: i128| {
+            let entry = bounds.entry((left, right)).or_insert(bound);
+            if bound < *entry {
+                *entry = bound;
+            }
+        };
+        match op {
+            InferredCompareOp::Le => insert(*left, *right, *offset),
+            InferredCompareOp::Lt => {
+                insert(*left, *right, offset.saturating_sub(1));
+            }
+            InferredCompareOp::Eq => {
+                insert(*left, *right, *offset);
+                if let Some(reverse) = offset.checked_neg() {
+                    insert(*right, *left, reverse);
+                }
+            }
+            InferredCompareOp::Ge => {
+                if let Some(reverse) = offset.checked_neg() {
+                    insert(*right, *left, reverse);
+                }
+            }
+            InferredCompareOp::Gt => {
+                if let Some(reverse) = offset.checked_add(1).and_then(|value| value.checked_neg()) {
+                    insert(*right, *left, reverse);
+                }
+            }
+            InferredCompareOp::Ne => {}
+        }
+    }
+    let nodes = nodes.into_iter().collect::<Vec<_>>();
+    for node in &nodes {
+        bounds.entry((*node, *node)).or_insert(0);
+    }
+    for middle in &nodes {
+        for left in &nodes {
+            let Some(left_middle) = bounds.get(&(*left, *middle)).copied() else {
+                continue;
+            };
+            for right in &nodes {
+                let Some(middle_right) = bounds.get(&(*middle, *right)).copied() else {
+                    continue;
+                };
+                let Some(candidate) = left_middle.checked_add(middle_right) else {
+                    continue;
+                };
+                let entry = bounds.entry((*left, *right)).or_insert(candidate);
+                if candidate < *entry {
+                    *entry = candidate;
+                }
+            }
+        }
+    }
+    let mut result = differences.to_vec();
+    for ((left, right), bound) in bounds {
+        if left == right {
+            continue;
+        }
+        if !result.iter().any(|difference| {
+            difference_equiv(difference, &(left, InferredCompareOp::Le, right, bound))
+        }) {
+            result.push((left, InferredCompareOp::Le, right, bound));
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1216,15 +1276,14 @@ fn loop_difference_holds(
     right: LocalId,
     offset: i128,
 ) -> Option<bool> {
-    if state
-        .differences
+    let differences = difference_closure(&state.differences);
+    if differences
         .iter()
         .any(|difference| difference_equiv(difference, &(left, op, right, offset)))
     {
         return Some(true);
     }
-    if state
-        .differences
+    if differences
         .iter()
         .any(|difference| difference_equiv(difference, &(left, negate_compare(op), right, offset)))
     {

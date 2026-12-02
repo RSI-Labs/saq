@@ -3648,3 +3648,65 @@ fn main() -> i64 { return run(3); }
         result.diagnostics
     );
 }
+
+#[test]
+fn three_local_difference_matrix_reasoning() {
+    let library = r#"module lib.diffmatrix;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let positive = r#"module app.matrix;
+import lib.diffmatrix;
+fn run(a: i64, b: i64, c: i64, bound: i64) -> i64 {
+    let mut i: i64 = a;
+    let mut j: i64 = b;
+    let mut k: i64 = c;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if i <= j && j <= k {
+        while i < bound {
+            i = i + 1;
+            j = j + 1;
+            k = k + 1;
+        }
+        let selected = lib.diffmatrix.choose(i <= k, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(0, 0, 0, 3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", positive),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let negative = positive
+        .replace("i <= k", "i + 1 <= k")
+        .replace("app.matrix", "app.matrix_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", negative),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "three-local difference closure was incorrectly strengthened: {:?}",
+        result.diagnostics
+    );
+}
