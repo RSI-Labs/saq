@@ -655,6 +655,147 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_compound_predicate_return_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "compoundpredicate"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.compound;
+export fn pick_and(
+    flag: bool,
+    other: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if flag && other {
+        return first;
+    }
+    return second;
+}
+export fn pick_int(
+    count: i64,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+export fn pick_compound(
+    count: i64,
+    flag: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if count >= 10 && flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.compound;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let a = lib.compound.pick_int(1, &mut first, &mut second);
+    *a = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*a);
+    print("\n");
+    let b = lib.compound.pick_int(0, &mut first, &mut second);
+    *b = 41;
+    first = 43;
+    print(first);
+    print("\n");
+    print(*b);
+    print("\n");
+    let c = lib.compound.pick_and(true, true, &mut first, &mut second);
+    *c = 44;
+    second = 45;
+    print(second);
+    print("\n");
+    print(*c);
+    print("\n");
+    let d = lib.compound.pick_compound(10, true, &mut first, &mut second);
+    *d = 46;
+    second = 47;
+    print(second);
+    print("\n");
+    print(*d);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("compoundpredicate");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n40\n43\n41\n45\n44\n47\n46\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_compound.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let function = |name: &str| {
+        interface["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|function| function["name"] == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("pick_and")["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "predicate": {
+                "kind": "and",
+                "left": {"kind": "bool_param", "index": 0},
+                "right": {"kind": "bool_param", "index": 1}
+            },
+            "when_true": [2],
+            "when_false": [3]
+        }])
+    );
+    assert_eq!(
+        function("pick_int")["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "predicate": {"kind": "compare", "index": 0, "op": "gt", "value": 0},
+            "when_true": [1],
+            "when_false": [2]
+        }])
+    );
+    assert_eq!(
+        function("pick_compound")["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "predicate": {
+                "kind": "and",
+                "left": {"kind": "compare", "index": 0, "op": "ge", "value": 10},
+                "right": {"kind": "bool_param", "index": 1}
+            },
+            "when_true": [2],
+            "when_false": [3]
+        }])
+    );
+}
+
+#[test]
 fn cross_module_predicate_sensitive_return_sources() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -730,7 +871,7 @@ export fn main() -> i64 {
         pick["conditional_return_from_params"],
         serde_json::json!([{
             "lifetime": "_",
-            "condition": 0,
+            "predicate": {"kind": "bool_param", "index": 0},
             "when_true": [1],
             "when_false": [2]
         }])
@@ -745,7 +886,7 @@ export fn main() -> i64 {
         chosen["conditional_return_from_params"],
         serde_json::json!([{
             "lifetime": "_",
-            "condition": 0,
+            "predicate": {"kind": "bool_param", "index": 0},
             "when_true": [2],
             "when_false": [1]
         }])
@@ -1323,7 +1464,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(14)
+        Some(15)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -1400,7 +1541,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(14)
+        Some(15)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1748,7 +1889,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(14)
+        Some(15)
     );
 }
 

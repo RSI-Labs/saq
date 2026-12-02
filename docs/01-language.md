@@ -205,10 +205,11 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   conditions such as `if true` or `if 1 < 2` select one path. Runtime predicates
   still merge both branch environments.
 
-  Boolean predicates are also summarized: `fn pick(flag: bool, a: &mut i64, b:
+  Runtime predicates are also summarized: `fn pick(flag: bool, a: &mut i64, b:
   &mut i64) -> &mut i64 { if flag { return a; } return b; }` publishes
-  `when_true: [a]` / `when_false: [b]`, and a call with a literal `true` or
-  `false` uses the selected source instead of the merged set.
+  `when_true: [a]` / `when_false: [b]`. Conditions can be compound
+  (`flag && other`) or non-boolean (`count >= 10`), and a call with literal
+  arguments uses the selected source instead of the merged set.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

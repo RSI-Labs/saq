@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 14
+  "abi_version": 15
 }
 ```
 
@@ -130,11 +130,26 @@ origins per struct field, so `Pair { left: a, right: b }.left` publishes `[0]`
 and `pair.left = b` updates only that field. Statically decidable conditions
 (`true`, `1 < 2`, `let flag = true; if flag`) analyze only the taken branch,
 while unknown predicates merge both branch environments. Function interfaces
-also publish `conditional_return_from_params` entries keyed by a boolean
-parameter index, for example `{"lifetime": "_", "condition": 0,
-"when_true": [1], "when_false": [2]}`; a call with a literal/constant boolean
-at that argument selects the matching source set, while an unknown argument
-falls back to the merged `return_from_params` map. Multiple distinct return
+also publish `conditional_return_from_params` entries keyed by a serializable
+predicate:
+
+```json
+{
+  "lifetime": "_",
+  "predicate": {
+    "kind": "and",
+    "left": {"kind": "compare", "index": 0, "op": "ge", "value": 10},
+    "right": {"kind": "bool_param", "index": 1}
+  },
+  "when_true": [2],
+  "when_false": [3]
+}
+```
+
+Predicates support `bool_param`, integer `compare` (`eq`/`ne`/`lt`/`le`/`gt`/
+`ge`), `not`, `and`, and `or`. A call with literal/constant arguments satisfying
+or falsifying the predicate selects the matching source set; unknown arguments
+fall back to the merged `return_from_params` map. Multiple distinct return
 lifetimes keep the type-directed map. Structs expose
 `field_lifetimes`; enums expose `variant_lifetimes`. These fields form the
 stable lifetime/outlives ABI used by cross-module build-time validation of
@@ -185,11 +200,11 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 14` in every interface (drop specialization metadata,
+- `abi_version = 15` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
   lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
-  body-inferred, path-, field-, constant-condition- and predicate-sensitive
-  return sources, and lifetime contracts).
+  body-inferred, path-, field-, constant-condition- and compound/non-boolean
+  predicate-sensitive return sources, and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

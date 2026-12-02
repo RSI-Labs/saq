@@ -97,11 +97,12 @@ union-find-style table with occurs check.
   `Pair { left: a, right: b }.left` is `[0]` and `pair.left = b` only updates
   `left`. Constant `bool` locals and literal comparisons are evaluated, so
   `if true` / `if 1 < 2` analyze only the taken branch; unknown predicates still
-  merge both paths. For every boolean parameter, the summary is re-run with the
-  parameter fixed true and false; if the returned sources differ, an interface
-  `conditional_return_from_params` entry records the predicate. Call sites with
-  a literal/constant boolean argument select the matching branch summary, while
-  unknown arguments use the merged map. Dynamic indices and assignments through
+  merge both paths. Unknown `if` conditions are normalized into a predicate
+  tree (`bool_param`, integer comparisons, `not`/`and`/`or`); the summary is
+  re-run over representative parameter values for each predicate, and an
+  interface `conditional_return_from_params` entry records the true/false source
+  sets. Call sites evaluate the predicate against literal/constant arguments and
+  select the matching branch summary; unknown arguments use the merged map. Dynamic indices and assignments through
   dereferences fall back to conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor

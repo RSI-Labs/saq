@@ -49,9 +49,42 @@ pub struct InferredReturnSources {
     pub conditionals: Vec<InferredConditionalSources>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InferredPredicate {
+    BoolParam {
+        index: usize,
+    },
+    Compare {
+        index: usize,
+        op: InferredCompareOp,
+        value: i64,
+    },
+    Not {
+        expr: Box<InferredPredicate>,
+    },
+    And {
+        left: Box<InferredPredicate>,
+        right: Box<InferredPredicate>,
+    },
+    Or {
+        left: Box<InferredPredicate>,
+        right: Box<InferredPredicate>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferredCompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
 #[derive(Clone, Debug)]
 pub struct InferredConditionalSources {
-    pub condition: usize,
+    pub predicate: InferredPredicate,
     pub when_true: BTreeSet<usize>,
     pub when_false: BTreeSet<usize>,
 }
@@ -73,7 +106,7 @@ pub fn inferred_return_sources(
                         .conditionals
                         .into_iter()
                         .map(|conditional| InferredConditionalSources {
-                            condition: conditional.condition,
+                            predicate: conditional.predicate,
                             when_true: conditional.when_true,
                             when_false: conditional.when_false,
                         })
@@ -1281,8 +1314,12 @@ impl<'a> BorrowChecker<'a> {
             CallTarget::Function { id, .. } => {
                 if let Some(summary) = self.summaries.get(id) {
                     let conditional = summary.conditionals.iter().find_map(|conditional| {
-                        let argument = args.get(conditional.condition)?;
-                        let value = const_bool_expr(argument, &HashMap::new())?;
+                        let value = predicate_value_from_args(
+                            &conditional.predicate,
+                            args,
+                            &HashMap::new(),
+                            &HashMap::new(),
+                        )?;
                         let sources = if value {
                             &conditional.when_true
                         } else {
@@ -1954,7 +1991,7 @@ struct RefSummary {
 
 #[derive(Clone, Debug)]
 struct ConditionalSummary {
-    condition: usize,
+    predicate: InferredPredicate,
     when_true: BTreeSet<usize>,
     when_false: BTreeSet<usize>,
 }
@@ -2013,9 +2050,9 @@ impl RefSummaries {
                 conditionals: Vec::new(),
             };
         }
-        let mut params = match &function.body {
-            Some(body) => self.trace_returned(program, function, body, visiting, None),
-            None => BTreeSet::new(),
+        let (mut params, conditions) = match &function.body {
+            Some(body) => self.trace_returned(program, function, body, visiting, &BTreeMap::new()),
+            None => (BTreeSet::new(), Vec::new()),
         };
         if params.is_empty() && reference_params.len() == 1 {
             params = reference_params;
@@ -2023,33 +2060,29 @@ impl RefSummaries {
         let mut conditionals = Vec::new();
         if let Some(body) = &function.body {
             if !params.is_empty() {
-                for (index, param) in function
-                    .params
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, param)| param.ty == Ty::Bool)
-                    .take(8)
-                {
-                    let when_true = self.trace_returned(
-                        program,
-                        function,
-                        body,
-                        visiting,
-                        Some((param.slot, true)),
-                    );
-                    let when_false = self.trace_returned(
-                        program,
-                        function,
-                        body,
-                        visiting,
-                        Some((param.slot, false)),
-                    );
-                    if when_true != params || when_false != params {
-                        conditionals.push(ConditionalSummary {
-                            condition: index,
-                            when_true,
-                            when_false,
-                        });
+                // Use one shared value grid for every predicate in the body:
+                // a nested condition may depend on a value tested by another
+                // predicate, and evaluating each predicate in isolation could
+                // miss that interaction.
+                if let Some(assignments) = predicate_assignments(&conditions) {
+                    for predicate in conditions {
+                        let Some((when_true, when_false)) = self.predicate_sources(
+                            program,
+                            function,
+                            body,
+                            visiting,
+                            &predicate,
+                            &assignments,
+                        ) else {
+                            continue;
+                        };
+                        if when_true != params || when_false != params {
+                            conditionals.push(ConditionalSummary {
+                                predicate,
+                                when_true,
+                                when_false,
+                            });
+                        }
                     }
                 }
             }
@@ -2061,22 +2094,64 @@ impl RefSummaries {
         }
     }
 
+    fn predicate_sources(
+        &self,
+        program: &HirProgram,
+        function: &HirFunction,
+        body: &HirBlock,
+        visiting: &mut BTreeSet<FunctionId>,
+        predicate: &InferredPredicate,
+        assignments: &[BTreeMap<usize, SeedValue>],
+    ) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+        let mut when_true = BTreeSet::new();
+        let mut when_false = BTreeSet::new();
+        for assignment in assignments {
+            let (sources, _) = self.trace_returned(program, function, body, visiting, assignment);
+            match predicate_value(predicate, assignment)? {
+                true => when_true.extend(sources),
+                false => when_false.extend(sources),
+            }
+        }
+        if when_true.is_empty() || when_false.is_empty() {
+            None
+        } else {
+            Some((when_true, when_false))
+        }
+    }
+
     fn trace_returned(
         &self,
         program: &HirProgram,
         function: &HirFunction,
         body: &HirBlock,
         visiting: &mut BTreeSet<FunctionId>,
-        seed: Option<(LocalId, bool)>,
-    ) -> BTreeSet<usize> {
+        seeds: &BTreeMap<usize, SeedValue>,
+    ) -> (BTreeSet<usize>, Vec<InferredPredicate>) {
         let mut const_env = HashMap::new();
-        if let Some((slot, value)) = seed {
-            const_env.insert(slot, value);
+        let mut const_ints = HashMap::new();
+        for (index, value) in seeds {
+            let Some(param) = function.params.get(*index) else {
+                continue;
+            };
+            match value {
+                SeedValue::Bool(value) => {
+                    const_env.insert(param.slot, *value);
+                }
+                SeedValue::Int(value) => {
+                    const_ints.insert(param.slot, *value);
+                }
+            }
         }
         let mut tracer = SummaryTracer {
             program,
             summaries: self,
             visiting,
+            params: function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| (param.slot, index))
+                .collect(),
             env: function
                 .params
                 .iter()
@@ -2084,12 +2159,14 @@ impl RefSummaries {
                 .map(|(index, param)| (param.slot, AliasValue::Whole(BTreeSet::from([index]))))
                 .collect(),
             const_env,
+            const_ints,
+            conditions: Vec::new(),
             returned: BTreeSet::new(),
             terminated: false,
         };
         let tail = tracer.block(body);
         tracer.returned.extend(tail);
-        tracer.returned
+        (tracer.returned, tracer.conditions)
     }
 }
 
@@ -2097,8 +2174,11 @@ struct SummaryTracer<'a> {
     program: &'a HirProgram,
     summaries: &'a RefSummaries,
     visiting: &'a mut BTreeSet<FunctionId>,
+    params: HashMap<LocalId, usize>,
     env: SummaryEnv,
     const_env: HashMap<LocalId, bool>,
+    const_ints: HashMap<LocalId, i128>,
+    conditions: Vec<InferredPredicate>,
     returned: BTreeSet<usize>,
     terminated: bool,
 }
@@ -2223,8 +2303,12 @@ impl SummaryTracer<'_> {
                     let summary = self.summaries.summary(self.program, id, self.visiting);
                     if !summary.params.is_empty() {
                         let conditional = summary.conditionals.iter().find_map(|conditional| {
-                            let argument = args.get(conditional.condition)?;
-                            let value = self.const_bool(argument)?;
+                            let value = predicate_value_from_args(
+                                &conditional.predicate,
+                                args,
+                                &self.const_env,
+                                &self.const_ints,
+                            )?;
                             let sources = if value {
                                 &conditional.when_true
                             } else {
@@ -2250,6 +2334,13 @@ impl SummaryTracer<'_> {
                 else_branch,
             } => {
                 let known = self.const_bool(condition);
+                if known.is_none() {
+                    if let Some(predicate) = predicate_from_expr(condition, &self.params) {
+                        if !self.conditions.contains(&predicate) {
+                            self.conditions.push(predicate);
+                        }
+                    }
+                }
                 self.origins(condition);
                 match known {
                     Some(true) => self.block(then_block),
@@ -2379,7 +2470,7 @@ impl SummaryTracer<'_> {
     }
 
     fn const_bool(&self, expr: &HirExpr) -> Option<bool> {
-        const_bool_expr(expr, &self.const_env)
+        const_bool_expr(expr, &self.const_env, &self.const_ints)
     }
 
     fn block(&mut self, block: &HirBlock) -> BTreeSet<usize> {
@@ -2514,29 +2605,39 @@ impl SummaryTracer<'_> {
     }
 }
 
-fn const_bool_expr(expr: &HirExpr, const_env: &HashMap<LocalId, bool>) -> Option<bool> {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SeedValue {
+    Bool(bool),
+    Int(i128),
+}
+
+fn const_bool_expr(
+    expr: &HirExpr,
+    const_env: &HashMap<LocalId, bool>,
+    const_ints: &HashMap<LocalId, i128>,
+) -> Option<bool> {
     match &expr.kind {
         HirExprKind::Bool(value) => Some(*value),
         HirExprKind::Local(slot) => const_env.get(slot).copied(),
         HirExprKind::Unary {
             op: UnaryOp::Not,
             expr,
-        } => const_bool_expr(expr, const_env).map(|value| !value),
+        } => const_bool_expr(expr, const_env, const_ints).map(|value| !value),
         HirExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::And => {
-                let left = const_bool_expr(lhs, const_env)?;
+                let left = const_bool_expr(lhs, const_env, const_ints)?;
                 if !left {
                     Some(false)
                 } else {
-                    const_bool_expr(rhs, const_env)
+                    const_bool_expr(rhs, const_env, const_ints)
                 }
             }
             BinaryOp::Or => {
-                let left = const_bool_expr(lhs, const_env)?;
+                let left = const_bool_expr(lhs, const_env, const_ints)?;
                 if left {
                     Some(true)
                 } else {
-                    const_bool_expr(rhs, const_env)
+                    const_bool_expr(rhs, const_env, const_ints)
                 }
             }
             BinaryOp::Eq
@@ -2545,8 +2646,8 @@ fn const_bool_expr(expr: &HirExpr, const_env: &HashMap<LocalId, bool>) -> Option
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
-                let left = const_int_expr(lhs)?;
-                let right = const_int_expr(rhs)?;
+                let left = const_int_expr(lhs, const_ints)?;
+                let right = const_int_expr(rhs, const_ints)?;
                 Some(match op {
                     BinaryOp::Eq => left == right,
                     BinaryOp::Ne => left != right,
@@ -2563,14 +2664,213 @@ fn const_bool_expr(expr: &HirExpr, const_env: &HashMap<LocalId, bool>) -> Option
     }
 }
 
-fn const_int_expr(expr: &HirExpr) -> Option<i128> {
+fn const_int_expr(expr: &HirExpr, const_ints: &HashMap<LocalId, i128>) -> Option<i128> {
     match &expr.kind {
         HirExprKind::Int { value, .. } => Some(*value as i128),
+        HirExprKind::Local(slot) => const_ints.get(slot).copied(),
         HirExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => Some(-const_int_expr(expr)?),
+        } => Some(-const_int_expr(expr, const_ints)?),
         _ => None,
+    }
+}
+
+fn predicate_from_expr(
+    expr: &HirExpr,
+    params: &HashMap<LocalId, usize>,
+) -> Option<InferredPredicate> {
+    match &expr.kind {
+        HirExprKind::Local(slot) => params
+            .get(slot)
+            .map(|index| InferredPredicate::BoolParam { index: *index }),
+        HirExprKind::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => Some(InferredPredicate::Not {
+            expr: Box::new(predicate_from_expr(expr, params)?),
+        }),
+        HirExprKind::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And => Some(InferredPredicate::And {
+                left: Box::new(predicate_from_expr(lhs, params)?),
+                right: Box::new(predicate_from_expr(rhs, params)?),
+            }),
+            BinaryOp::Or => Some(InferredPredicate::Or {
+                left: Box::new(predicate_from_expr(lhs, params)?),
+                right: Box::new(predicate_from_expr(rhs, params)?),
+            }),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => predicate_compare(lhs, rhs, *op, params),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn predicate_compare(
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    op: BinaryOp,
+    params: &HashMap<LocalId, usize>,
+) -> Option<InferredPredicate> {
+    let op = match op {
+        BinaryOp::Eq => InferredCompareOp::Eq,
+        BinaryOp::Ne => InferredCompareOp::Ne,
+        BinaryOp::Lt => InferredCompareOp::Lt,
+        BinaryOp::Le => InferredCompareOp::Le,
+        BinaryOp::Gt => InferredCompareOp::Gt,
+        BinaryOp::Ge => InferredCompareOp::Ge,
+        _ => return None,
+    };
+    match (&lhs.kind, &rhs.kind) {
+        (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) => {
+            params.get(slot).map(|index| InferredPredicate::Compare {
+                index: *index,
+                op,
+                value: *value as i64,
+            })
+        }
+        (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) => {
+            params.get(slot).map(|index| InferredPredicate::Compare {
+                index: *index,
+                op: flip_compare(op),
+                value: *value as i64,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn flip_compare(op: InferredCompareOp) -> InferredCompareOp {
+    match op {
+        InferredCompareOp::Eq => InferredCompareOp::Eq,
+        InferredCompareOp::Ne => InferredCompareOp::Ne,
+        InferredCompareOp::Lt => InferredCompareOp::Gt,
+        InferredCompareOp::Le => InferredCompareOp::Ge,
+        InferredCompareOp::Gt => InferredCompareOp::Lt,
+        InferredCompareOp::Ge => InferredCompareOp::Le,
+    }
+}
+
+fn compare_values(op: InferredCompareOp, left: i128, right: i128) -> bool {
+    match op {
+        InferredCompareOp::Eq => left == right,
+        InferredCompareOp::Ne => left != right,
+        InferredCompareOp::Lt => left < right,
+        InferredCompareOp::Le => left <= right,
+        InferredCompareOp::Gt => left > right,
+        InferredCompareOp::Ge => left >= right,
+    }
+}
+
+fn predicate_assignments(
+    predicates: &[InferredPredicate],
+) -> Option<Vec<BTreeMap<usize, SeedValue>>> {
+    let mut variables: BTreeMap<usize, Vec<SeedValue>> = BTreeMap::new();
+    for predicate in predicates {
+        collect_predicate_values(predicate, &mut variables);
+    }
+    let mut assignments = vec![BTreeMap::new()];
+    for (index, values) in variables {
+        let mut next = Vec::new();
+        for assignment in &assignments {
+            for value in &values {
+                let mut copy = assignment.clone();
+                copy.insert(index, value.clone());
+                next.push(copy);
+                if next.len() > 64 {
+                    return None;
+                }
+            }
+        }
+        assignments = next;
+    }
+    Some(assignments)
+}
+
+fn collect_predicate_values(
+    predicate: &InferredPredicate,
+    variables: &mut BTreeMap<usize, Vec<SeedValue>>,
+) {
+    match predicate {
+        InferredPredicate::BoolParam { index } => {
+            let values = variables.entry(*index).or_default();
+            for value in [SeedValue::Bool(false), SeedValue::Bool(true)] {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+        InferredPredicate::Compare { index, value, .. } => {
+            let base = *value as i128;
+            let values = variables.entry(*index).or_default();
+            for candidate in [base - 1, base, base + 1, 0, 1] {
+                let value = SeedValue::Int(candidate);
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+        InferredPredicate::Not { expr } => collect_predicate_values(expr, variables),
+        InferredPredicate::And { left, right } | InferredPredicate::Or { left, right } => {
+            collect_predicate_values(left, variables);
+            collect_predicate_values(right, variables);
+        }
+    }
+}
+
+fn predicate_value(
+    predicate: &InferredPredicate,
+    values: &BTreeMap<usize, SeedValue>,
+) -> Option<bool> {
+    match predicate {
+        InferredPredicate::BoolParam { index } => match values.get(index)? {
+            SeedValue::Bool(value) => Some(*value),
+            SeedValue::Int(_) => None,
+        },
+        InferredPredicate::Compare { index, op, value } => match values.get(index)? {
+            SeedValue::Int(actual) => Some(compare_values(*op, *actual, *value as i128)),
+            SeedValue::Bool(_) => None,
+        },
+        InferredPredicate::Not { expr } => Some(!predicate_value(expr, values)?),
+        InferredPredicate::And { left, right } => {
+            Some(predicate_value(left, values)? && predicate_value(right, values)?)
+        }
+        InferredPredicate::Or { left, right } => {
+            Some(predicate_value(left, values)? || predicate_value(right, values)?)
+        }
+    }
+}
+
+fn predicate_value_from_args(
+    predicate: &InferredPredicate,
+    args: &[HirExpr],
+    const_env: &HashMap<LocalId, bool>,
+    const_ints: &HashMap<LocalId, i128>,
+) -> Option<bool> {
+    match predicate {
+        InferredPredicate::BoolParam { index } => {
+            const_bool_expr(args.get(*index)?, const_env, const_ints)
+        }
+        InferredPredicate::Compare { index, op, value } => {
+            let actual = const_int_expr(args.get(*index)?, const_ints)?;
+            Some(compare_values(*op, actual, *value as i128))
+        }
+        InferredPredicate::Not { expr } => Some(!predicate_value_from_args(
+            expr, args, const_env, const_ints,
+        )?),
+        InferredPredicate::And { left, right } => Some(
+            predicate_value_from_args(left, args, const_env, const_ints)?
+                && predicate_value_from_args(right, args, const_env, const_ints)?,
+        ),
+        InferredPredicate::Or { left, right } => Some(
+            predicate_value_from_args(left, args, const_env, const_ints)?
+                || predicate_value_from_args(right, args, const_env, const_ints)?,
+        ),
     }
 }
 

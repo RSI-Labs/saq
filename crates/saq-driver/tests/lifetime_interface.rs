@@ -587,7 +587,7 @@ export fn main() -> i64 {
         function("flag_branch").conditional_return_from_params,
         vec![saq_semantic::interface::ConditionalReturnSource {
             lifetime: "_".to_string(),
-            condition: 0,
+            predicate: saq_semantic::interface::PredicateSpec::BoolParam { index: 0 },
             when_true: vec![2],
             when_false: vec![1],
         }]
@@ -596,7 +596,7 @@ export fn main() -> i64 {
         function("maybe_left").conditional_return_from_params,
         vec![saq_semantic::interface::ConditionalReturnSource {
             lifetime: "_".to_string(),
-            condition: 0,
+            predicate: saq_semantic::interface::PredicateSpec::BoolParam { index: 0 },
             when_true: vec![2],
             when_false: vec![1],
         }]
@@ -730,7 +730,7 @@ export fn main() -> i64 {
         pick.conditional_return_from_params,
         vec![saq_semantic::interface::ConditionalReturnSource {
             lifetime: "_".to_string(),
-            condition: 0,
+            predicate: saq_semantic::interface::PredicateSpec::BoolParam { index: 0 },
             when_true: vec![1],
             when_false: vec![2],
         }]
@@ -739,7 +739,7 @@ export fn main() -> i64 {
         function("chosen").conditional_return_from_params,
         vec![saq_semantic::interface::ConditionalReturnSource {
             lifetime: "_".to_string(),
-            condition: 0,
+            predicate: saq_semantic::interface::PredicateSpec::BoolParam { index: 0 },
             when_true: vec![2],
             when_false: vec![1],
         }]
@@ -826,6 +826,245 @@ fn use_it(flag: bool) -> i64 {
     assert!(
         result.diagnostics.iter().any(|d| d.code == "B004"),
         "unknown predicate did not fall back to the merged summary: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn compound_and_non_boolean_predicate_return_sources() {
+    let library = r#"module lib.compound;
+export fn pick_and(
+    flag: bool,
+    other: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if flag && other {
+        return first;
+    }
+    return second;
+}
+export fn pick_int(
+    count: i64,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+export fn pick_compound(
+    count: i64,
+    flag: bool,
+    first: &mut i64,
+    second: &mut i64,
+) -> &mut i64 effect pure {
+    if count >= 10 && flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.compound;
+export fn main() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let a = lib.compound.pick_int(1, &mut first, &mut second);
+    *a = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*a);
+    print("\n");
+    let b = lib.compound.pick_and(true, false, &mut first, &mut second);
+    *b = 41;
+    first = 43;
+    print(first);
+    print("\n");
+    print(*b);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+
+    let library_interface = interfaces.get("lib.compound").expect("library interface");
+    let function = |name: &str| {
+        library_interface
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap_or_else(|| panic!("{name} interface"))
+    };
+    assert_eq!(
+        function("pick_and").conditional_return_from_params,
+        vec![saq_semantic::interface::ConditionalReturnSource {
+            lifetime: "_".to_string(),
+            predicate: saq_semantic::interface::PredicateSpec::And {
+                left: Box::new(saq_semantic::interface::PredicateSpec::BoolParam { index: 0 }),
+                right: Box::new(saq_semantic::interface::PredicateSpec::BoolParam { index: 1 }),
+            },
+            when_true: vec![2],
+            when_false: vec![3],
+        }]
+    );
+    assert_eq!(
+        function("pick_int").conditional_return_from_params,
+        vec![saq_semantic::interface::ConditionalReturnSource {
+            lifetime: "_".to_string(),
+            predicate: saq_semantic::interface::PredicateSpec::Compare {
+                index: 0,
+                op: "gt".to_string(),
+                value: 0,
+            },
+            when_true: vec![1],
+            when_false: vec![2],
+        }]
+    );
+    assert_eq!(
+        function("pick_compound").conditional_return_from_params,
+        vec![saq_semantic::interface::ConditionalReturnSource {
+            lifetime: "_".to_string(),
+            predicate: saq_semantic::interface::PredicateSpec::And {
+                left: Box::new(saq_semantic::interface::PredicateSpec::Compare {
+                    index: 0,
+                    op: "ge".to_string(),
+                    value: 10,
+                }),
+                right: Box::new(saq_semantic::interface::PredicateSpec::BoolParam { index: 1 }),
+            },
+            when_true: vec![2],
+            when_false: vec![3],
+        }]
+    );
+
+    let bad_true = r#"module app.bad;
+import lib.compound;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.compound.pick_int(1, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_true),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "compare predicate true branch selected the wrong source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_false = r#"module app.bad;
+import lib.compound;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.compound.pick_int(0, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_false),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "compare predicate false branch selected the wrong source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_compound = r#"module app.bad;
+import lib.compound;
+fn use_it() -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.compound.pick_and(true, false, &mut first, &mut second);
+    *selected = 40;
+    second = 42;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_compound),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "compound predicate selected the wrong source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_unknown = r#"module app.bad;
+import lib.compound;
+fn use_it(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    let selected = lib.compound.pick_int(count, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_unknown),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "non-literal predicate did not fall back to merged sources: {:?}",
         result.diagnostics
     );
 }

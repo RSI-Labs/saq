@@ -39,13 +39,39 @@ pub struct InterfaceDrop {
     pub params: Vec<String>,
 }
 
-/// Branch-specific return sources selected by a boolean runtime parameter.
+/// Branch-specific return sources selected by a runtime predicate.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ConditionalReturnSource {
     pub lifetime: String,
-    pub condition: usize,
+    pub predicate: PredicateSpec,
     pub when_true: Vec<usize>,
     pub when_false: Vec<usize>,
+}
+
+/// Serializable predicate used by conditional return-source metadata. The
+/// leaves refer to parameter indices; `compare` is for integer parameters.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PredicateSpec {
+    BoolParam {
+        index: usize,
+    },
+    Compare {
+        index: usize,
+        op: String,
+        value: i64,
+    },
+    Not {
+        expr: Box<PredicateSpec>,
+    },
+    And {
+        left: Box<PredicateSpec>,
+        right: Box<PredicateSpec>,
+    },
+    Or {
+        left: Box<PredicateSpec>,
+        right: Box<PredicateSpec>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -503,6 +529,72 @@ fn return_from_params(
         .collect()
 }
 
+fn predicate_spec(predicate: &crate::borrow::InferredPredicate) -> PredicateSpec {
+    use crate::borrow::{InferredCompareOp, InferredPredicate};
+    match predicate {
+        InferredPredicate::BoolParam { index } => PredicateSpec::BoolParam { index: *index },
+        InferredPredicate::Compare { index, op, value } => PredicateSpec::Compare {
+            index: *index,
+            op: match op {
+                InferredCompareOp::Eq => "eq",
+                InferredCompareOp::Ne => "ne",
+                InferredCompareOp::Lt => "lt",
+                InferredCompareOp::Le => "le",
+                InferredCompareOp::Gt => "gt",
+                InferredCompareOp::Ge => "ge",
+            }
+            .to_string(),
+            value: *value,
+        },
+        InferredPredicate::Not { expr } => PredicateSpec::Not {
+            expr: Box::new(predicate_spec(expr)),
+        },
+        InferredPredicate::And { left, right } => PredicateSpec::And {
+            left: Box::new(predicate_spec(left)),
+            right: Box::new(predicate_spec(right)),
+        },
+        InferredPredicate::Or { left, right } => PredicateSpec::Or {
+            left: Box::new(predicate_spec(left)),
+            right: Box::new(predicate_spec(right)),
+        },
+    }
+}
+
+fn validate_predicate(
+    predicate: &PredicateSpec,
+    function: &InterfaceFunction,
+    errors: &mut Vec<String>,
+) {
+    match predicate {
+        PredicateSpec::BoolParam { index } => {
+            if *index >= function.params.len() {
+                errors.push(format!(
+                    "function `{}` conditional predicate references missing parameter {index}",
+                    function.name
+                ));
+            } else if function.params[*index] != "bool" {
+                errors.push(format!(
+                    "function `{}` conditional predicate parameter {index} is not bool",
+                    function.name
+                ));
+            }
+        }
+        PredicateSpec::Compare { index, .. } => {
+            if *index >= function.params.len() {
+                errors.push(format!(
+                    "function `{}` conditional predicate references missing parameter {index}",
+                    function.name
+                ));
+            }
+        }
+        PredicateSpec::Not { expr } => validate_predicate(expr, function, errors),
+        PredicateSpec::And { left, right } | PredicateSpec::Or { left, right } => {
+            validate_predicate(left, function, errors);
+            validate_predicate(right, function, errors);
+        }
+    }
+}
+
 fn function_return_from_params(
     program: &HirProgram,
     function: &HirFunction,
@@ -556,7 +648,7 @@ fn function_return_from_params(
                 if !when_true.is_empty() && !when_false.is_empty() {
                     conditionals.push(ConditionalReturnSource {
                         lifetime: lifetime.clone(),
-                        condition: conditional.condition,
+                        predicate: predicate_spec(&conditional.predicate),
                         when_true,
                         when_false,
                     });
@@ -1225,7 +1317,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 14,
+            abi_version: 15,
         }
     }
 
@@ -1294,19 +1386,7 @@ impl ModuleInterface {
                 }
             }
             for conditional in &function.conditional_return_from_params {
-                if conditional.condition >= function.params.len() {
-                    errors.push(format!(
-                        "function `{}` conditional return references missing condition parameter {}",
-                        function.name, conditional.condition
-                    ));
-                    continue;
-                }
-                if function.params[conditional.condition] != "bool" {
-                    errors.push(format!(
-                        "function `{}` conditional return condition {} is not bool",
-                        function.name, conditional.condition
-                    ));
-                }
+                validate_predicate(&conditional.predicate, function, &mut errors);
                 let Some((_, sources)) = function
                     .return_from_params
                     .iter()
