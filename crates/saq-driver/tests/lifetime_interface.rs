@@ -1525,3 +1525,145 @@ fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn symbolic_predicate_reasoning_for_non_constant_arguments() {
+    let library = r#"module lib.symbolic;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.symbolic;
+fn use_flag(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if flag {
+        let selected = lib.symbolic.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    } else {
+        let selected = lib.symbolic.choose(flag, &mut first, &mut second);
+        *selected = 41;
+        first = 43;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_count(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if count > 0 {
+        let selected = lib.symbolic.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    } else {
+        let selected = lib.symbolic.choose_count(count, &mut first, &mut second);
+        *selected = 46;
+        first = 47;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_flag(true));
+    print("\n");
+    print(use_count(1));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad_bool = r#"module app.bad;
+import lib.symbolic;
+fn use_it(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if flag {
+        let selected = lib.symbolic.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_bool),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "symbolic true branch did not restrict the selected source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_count = r#"module app.bad;
+import lib.symbolic;
+fn use_it(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if count > 0 {
+        let selected = lib.symbolic.choose_count(count, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(1); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_count),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "symbolic integer predicate did not restrict the selected source: {:?}",
+        result.diagnostics
+    );
+}

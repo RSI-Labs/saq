@@ -166,7 +166,12 @@ coverage (`cross_module_compound_predicate_return_sources` and
 `compound_and_non_boolean_predicate_return_sources`) checks
 `flag && other`, `count > 0`, and `count >= 10 && flag` predicates, verifies
 literal calls select the correct source, and verifies unknown counts fall back
-to the merged set with `B004` on wrong-source mutation. Nested aggregate coverage
+to the merged set with `B004` on wrong-source mutation. Symbolic call-site
+coverage (`cross_module_symbolic_predicate_reasoning` and
+`symbolic_predicate_reasoning_for_non_constant_arguments`) calls `choose(flag)`
+inside `if flag`/`else` and `choose_count(count)` inside `if count > 0`/`else`,
+allows mutation of the non-selected source, and reports `B004` when mutating the
+symbolically selected source. Nested aggregate coverage
 (`cross_module_nested_aggregate_lifetimes` and
 `nested_elided_lifetime_sources_are_tracked_and_enforced`) hides `&i64` inside
 `Inner`/`Outer` and `Holder<'a>`/`Envelope<'a>`, recursively collects field
@@ -314,10 +319,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 11 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
-| build | 3 unit + 34 integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 12 lifetime-interface cross-module tests + drop-specialization HIR/interface test |
+| build | 3 unit + 35 integration |
 | server | 12 integration |
-| **Total test functions** | 137 Rust test functions (136 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 139 Rust test functions (138 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

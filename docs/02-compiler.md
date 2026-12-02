@@ -101,9 +101,13 @@ union-find-style table with occurs check.
   tree (`bool_param`, integer comparisons, `not`/`and`/`or`); the summary is
   re-run over representative parameter values for each predicate, and an
   interface `conditional_return_from_params` entry records the true/false source
-  sets. Call sites evaluate the predicate against literal/constant arguments and
-  select the matching branch summary; unknown arguments use the merged map. Dynamic indices and assignments through
-  dereferences fall back to conservative root-origin unions.
+  sets. Call sites evaluate the predicate against literal/constant arguments;
+  when an argument is a non-constant local, symbolic path facts from the
+  enclosing `if`/`else` (bool locals and integer comparison facts, including
+  negated else facts) select the matching branch. Unknown arguments use the
+  merged map. Symbolic facts are intersected at control-flow joins and cleared
+  on local assignment. Dynamic indices and assignments through dereferences
+  fall back to conservative root-origin unions.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

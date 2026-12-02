@@ -1278,6 +1278,132 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_symbolic_predicate_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "symbolicpredicate"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.symbolic;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.symbolic;
+fn use_flag(flag: bool) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if flag {
+        let selected = lib.symbolic.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    } else {
+        let selected = lib.symbolic.choose(flag, &mut first, &mut second);
+        *selected = 41;
+        first = 43;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_count(count: i64) -> i64 {
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if count > 0 {
+        let selected = lib.symbolic.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    } else {
+        let selected = lib.symbolic.choose_count(count, &mut first, &mut second);
+        *selected = 46;
+        first = 47;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_flag(true));
+    print("\n");
+    print(use_count(1));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("symbolicpredicate");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n40\n0\n45\n44\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_symbolic.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let choose = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "choose")
+        .expect("choose interface");
+    assert_eq!(
+        choose["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "predicate": {"kind": "bool_param", "index": 0},
+            "when_true": [1],
+            "when_false": [2]
+        }])
+    );
+    let choose_count = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "choose_count")
+        .expect("choose_count interface");
+    assert_eq!(
+        choose_count["conditional_return_from_params"],
+        serde_json::json!([{
+            "lifetime": "_",
+            "predicate": {"kind": "compare", "index": 0, "op": "gt", "value": 0},
+            "when_true": [1],
+            "when_false": [2]
+        }])
+    );
+}
+
+#[test]
 fn cross_module_path_sensitive_return_sources() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

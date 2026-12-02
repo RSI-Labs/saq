@@ -273,11 +273,37 @@ struct Event {
     span: Span,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SymbolicFacts {
+    bools: BTreeMap<LocalId, bool>,
+    ints: BTreeMap<LocalId, Vec<(InferredCompareOp, i128)>>,
+}
+
+impl SymbolicFacts {
+    fn intersect(&mut self, other: &Self) {
+        self.bools
+            .retain(|slot, value| other.bools.get(slot) == Some(value));
+        self.ints.retain(|slot, facts| {
+            let Some(other_facts) = other.ints.get(slot) else {
+                return false;
+            };
+            facts.retain(|fact| other_facts.contains(fact));
+            !facts.is_empty()
+        });
+    }
+
+    fn clear_local(&mut self, slot: LocalId) {
+        self.bools.remove(&slot);
+        self.ints.remove(&slot);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
     moved: BTreeSet<LocalId>,
     uninitialized: BTreeSet<LocalId>,
     refs: HashMap<LocalId, RefSet>,
+    symbolic: SymbolicFacts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +342,7 @@ struct BorrowChecker<'a> {
     moved: BTreeSet<LocalId>,
     uninitialized: BTreeSet<LocalId>,
     refs: HashMap<LocalId, RefSet>,
+    symbolic: SymbolicFacts,
     storage_end: HashMap<LocalId, NodeId>,
     loans: Vec<Loan>,
     events: Vec<Event>,
@@ -347,6 +374,7 @@ impl<'a> BorrowChecker<'a> {
             moved: BTreeSet::new(),
             uninitialized: BTreeSet::new(),
             refs: HashMap::new(),
+            symbolic: SymbolicFacts::default(),
             storage_end: HashMap::new(),
             loans: Vec::new(),
             events: Vec::new(),
@@ -485,6 +513,7 @@ impl<'a> BorrowChecker<'a> {
             moved: self.moved.clone(),
             uninitialized: self.uninitialized.clone(),
             refs: self.refs.clone(),
+            symbolic: self.symbolic.clone(),
         }
     }
 
@@ -492,6 +521,7 @@ impl<'a> BorrowChecker<'a> {
         self.moved = snapshot.moved;
         self.uninitialized = snapshot.uninitialized;
         self.refs = snapshot.refs;
+        self.symbolic = snapshot.symbolic;
     }
 
     fn merge(&mut self, snapshot: &Snapshot) {
@@ -504,6 +534,7 @@ impl<'a> BorrowChecker<'a> {
                 .or_default()
                 .extend(refs.iter().copied());
         }
+        self.symbolic.intersect(&snapshot.symbolic);
     }
 
     /// Merge states of paths that all reach a join point. Moves and reference
@@ -516,16 +547,19 @@ impl<'a> BorrowChecker<'a> {
         let mut moved = first.moved.clone();
         let mut uninitialized = first.uninitialized.clone();
         let mut refs = first.refs.clone();
+        let mut symbolic = first.symbolic.clone();
         for branch in branches.iter().skip(1) {
             moved.extend(branch.moved.iter().copied());
             uninitialized.retain(|slot| branch.uninitialized.contains(slot));
             for (slot, loans) in &branch.refs {
                 refs.entry(*slot).or_default().extend(loans.iter().copied());
             }
+            symbolic.intersect(&branch.symbolic);
         }
         self.moved = moved;
         self.uninitialized = uninitialized;
         self.refs = refs;
+        self.symbolic = symbolic;
     }
 
     fn push_scope(&mut self) {
@@ -690,6 +724,7 @@ impl<'a> BorrowChecker<'a> {
                     .unwrap_or_default();
                 self.declare(*slot, ty, *mutable, init.is_some());
                 self.refs.insert(*slot, refs);
+                self.symbolic.clear_local(*slot);
             }
             HirStmtKind::Expr(expr) => {
                 self.gen_expr(expr, Mode::Read);
@@ -993,6 +1028,7 @@ impl<'a> BorrowChecker<'a> {
                     self.refs.insert(*slot, refs.clone());
                     self.moved.remove(slot);
                     self.uninitialized.remove(slot);
+                    self.symbolic.clear_local(*slot);
                 }
                 RefSet::new()
             }
@@ -1027,6 +1063,7 @@ impl<'a> BorrowChecker<'a> {
                     self.link(end, then_start);
                 }
                 self.current = Some(then_start);
+                self.assume(condition, true);
                 let then_refs = self.gen_block(then_block);
                 let then_end = self.current;
                 let then_state = self.snapshot();
@@ -1041,6 +1078,7 @@ impl<'a> BorrowChecker<'a> {
                     self.link(end, else_start);
                 }
                 self.current = Some(else_start);
+                self.assume(condition, false);
                 let else_refs = if let Some(branch) = else_branch {
                     self.gen_expr(branch, Mode::Move)
                 } else {
@@ -1234,6 +1272,135 @@ impl<'a> BorrowChecker<'a> {
         vec![Place::temp(inner.span.start)]
     }
 
+    fn assume(&mut self, condition: &HirExpr, truth: bool) {
+        match &condition.kind {
+            HirExprKind::Local(slot) => {
+                self.symbolic.bools.insert(*slot, truth);
+            }
+            HirExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => self.assume(expr, !truth),
+            HirExprKind::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            } if truth => {
+                self.assume(lhs, true);
+                self.assume(rhs, true);
+            }
+            HirExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } if !truth => {
+                self.assume(lhs, false);
+                self.assume(rhs, false);
+            }
+            HirExprKind::Binary { .. } => {
+                if let Some((slot, op, value)) = local_compare_fact(condition) {
+                    let fact = if truth { op } else { negate_compare(op) };
+                    let facts = self.symbolic.ints.entry(slot).or_default();
+                    if !facts.contains(&(fact, value)) {
+                        facts.push((fact, value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn symbolic_predicate_value(
+        &self,
+        predicate: &InferredPredicate,
+        args: &[HirExpr],
+    ) -> Option<bool> {
+        match predicate {
+            InferredPredicate::BoolParam { index } => self.symbolic_bool_expr(args.get(*index)?),
+            InferredPredicate::Compare { index, op, value } => {
+                self.symbolic_compare_expr(args.get(*index)?, *op, *value as i128)
+            }
+            InferredPredicate::Not { expr } => Some(!self.symbolic_predicate_value(expr, args)?),
+            InferredPredicate::And { left, right } => Some(
+                self.symbolic_predicate_value(left, args)?
+                    && self.symbolic_predicate_value(right, args)?,
+            ),
+            InferredPredicate::Or { left, right } => Some(
+                self.symbolic_predicate_value(left, args)?
+                    || self.symbolic_predicate_value(right, args)?,
+            ),
+        }
+    }
+
+    fn symbolic_bool_expr(&self, expr: &HirExpr) -> Option<bool> {
+        match &expr.kind {
+            HirExprKind::Bool(value) => Some(*value),
+            HirExprKind::Local(slot) => self.symbolic.bools.get(slot).copied(),
+            HirExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => Some(!self.symbolic_bool_expr(expr)?),
+            HirExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => {
+                    Some(self.symbolic_bool_expr(lhs)? && self.symbolic_bool_expr(rhs)?)
+                }
+                BinaryOp::Or => {
+                    Some(self.symbolic_bool_expr(lhs)? || self.symbolic_bool_expr(rhs)?)
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    let op = match op {
+                        BinaryOp::Eq => InferredCompareOp::Eq,
+                        BinaryOp::Ne => InferredCompareOp::Ne,
+                        BinaryOp::Lt => InferredCompareOp::Lt,
+                        BinaryOp::Le => InferredCompareOp::Le,
+                        BinaryOp::Gt => InferredCompareOp::Gt,
+                        BinaryOp::Ge => InferredCompareOp::Ge,
+                        _ => return None,
+                    };
+                    if let Some(value) = const_int_expr(rhs, &HashMap::new()) {
+                        self.symbolic_compare_expr(lhs, op, value)
+                    } else if let Some(value) = const_int_expr(lhs, &HashMap::new()) {
+                        self.symbolic_compare_expr(rhs, flip_compare(op), value)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => const_bool_expr(expr, &HashMap::new(), &HashMap::new()),
+        }
+    }
+
+    fn symbolic_compare_expr(
+        &self,
+        expr: &HirExpr,
+        op: InferredCompareOp,
+        value: i128,
+    ) -> Option<bool> {
+        if let Some(actual) = const_int_expr(expr, &HashMap::new()) {
+            return Some(compare_values(op, actual, value));
+        }
+        let HirExprKind::Local(slot) = &expr.kind else {
+            return None;
+        };
+        let facts = self.symbolic.ints.get(slot)?;
+        if facts.iter().any(|(fact, v)| *fact == op && *v == value) {
+            return Some(true);
+        }
+        if facts
+            .iter()
+            .any(|(fact, v)| *fact == negate_compare(op) && *v == value)
+        {
+            return Some(false);
+        }
+        None
+    }
+
     fn gen_call(&mut self, target: &CallTarget, args: &[HirExpr], expr: &HirExpr) -> RefSet {
         let mut callee_refs = RefSet::new();
         match target {
@@ -1319,7 +1486,8 @@ impl<'a> BorrowChecker<'a> {
                             args,
                             &HashMap::new(),
                             &HashMap::new(),
-                        )?;
+                        )
+                        .or_else(|| self.symbolic_predicate_value(&conditional.predicate, args))?;
                         let sources = if value {
                             &conditional.when_true
                         } else {
@@ -2753,6 +2921,41 @@ fn flip_compare(op: InferredCompareOp) -> InferredCompareOp {
         InferredCompareOp::Le => InferredCompareOp::Ge,
         InferredCompareOp::Gt => InferredCompareOp::Lt,
         InferredCompareOp::Ge => InferredCompareOp::Le,
+    }
+}
+
+fn negate_compare(op: InferredCompareOp) -> InferredCompareOp {
+    match op {
+        InferredCompareOp::Eq => InferredCompareOp::Ne,
+        InferredCompareOp::Ne => InferredCompareOp::Eq,
+        InferredCompareOp::Lt => InferredCompareOp::Ge,
+        InferredCompareOp::Le => InferredCompareOp::Gt,
+        InferredCompareOp::Gt => InferredCompareOp::Le,
+        InferredCompareOp::Ge => InferredCompareOp::Lt,
+    }
+}
+
+fn local_compare_fact(expr: &HirExpr) -> Option<(LocalId, InferredCompareOp, i128)> {
+    let HirExprKind::Binary { op, lhs, rhs } = &expr.kind else {
+        return None;
+    };
+    let op = match op {
+        BinaryOp::Eq => InferredCompareOp::Eq,
+        BinaryOp::Ne => InferredCompareOp::Ne,
+        BinaryOp::Lt => InferredCompareOp::Lt,
+        BinaryOp::Le => InferredCompareOp::Le,
+        BinaryOp::Gt => InferredCompareOp::Gt,
+        BinaryOp::Ge => InferredCompareOp::Ge,
+        _ => return None,
+    };
+    match (&lhs.kind, &rhs.kind) {
+        (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) => {
+            Some((*slot, op, *value as i128))
+        }
+        (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) => {
+            Some((*slot, flip_compare(op), *value as i128))
+        }
+        _ => None,
     }
 }
 

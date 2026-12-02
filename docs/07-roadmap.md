@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Call-site symbolic reasoning for predicates whose arguments are not
-  compile-time constants.
+- Interprocedural predicate propagation through helper calls and loop-carried
+  symbolic facts beyond branch-local assumptions.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

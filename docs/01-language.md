@@ -242,6 +242,12 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `when_true: [a]` / `when_false: [b]`. Conditions can be compound
   (`flag && other`) or non-boolean (`count >= 10`), and a call with literal
   arguments uses the selected source instead of the merged set.
+
+  Call sites also reason symbolically from the enclosing branch. Inside
+  `if flag`, `pick(flag, a, b)` selects `a`; inside the `else`, it selects `b`.
+  Integer comparisons work the same way: inside `if count > 0`,
+  `pick_count(count, a, b)` selects the true branch source. The caller may then
+  mutate the non-selected argument while the result is live.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }
