@@ -80,7 +80,10 @@ union-find-style table with occurs check.
   summaries and checks explicit, elided and higher-ranked cross-module calls
   against them, reporting `B126` when a return lifetime is not carried by its
   source argument, an elided return has no reference-bearing source, or an HR
-  binder count mismatches.
+  binder count mismatches. Trait and dynamic calls use per-method
+  `method_lifetimes` summaries; trait lifetime parameters are treated as
+  external inputs because `Self` may carry them, and dynamic receivers are
+  normalized to a synthetic reference before checking.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

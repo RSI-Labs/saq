@@ -127,3 +127,82 @@ fn main() -> i64 {
         "missing nested cross-module lifetime diagnostic: {diagnostics:?}"
     );
 }
+
+#[test]
+fn cross_module_trait_method_lifetime_summaries_are_checked() {
+    let units = vec![
+        SourceUnit::new(
+            "lib.saq",
+            r#"module lib.methods;
+export trait Borrowing {
+    fn read(self: &Self) -> &i64;
+}
+export struct Number { value: i64; }
+impl Borrowing for Number {
+    fn read(self: &Number) -> &i64 effect pure { return &self.value; }
+}
+export fn read_number(value: &Number) -> i64 effect pure {
+    return *value.read();
+}
+export fn read_dynamic(value: dyn Borrowing) -> i64 effect pure {
+    return *value.read();
+}
+"#,
+        ),
+        SourceUnit::new(
+            "main.saq",
+            r#"module app.main;
+import lib.methods;
+export fn main() -> i64 {
+    let number = lib.methods.Number { value: 7 };
+    print(lib.methods.read_number(&number));
+    print("\n");
+    let dynamic: dyn lib.methods.Borrowing =
+        cast<dyn lib.methods.Borrowing>(&number);
+    print(lib.methods.read_dynamic(dynamic));
+    print("\n");
+    return 0;
+}
+"#,
+        ),
+    ];
+    let result = compile_units(units, &CompileOptions::default());
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    assert!(check_cross_module_lifetimes(&program, &interfaces).is_empty());
+
+    let library = interfaces
+        .get_mut("lib.methods")
+        .expect("library interface");
+    let trait_index = library
+        .traits
+        .iter()
+        .position(|definition| definition.name == "Borrowing")
+        .expect("Borrowing interface");
+    let method = library.traits[trait_index].method_lifetimes[0].clone();
+    assert_eq!(method.name, "read");
+    assert_eq!(method.return_lifetimes, vec!["_".to_string()]);
+    assert_eq!(method.return_from_params, vec![("_".to_string(), vec![0])]);
+    assert_eq!(method.param_has_reference, vec![true]);
+    assert!(library
+        .check_method_lifetimes_with_types(&program, &method, &[Ty::I64], &Ty::I64)
+        .is_err());
+
+    library.traits[trait_index].method_lifetimes[0]
+        .return_from_params
+        .clear();
+    let diagnostics = check_cross_module_lifetimes(&program, &interfaces);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B126"),
+        "missing trait-method lifetime diagnostic: {diagnostics:?}"
+    );
+}

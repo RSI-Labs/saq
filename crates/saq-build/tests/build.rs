@@ -655,6 +655,113 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_trait_method_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "methodlifetime"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.methods;
+export trait Borrowing {
+    fn read(self: &Self) -> &i64;
+}
+export struct Number { value: i64; }
+impl Borrowing for Number {
+    fn read(self: &Number) -> &i64 effect pure {
+        return &self.value;
+    }
+}
+export fn static_read(value: &Number) -> i64 effect pure {
+    return *value.read();
+}
+export fn dynamic_read(value: dyn Borrowing) -> i64 effect pure {
+    return *value.read();
+}
+export trait Getter<'a> {
+    fn get(self: &Self) -> &'a i64;
+}
+export struct Holder<'a> { value: &'a i64; }
+impl<'a> Getter<'a> for Holder<'a> {
+    fn get(self: &Holder<'a>) -> &'a i64 effect pure {
+        return self.value;
+    }
+}
+export fn explicit_read<'a>(value: &Holder<'a>) -> i64 effect pure {
+    return *value.get();
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.methods;
+export fn main() -> i64 {
+    let number = lib.methods.Number { value: 41 };
+    print(lib.methods.static_read(&number));
+    print("\n");
+    let dynamic: dyn lib.methods.Borrowing =
+        cast<dyn lib.methods.Borrowing>(&number);
+    print(lib.methods.dynamic_read(dynamic));
+    print("\n");
+    let value: i64 = 42;
+    let holder = lib.methods.Holder { value: &value };
+    print(lib.methods.explicit_read(&holder));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("methodlifetime");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "41\n41\n42\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_methods.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let borrowing = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Borrowing")
+        .expect("Borrowing interface");
+    assert_eq!(
+        borrowing["method_lifetimes"],
+        serde_json::json!([{
+            "name": "read",
+            "param_lifetimes": [["_"]],
+            "return_lifetimes": ["_"],
+            "return_from_params": [["_", [0]]],
+            "param_has_reference": [true]
+        }])
+    );
+
+    let getter = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Getter")
+        .expect("Getter interface");
+    assert_eq!(
+        getter["method_lifetimes"],
+        serde_json::json!([{
+            "name": "get",
+            "trait_lifetimes": ["'a"],
+            "param_lifetimes": [["_"]],
+            "return_lifetimes": ["'a"],
+            "return_from_params": [["'a", []]],
+            "param_has_reference": [true]
+        }])
+    );
+}
+
+#[test]
 fn cross_module_nested_aggregate_lifetimes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -809,7 +916,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(9)
+        Some(10)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -886,7 +993,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(9)
+        Some(10)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1234,7 +1341,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(9)
+        Some(10)
     );
 }
 

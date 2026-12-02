@@ -184,6 +184,11 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   Lifetime metadata follows references through nested struct/enum fields, so
   elided lifetimes in aggregate returns (`fn wrap(&i64) -> Outer`) remain
   visible to cross-module validation.
+
+  Trait methods expose the same lifetime metadata (`method_lifetimes`), so
+  static and `dyn` dispatch across modules validate elided and explicit return
+  flows; trait lifetime parameters such as `trait Getter<'a> { fn get(&self) ->
+  &'a i64; }` are treated as inputs carried by `Self`.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

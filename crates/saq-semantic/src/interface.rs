@@ -128,6 +128,30 @@ pub struct InterfaceTrait {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associated_type_consts: Vec<(String, Vec<String>)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_lifetimes: Vec<InterfaceMethodLifetime>,
+}
+
+/// Stable lifetime summary for a trait method. Trait lifetime parameters are
+/// treated as external inputs: `Self` may carry them even when no parameter
+/// mentions them explicitly.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceMethodLifetime {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetime_bounds: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_lifetimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_lifetimes: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_lifetimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_from_params: Vec<(String, Vec<usize>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub higher_ranked_params: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_has_reference: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -444,30 +468,258 @@ fn lifetime_outlives(bounds: &[(String, String)], from: &str, to: &str) -> bool 
     false
 }
 
+fn return_from_params(
+    return_lifetimes: &[String],
+    param_lifetimes: &[Vec<String>],
+    bounds: &[(String, String)],
+) -> Vec<(String, Vec<usize>)> {
+    return_lifetimes
+        .iter()
+        .map(|lifetime| {
+            let sources = param_lifetimes
+                .iter()
+                .enumerate()
+                .filter(|(_, lifetimes)| {
+                    lifetimes.contains(lifetime)
+                        || lifetimes
+                            .iter()
+                            .any(|actual| lifetime_outlives(bounds, actual, lifetime))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            (lifetime.clone(), sources)
+        })
+        .collect()
+}
+
 fn function_return_from_params(
     program: &HirProgram,
     function: &HirFunction,
     param_lifetimes: &[Vec<String>],
 ) -> Vec<(String, Vec<usize>)> {
     let bounds = lifetime_bounds(&function.generics);
-    ty_lifetimes(program, &function.ret)
+    let return_lifetimes = ty_lifetimes(program, &function.ret)
         .into_iter()
         .filter(|lifetime| lifetime != "'static")
-        .map(|lifetime| {
-            let sources = param_lifetimes
-                .iter()
-                .enumerate()
-                .filter(|(_, lifetimes)| {
-                    lifetimes.contains(&lifetime)
-                        || lifetimes
-                            .iter()
-                            .any(|actual| lifetime_outlives(&bounds, actual, &lifetime))
+        .collect::<Vec<_>>();
+    return_from_params(&return_lifetimes, param_lifetimes, &bounds)
+}
+
+fn method_lifetime_summary(
+    program: &HirProgram,
+    trait_def: &HirTrait,
+    method: &HirTraitMethod,
+) -> InterfaceMethodLifetime {
+    let bounds = lifetime_bounds(&trait_def.generics);
+    let param_lifetimes = method
+        .params
+        .iter()
+        .map(|ty| ty_lifetimes(program, ty))
+        .collect::<Vec<_>>();
+    let return_lifetimes = ty_lifetimes(program, &method.ret)
+        .into_iter()
+        .filter(|lifetime| lifetime != "'static")
+        .collect::<Vec<_>>();
+    InterfaceMethodLifetime {
+        name: method.name.clone(),
+        lifetime_bounds: bounds.clone(),
+        trait_lifetimes: trait_def
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+            .map(|generic| format!("'{}", generic.name))
+            .collect(),
+        return_from_params: return_from_params(&return_lifetimes, &param_lifetimes, &bounds),
+        param_lifetimes,
+        return_lifetimes,
+        higher_ranked_params: method
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, ty)| match ty {
+                Ty::Fn { binders, .. } if !binders.is_empty() => Some((index, binders.len())),
+                _ => None,
+            })
+            .collect(),
+        param_has_reference: method
+            .params
+            .iter()
+            .map(|ty| !ty_lifetimes(program, ty).is_empty())
+            .collect(),
+    }
+}
+
+struct LifetimeSummary<'a> {
+    lifetime_bounds: &'a [(String, String)],
+    external_lifetimes: &'a [String],
+    return_lifetimes: &'a [String],
+    return_from_params: &'a [(String, Vec<usize>)],
+    higher_ranked_params: &'a [(usize, usize)],
+    param_has_reference: &'a [bool],
+}
+
+fn check_lifetime_summary_with_types(
+    program: &HirProgram,
+    summary: &LifetimeSummary<'_>,
+    argument_types: &[Ty],
+    result_type: &Ty,
+) -> Result<(), String> {
+    let result_lifetimes = ty_lifetimes(program, result_type);
+    for lifetime in summary.return_lifetimes {
+        let external = summary
+            .external_lifetimes
+            .iter()
+            .any(|value| value == lifetime);
+        let Some((_, sources)) = summary
+            .return_from_params
+            .iter()
+            .find(|(formal, _)| formal == lifetime)
+        else {
+            if external {
+                continue;
+            }
+            return Err(format!(
+                "callee return lifetime `{lifetime}` has no source entry"
+            ));
+        };
+        if sources.is_empty() {
+            if external {
+                continue;
+            }
+            return Err(format!(
+                "callee return lifetime `{lifetime}` is not tied to a parameter"
+            ));
+        }
+        for source in sources {
+            let Some(argument) = argument_types.get(*source) else {
+                return Err(format!(
+                    "callee return lifetime `{lifetime}` refers to missing argument {source}"
+                ));
+            };
+            let actual = ty_lifetimes(program, argument);
+            let formal_has_reference = summary
+                .param_has_reference
+                .get(*source)
+                .copied()
+                .unwrap_or(false);
+            if actual.is_empty() {
+                if formal_has_reference || ty_contains_reference(argument) {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
+                    ));
+                }
+                continue;
+            }
+            if actual.iter().any(|value| value == "_") {
+                if !formal_has_reference && !ty_contains_reference(argument) {
+                    return Err(format!(
+                        "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
+                    ));
+                }
+                continue;
+            }
+            if !actual.iter().any(|value| {
+                value == lifetime
+                    || value == "'static"
+                    || value == "_"
+                    || lifetime_outlives(summary.lifetime_bounds, value, lifetime)
+            }) {
+                return Err(format!(
+                    "callee return lifetime `{lifetime}` is not carried by argument {source}"
+                ));
+            }
+        }
+        if !external
+            && !result_lifetimes.is_empty()
+            && !result_lifetimes.iter().any(|value| {
+                value == lifetime
+                    || value == "_"
+                    || value == "'static"
+                    || lifetime_outlives(summary.lifetime_bounds, value, lifetime)
+            })
+        {
+            return Err(format!(
+                "callee result does not expose return lifetime `{lifetime}`"
+            ));
+        }
+    }
+    for (index, expected) in summary.higher_ranked_params {
+        let Some(argument) = argument_types.get(*index) else {
+            return Err(format!(
+                "higher-ranked parameter {index} refers to a missing argument"
+            ));
+        };
+        let actual = match argument {
+            Ty::Fn { binders, .. } => binders.len(),
+            Ty::Closure { .. } => *expected,
+            _ => 0,
+        };
+        if actual != *expected {
+            return Err(format!(
+                "higher-ranked parameter {index} expects {expected} binder(s), found {actual}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_method_lifetime_contract(method: &InterfaceMethodLifetime) -> Vec<String> {
+    let mut errors = Vec::new();
+    let declared = method
+        .trait_lifetimes
+        .iter()
+        .cloned()
+        .chain(std::iter::once("'static".to_string()))
+        .chain(std::iter::once("_".to_string()))
+        .collect::<BTreeSet<_>>();
+    let parameter_lifetimes = method
+        .param_lifetimes
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for lifetime in &method.return_lifetimes {
+        if lifetime == "'static" || method.trait_lifetimes.contains(lifetime) {
+            continue;
+        }
+        if !declared.contains(lifetime) && !parameter_lifetimes.contains(lifetime) {
+            errors.push(format!("returns unbound lifetime `{lifetime}`"));
+            continue;
+        }
+        let Some((_, sources)) = method
+            .return_from_params
+            .iter()
+            .find(|(formal, _)| formal == lifetime)
+        else {
+            errors.push(format!(
+                "has no return-source map for lifetime `{lifetime}`"
+            ));
+            continue;
+        };
+        if sources.is_empty() {
+            errors.push(format!(
+                "return lifetime `{lifetime}` is not tied to a parameter"
+            ));
+        }
+        for source in sources {
+            let okay = method
+                .param_lifetimes
+                .get(*source)
+                .map(|set| {
+                    set.contains(lifetime)
+                        || set.iter().any(|actual| {
+                            lifetime_outlives(&method.lifetime_bounds, actual, lifetime)
+                        })
                 })
-                .map(|(index, _)| index)
-                .collect();
-            (lifetime, sources)
-        })
-        .collect()
+                .unwrap_or(false);
+            if !okay {
+                errors.push(format!(
+                    "return-source {source} does not carry lifetime `{lifetime}`"
+                ));
+            }
+        }
+    }
+    errors
 }
 
 impl ModuleInterface {
@@ -789,6 +1041,11 @@ impl ModuleInterface {
                         )
                     })
                     .collect(),
+                method_lifetimes: trait_def
+                    .methods
+                    .iter()
+                    .map(|method| method_lifetime_summary(program, trait_def, method))
+                    .collect(),
             });
         }
         traits.sort_by(|a, b| a.name.cmp(&b.name));
@@ -894,7 +1151,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 9,
+            abi_version: 10,
         }
     }
 
@@ -963,6 +1220,16 @@ impl ModuleInterface {
                 }
             }
         }
+        for trait_def in &self.traits {
+            for method in &trait_def.method_lifetimes {
+                for error in verify_method_lifetime_contract(method) {
+                    errors.push(format!(
+                        "trait `{}` method `{}` {error}",
+                        trait_def.name, method.name
+                    ));
+                }
+            }
+        }
         errors
     }
 
@@ -975,92 +1242,36 @@ impl ModuleInterface {
         argument_types: &[Ty],
         result_type: &Ty,
     ) -> Result<(), String> {
-        let result_lifetimes = ty_lifetimes(program, result_type);
-        for lifetime in &function.return_lifetimes {
-            let Some((_, sources)) = function
-                .return_from_params
-                .iter()
-                .find(|(formal, _)| formal == lifetime)
-            else {
-                return Err(format!(
-                    "callee return lifetime `{lifetime}` has no source entry"
-                ));
-            };
-            if sources.is_empty() {
-                return Err(format!(
-                    "callee return lifetime `{lifetime}` is not tied to a parameter"
-                ));
-            }
-            for source in sources {
-                let Some(argument) = argument_types.get(*source) else {
-                    return Err(format!(
-                        "callee return lifetime `{lifetime}` refers to missing argument {source}"
-                    ));
-                };
-                let actual = ty_lifetimes(program, argument);
-                let formal_has_reference = function
-                    .param_has_reference
-                    .get(*source)
-                    .copied()
-                    .unwrap_or(false);
-                if actual.is_empty() {
-                    if formal_has_reference || ty_contains_reference(argument) {
-                        return Err(format!(
-                            "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
-                        ));
-                    }
-                    continue;
-                }
-                if actual.iter().any(|value| value == "_") {
-                    if !formal_has_reference && !ty_contains_reference(argument) {
-                        return Err(format!(
-                            "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
-                        ));
-                    }
-                    continue;
-                }
-                if !actual.iter().any(|value| {
-                    value == lifetime
-                        || value == "'static"
-                        || value == "_"
-                        || lifetime_outlives(&function.lifetime_bounds, value, lifetime)
-                }) {
-                    return Err(format!(
-                        "callee return lifetime `{lifetime}` is not carried by argument {source}"
-                    ));
-                }
-            }
-            if !result_lifetimes.is_empty()
-                && !result_lifetimes.iter().any(|value| {
-                    value == lifetime
-                        || value == "_"
-                        || value == "'static"
-                        || lifetime_outlives(&function.lifetime_bounds, value, lifetime)
-                })
-            {
-                return Err(format!(
-                    "callee result does not expose return lifetime `{lifetime}`"
-                ));
-            }
-        }
-        for (index, expected) in &function.higher_ranked_params {
-            let Some(argument) = argument_types.get(*index) else {
-                return Err(format!(
-                    "higher-ranked parameter {index} refers to a missing argument"
-                ));
-            };
-            let actual = match argument {
-                Ty::Fn { binders, .. } => binders.len(),
-                Ty::Closure { .. } => *expected,
-                _ => 0,
-            };
-            if actual != *expected {
-                return Err(format!(
-                    "higher-ranked parameter {index} expects {expected} binder(s), found {actual}"
-                ));
-            }
-        }
-        Ok(())
+        let summary = LifetimeSummary {
+            lifetime_bounds: &function.lifetime_bounds,
+            external_lifetimes: &[],
+            return_lifetimes: &function.return_lifetimes,
+            return_from_params: &function.return_from_params,
+            higher_ranked_params: &function.higher_ranked_params,
+            param_has_reference: &function.param_has_reference,
+        };
+        check_lifetime_summary_with_types(program, &summary, argument_types, result_type)
+    }
+
+    /// Validate a cross-module trait/dynamic method call against the method's
+    /// stable lifetime summary. Trait lifetime parameters are external inputs
+    /// because `Self` may carry them even when no parameter names them.
+    pub fn check_method_lifetimes_with_types(
+        &self,
+        program: &HirProgram,
+        method: &InterfaceMethodLifetime,
+        argument_types: &[Ty],
+        result_type: &Ty,
+    ) -> Result<(), String> {
+        let summary = LifetimeSummary {
+            lifetime_bounds: &method.lifetime_bounds,
+            external_lifetimes: &method.trait_lifetimes,
+            return_lifetimes: &method.return_lifetimes,
+            return_from_params: &method.return_from_params,
+            higher_ranked_params: &method.higher_ranked_params,
+            param_has_reference: &method.param_has_reference,
+        };
+        check_lifetime_summary_with_types(program, &summary, argument_types, result_type)
     }
 
     /// Validate one cross-module call against this callee's stable lifetime
@@ -1221,37 +1432,56 @@ fn walk_lifetime_expr(
 ) {
     match &expr.kind {
         HirExprKind::Call { target, args } => {
-            if let CallTarget::Function { id, .. } = target {
-                if let Some(callee_fn) = program_function(interfaces, id) {
-                    if let Some(interface) = interfaces.get(&callee_fn.0) {
-                        if let Some(signature) = interface
-                            .functions
-                            .iter()
-                            .find(|function| function.name == callee_fn.1)
-                        {
-                            let arguments = args
+            match target {
+                CallTarget::Function { id, .. } => {
+                    if let Some(callee_fn) = program_function(interfaces, id) {
+                        if let Some(interface) = interfaces.get(&callee_fn.0) {
+                            if let Some(signature) = interface
+                                .functions
                                 .iter()
-                                .map(|argument| argument.ty.clone())
-                                .collect::<Vec<_>>();
-                            if let Err(message) = interface.check_call_lifetimes_with_types(
-                                program, signature, &arguments, &expr.ty,
-                            ) {
-                                let mut diagnostic = Diagnostic::error(
-                                    "B126",
-                                    format!(
-                                        "cross-module lifetime contract violation for `{}`: {message}",
-                                        callee_fn.1
-                                    ),
-                                )
-                                .at(expr.span);
-                                if let Some(path) = &caller.path {
-                                    diagnostic = diagnostic.in_file(path.clone());
+                                .find(|function| function.name == callee_fn.1)
+                            {
+                                let arguments = args
+                                    .iter()
+                                    .map(|argument| argument.ty.clone())
+                                    .collect::<Vec<_>>();
+                                if let Err(message) = interface.check_call_lifetimes_with_types(
+                                    program, signature, &arguments, &expr.ty,
+                                ) {
+                                    let mut diagnostic = Diagnostic::error(
+                                        "B126",
+                                        format!(
+                                            "cross-module lifetime contract violation for `{}`: {message}",
+                                            callee_fn.1
+                                        ),
+                                    )
+                                    .at(expr.span);
+                                    if let Some(path) = &caller.path {
+                                        diagnostic = diagnostic.in_file(path.clone());
+                                    }
+                                    diagnostics.push(diagnostic);
                                 }
-                                diagnostics.push(diagnostic);
                             }
                         }
                     }
                 }
+                CallTarget::TraitMethod {
+                    trait_id, method, ..
+                }
+                | CallTarget::Dynamic { trait_id, method } => {
+                    check_trait_method_lifetimes(
+                        program,
+                        interfaces,
+                        caller,
+                        expr,
+                        trait_id,
+                        *method,
+                        args,
+                        matches!(target, CallTarget::Dynamic { .. }),
+                        diagnostics,
+                    );
+                }
+                _ => {}
             }
             for arg in args {
                 walk_lifetime_expr(program, arg, caller, interfaces, diagnostics);
@@ -1333,6 +1563,74 @@ fn walk_lifetime_expr(
         | HirExprKind::Local(_)
         | HirExprKind::Const(_)
         | HirExprKind::FnRef { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_trait_method_lifetimes(
+    program: &HirProgram,
+    interfaces: &BTreeMap<String, ModuleInterface>,
+    caller: &HirFunction,
+    expr: &HirExpr,
+    trait_id: &str,
+    method_index: usize,
+    args: &[HirExpr],
+    dynamic_receiver: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(trait_def) = program.traits.get(trait_id) else {
+        return;
+    };
+    let Some(method) = trait_def.methods.get(method_index) else {
+        return;
+    };
+    let Some(interface) = interfaces.get(&trait_def.module) else {
+        return;
+    };
+    let Some(interface_trait) = interface
+        .traits
+        .iter()
+        .find(|definition| definition.name == trait_def.name)
+    else {
+        return;
+    };
+    let Some(summary) = interface_trait
+        .method_lifetimes
+        .iter()
+        .find(|summary| summary.name == method.name)
+    else {
+        return;
+    };
+    let arguments = args
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            if dynamic_receiver && index == 0 {
+                Ty::Ref {
+                    mutable: false,
+                    lifetime: Lifetime::default(),
+                    inner: Box::new(argument.ty.clone()),
+                }
+            } else {
+                argument.ty.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    if let Err(message) =
+        interface.check_method_lifetimes_with_types(program, summary, &arguments, &expr.ty)
+    {
+        let mut diagnostic = Diagnostic::error(
+            "B126",
+            format!(
+                "cross-module lifetime contract violation for `{}::{}`: {message}",
+                trait_def.name, method.name
+            ),
+        )
+        .at(expr.span);
+        if let Some(path) = &caller.path {
+            diagnostic = diagnostic.in_file(path.clone());
+        }
+        diagnostics.push(diagnostic);
     }
 }
 

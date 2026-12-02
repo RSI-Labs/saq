@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 9
+  "abi_version": 10
 }
 ```
 
@@ -126,9 +126,15 @@ explicit, elided and higher-ranked flows.
 Trait interface entries include associated type names/bounds and a separate
 `associated_type_params` / `associated_type_lifetimes` /
 `associated_type_consts` lists for generic associated types (GATs), for example
-`[["Item", ["T"]]]`, `[["Item", ["'a"]]]`, and `[["Array", ["N"]]]`. Default methods occupy ordinary trait method slots; the
-vtable points at the impl-specialized default body just like an explicit
-method.
+`[["Item", ["T"]]]`, `[["Item", ["'a"]]]`, and `[["Array", ["N"]]]`. Each trait
+also carries `method_lifetimes`, one summary per method with
+`param_lifetimes`, `return_lifetimes`, `return_from_params`,
+`param_has_reference`, `higher_ranked_params` and `trait_lifetimes`. Trait
+lifetime parameters are external inputs: `Self` may carry them even when no
+parameter names them, so a method returning `&'a i64` from `trait Getter<'a>`
+is valid without a parameter source. Default methods occupy ordinary trait
+method slots; the vtable points at the impl-specialized default body just like
+an explicit method.
 
 The dictionary field order is exactly `dictionary_layout`:
 
@@ -162,9 +168,10 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 9` in every interface (drop specialization metadata,
+- `abi_version = 10` in every interface (drop specialization metadata,
   `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
-  lifetime summaries, `param_has_reference`, and lifetime contracts).
+  lifetime summaries, `param_has_reference`, trait-method lifetime summaries,
+  and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.
