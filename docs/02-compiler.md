@@ -153,7 +153,7 @@ lifetime arguments are substituted through `Subst::lifetimes` when resolving
 method signatures, so `T: Borrow<'x>` and `T: for<'a> Borrow<'a>` expose methods
 with the correct lifetime relationships. Interface metadata records normal
 `trait_bounds`, higher-ranked bounds, and trait generic lifetime parameters.
-`Ty::Dyn(Vec<DynTrait>)` stores each trait id with its lifetime arguments.
+`Ty::Dyn(Vec<DynTrait>)` stores each trait id with its lifetime and constructor arguments.
 Vtable layout/slot lookup still uses the trait-id sequence, while dynamic method
 calls substitute the corresponding `DynTrait::lifetimes` into trait method
 signatures before type/NLL checking. Casting `&T` to `dyn Trait<'a>` preserves

@@ -172,8 +172,14 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   trait Mapper<F<_>> { fn map_i64(self: &Self, value: F<i64>) -> F<i64>; }
   impl Mapper<Box> for Identity { ... }
   ```
-  Interface metadata records `constructor_params` on functions and traits;
-  dynamic trait-object HKT projection remains future work.
+  Interface metadata records `constructor_params` on functions and traits.
+  Dynamic trait objects carry constructor arguments too:
+  ```saq
+  let mapper: dyn Mapper<Box> = cast<dyn Mapper<Box>>(&identity);
+  let boxed = mapper.map_i64(Box { value: 7i64 });
+  ```
+  Vtable selection matches `impl Mapper<Box>` and dynamic method signatures
+  substitute `F = Box`.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Dynamic HKT trait-object projections and full cross-crate loan/lifetime
-  propagation for non-explicit, elided and higher-ranked call summaries.
+- Fully inferred/elided cross-crate loan/lifetime propagation for non-explicit
+  and higher-ranked call summaries, plus more complex HKT projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

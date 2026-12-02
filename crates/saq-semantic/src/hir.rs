@@ -105,6 +105,52 @@ impl HirProgram {
         )
     }
 
+    pub fn find_impl_with_args(
+        &self,
+        trait_id: &str,
+        trait_args: &[Ty],
+        self_ty: &Ty,
+    ) -> Option<(&HirImpl, Subst)> {
+        let candidates = self
+            .impls
+            .iter()
+            .filter(|implementation| {
+                implementation.trait_id.as_deref() == Some(trait_id)
+                    && implementation.trait_args.len() == trait_args.len()
+                    && implementation
+                        .trait_args
+                        .iter()
+                        .zip(trait_args)
+                        .all(|(left, right)| left == right)
+            })
+            .filter_map(|implementation| {
+                match_type(&implementation.self_ty, self_ty).map(|subst| (implementation, subst))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut maximal = Vec::new();
+        for (index, (candidate, _)) in candidates.iter().enumerate() {
+            let dominated = candidates
+                .iter()
+                .enumerate()
+                .any(|(other_index, (other, _))| {
+                    other_index != index
+                        && impl_strictly_more_specific(&other.self_ty, &candidate.self_ty)
+                });
+            if !dominated {
+                maximal.push(index);
+            }
+        }
+        if maximal.is_empty() {
+            maximal.extend(0..candidates.len());
+        }
+        maximal.sort_by_key(|index| impl_order_key(candidates[*index].0));
+        let (implementation, subst) = &candidates[maximal[0]];
+        Some((*implementation, subst.clone()))
+    }
+
     pub fn find_inherent_impl(&self, self_ty: &Ty) -> Option<(&HirImpl, Subst)> {
         self.find_best_impl(|implementation| implementation.trait_id.is_none(), self_ty)
     }

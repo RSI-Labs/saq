@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 60 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 61 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 61 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 62 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -126,7 +126,7 @@ baseline and `gc_live() == 0`.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 96 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 97 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -252,10 +252,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (60 programs + @test file, via `saq test`) + errors (96 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (97 cases) + 4 stress/codegen + lifetime HIR/interface + lifetime-interface cross-module test + drop-specialization HIR/interface test |
 | build | 3 unit + 23 integration |
 | server | 12 integration |
-| **Total test functions** | 116 Rust test functions (115 passed, 1 native-conformance runner ignored) + 61 native conformance programs + 96 diagnostic cases + fuzz |
+| **Total test functions** | 116 Rust test functions (115 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 97 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

@@ -1578,7 +1578,65 @@ impl ProgramContext {
                                 generics,
                                 trait_path.span,
                             );
-                            resolved.push((id, lifetimes));
+                            let trait_generics = self
+                                .hir
+                                .traits
+                                .get(&id)
+                                .map(|definition| {
+                                    definition
+                                        .generics
+                                        .iter()
+                                        .filter(|generic| {
+                                            generic.name != "Self"
+                                                && matches!(
+                                                    generic.kind,
+                                                    GenericKind::Type | GenericKind::Constructor(_)
+                                                )
+                                        })
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let mut args = Vec::new();
+                            for (arg, generic) in trait_path.args.iter().zip(trait_generics.iter())
+                            {
+                                match generic.kind {
+                                    GenericKind::Constructor(arity) => {
+                                        match self.resolve_constructor_type(module, arg, generics) {
+                                            Ok(Ty::Ctor { arity: actual, .. })
+                                                if actual == arity =>
+                                            {
+                                                args.push(
+                                                    self.resolve_constructor_type(
+                                                        module, arg, generics,
+                                                    )
+                                                    .unwrap_or(Ty::Error),
+                                                );
+                                            }
+                                            Ok(_) => {
+                                                self.error(
+                                                    "T129",
+                                                    "dyn trait type-constructor argument has the wrong kind",
+                                                    arg.span,
+                                                );
+                                                args.push(Ty::Error);
+                                            }
+                                            Err(diagnostic) => {
+                                                self.diagnostics.push(diagnostic);
+                                                args.push(Ty::Error);
+                                            }
+                                        }
+                                    }
+                                    _ => args.push(self.resolve_type(
+                                        module,
+                                        arg,
+                                        generics,
+                                        self_ty,
+                                        depth + 1,
+                                    )?),
+                                }
+                            }
+                            resolved.push((id, lifetimes, args));
                         }
                         None => {
                             return Err(Diagnostic::error(
@@ -1590,7 +1648,7 @@ impl ProgramContext {
                     }
                 }
                 let mut flattened = Vec::new();
-                for (id, lifetimes) in resolved {
+                for (id, lifetimes, args) in resolved {
                     for closure_id in trait_closure(&self.hir, &id) {
                         if flattened
                             .iter()
@@ -1618,8 +1676,13 @@ impl ProgramContext {
                             self.resolve_bound_lifetimes(&closure_id, &[], generics, Span::empty(0))
                         };
                         flattened.push(crate::ty::DynTrait {
-                            trait_id: closure_id,
+                            trait_id: closure_id.clone(),
                             lifetimes: closure_lifetimes,
+                            args: if closure_id == id {
+                                args.clone()
+                            } else {
+                                Vec::new()
+                            },
                         });
                     }
                 }

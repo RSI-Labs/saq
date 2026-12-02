@@ -3770,6 +3770,20 @@ impl<'a> FunctionChecker<'a> {
                             lifetime.name().map(str::to_string).unwrap_or_default(),
                         );
                     }
+                    for (generic, arg) in trait_def
+                        .generics
+                        .iter()
+                        .filter(|generic| {
+                            generic.name != "Self"
+                                && matches!(
+                                    generic.kind,
+                                    GenericKind::Type | GenericKind::Constructor(_)
+                                )
+                        })
+                        .zip(&dynamic_trait.args)
+                    {
+                        subst.types.insert(generic.name.clone(), arg.clone());
+                    }
                     return self.finish_trait_method_call(
                         &trait_def,
                         method_index,

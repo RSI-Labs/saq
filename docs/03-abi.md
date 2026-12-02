@@ -112,7 +112,8 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 ```
 
 Function and trait interfaces expose `constructor_params` for higher-kinded
-type-constructor parameters (`F<_>`), plus `lifetime_params`, `param_lifetimes`,
+type-constructor parameters (`F<_>`), and `dyn Trait<Ctor>` type strings retain
+constructor arguments, plus `lifetime_params`, `param_lifetimes`,
 `return_lifetimes`, and `return_from_params` (return lifetime -> parameter
 indices). Structs expose `field_lifetimes`; enums expose `variant_lifetimes`.
 These fields form the stable lifetime/outlives ABI used by cross-module

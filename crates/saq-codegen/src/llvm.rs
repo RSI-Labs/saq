@@ -958,14 +958,27 @@ impl<'a> Backend<'a> {
         (symbol, numeric)
     }
 
-    fn ensure_vtable(&mut self, traits: &[String], self_ty: &Ty) -> Result<String, String> {
-        let key = format!("{}|{}", traits.join("+"), self_ty);
+    fn ensure_vtable(
+        &mut self,
+        traits: &[saq_semantic::ty::DynTrait],
+        self_ty: &Ty,
+    ) -> Result<String, String> {
+        let key = format!(
+            "{}|{}",
+            traits
+                .iter()
+                .map(|dynamic_trait| dynamic_trait.display())
+                .collect::<Vec<_>>()
+                .join("+"),
+            self_ty
+        );
         if let Some(symbol) = self.vtable_map.get(&key) {
             return Ok(symbol.clone());
         }
         let symbol = format!("@.saq_vtable_{}", self.vtable_map.len());
         let mut slots = Vec::new();
-        for trait_id in traits {
+        for dynamic_trait in traits {
+            let trait_id = &dynamic_trait.trait_id;
             let trait_def = self
                 .program
                 .traits
@@ -973,7 +986,7 @@ impl<'a> Backend<'a> {
                 .ok_or_else(|| format!("unknown trait `{trait_id}`"))?;
             let (implementation, subst) = self
                 .program
-                .find_impl(trait_id, self_ty)
+                .find_impl_with_args(trait_id, &dynamic_trait.args, self_ty)
                 .ok_or_else(|| format!("no implementation of `{trait_id}` for `{self_ty}`"))?;
             for method in &trait_def.methods {
                 let function_id = implementation
@@ -4936,11 +4949,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 if let Ty::Array(..) = source_inner.as_ref() {
                     return Err("cannot cast an array reference to a trait object".into());
                 }
-                let trait_ids = traits
-                    .iter()
-                    .map(|dynamic_trait| dynamic_trait.trait_id.clone())
-                    .collect::<Vec<_>>();
-                let vtable = self.backend.ensure_vtable(&trait_ids, source_inner)?;
+                let vtable = self.backend.ensure_vtable(traits, source_inner)?;
                 let first = self.temp();
                 let second = self.temp();
                 self.emit(&format!(

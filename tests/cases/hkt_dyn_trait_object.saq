@@ -1,0 +1,18 @@
+// expect: 7
+module test.hkt_dyn;
+trait Mapper<F<_>> {
+    fn map_i64(self: &Self, value: F<i64>) -> F<i64>;
+}
+struct Box<T> { value: T; }
+struct Identity {}
+impl Mapper<Box> for Identity {
+    fn map_i64(self: &Identity, value: Box<i64>) -> Box<i64> effect pure { return value; }
+}
+fn main() -> i64 {
+    let identity = Identity {};
+    let mapper: dyn Mapper<Box> = cast<dyn Mapper<Box>>(&identity);
+    let boxed = mapper.map_i64(Box { value: 7i64 });
+    print(boxed.value);
+    print("\n");
+    return 0;
+}

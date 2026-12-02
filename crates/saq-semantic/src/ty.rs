@@ -123,6 +123,7 @@ impl fmt::Display for Lifetime {
 pub struct DynTrait {
     pub trait_id: String,
     pub lifetimes: Vec<Lifetime>,
+    pub args: Vec<Ty>,
 }
 
 impl DynTrait {
@@ -133,9 +134,11 @@ impl DynTrait {
             .iter()
             .filter_map(|lifetime| lifetime.name().map(|name| format!("'{name}")))
             .collect::<Vec<_>>();
-        if !lifetimes.is_empty() {
+        let mut parameters = lifetimes;
+        parameters.extend(self.args.iter().map(ToString::to_string));
+        if !parameters.is_empty() {
             text.push('<');
-            text.push_str(&lifetimes.join(", "));
+            text.push_str(&parameters.join(", "));
             text.push('>');
         }
         text

@@ -546,6 +546,11 @@ export fn main() -> i64 {
     let mapped = identity.map_i64(lib.hkt.Box { value: 8i64 });
     print(mapped.value);
     print("\n");
+    let dynamic: dyn lib.hkt.Mapper<lib.hkt.Box> =
+        cast<dyn lib.hkt.Mapper<lib.hkt.Box>>(&identity);
+    let dynamic_boxed = dynamic.map_i64(lib.hkt.Box { value: 6i64 });
+    print(dynamic_boxed.value);
+    print("\n");
     return 0;
 }
 "#,
@@ -554,7 +559,7 @@ export fn main() -> i64 {
     let executable = root.join("hktproj");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "9\n8\n");
+    assert_eq!(run(&executable), "9\n8\n6\n");
 
     let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_hkt.json")).unwrap();
     let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
