@@ -37,7 +37,7 @@ input/output boundary and can be cached independently.
 | Hybrid generics + const generics | in-module monomorphization; cross-module type-erased dictionary ABI |
 | Effect set propagation and policy | `effects.rs` fixed point |
 | Ownership, move, borrow, references | `borrow.rs`, references are pointers but checked |
-| Deterministic drop glue | strings/closures/tasks/structs/enums/arrays, idempotent move-zeroing |
+| Deterministic drop glue | strings/closures/tasks/structs/enums/arrays, module-qualified specializations, generic dictionary dispatch, idempotent move-zeroing |
 | Contracts (`requires`, `ensures`, `old`, `result`, invariant) | checker + LLVM runtime checks |
 | Async/await as opaque handle | heap-frame poll state machine + cooperative Task runtime |
 | Exhaustive matching with bindings/guards | checker coverage + codegen |
@@ -97,7 +97,10 @@ input/output boundary and can be cached independently.
    demote failed sources with exponential cooldown. Public hosted deployment and
    global key distribution remain operational work.
 5. **Deterministic drops plus opt-in smart pointers.** Strings, closures,
-   tasks, aggregates and `Rc<T>` have deterministic drop glue. `Rc<T>` uses a
+   tasks, aggregates and `Rc<T>` have deterministic drop glue. Every concrete
+   named type gets a module-qualified `saq_drop_<hash>` specialization recorded
+   in its interface; generic calls pass per-argument drop pointers through the
+   dictionary. `Rc<T>` uses a
    reference-counted header; `Gc<T>` uses stable handles plus a semispace
    moving/compacting collector with precise compiler-generated roots for stack
    locals, aggregate fields and async-frame offsets. `gc_collect_concurrent`

@@ -33,7 +33,10 @@ machines, LLVM IR) never cross it.
   "enums": [],
   "traits": [],
   "consts": [],
-  "abi_version": 1
+  "drops": [
+    { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
+  ],
+  "abi_version": 2
 }
 ```
 
@@ -48,6 +51,12 @@ every dependent module.
 - Extern/`extern "C"` functions: the raw C symbol (`labs`, `puts`, ...).
 - Async: the callable symbol is the wrapper returning an opaque `ptr` Task;
   `.poll` and the heap frame remain module-private.
+- Drop specializations: `saq_drop_<hash of canonical lifetime-erased type>`.
+  They are emitted with `linkonce_odr`, so same-named types from different
+  modules cannot share a body accidentally. Generic definitions expose
+  `drops[].generic`/`params` metadata (type and const parameters); concrete
+  instantiations derive the same symbol deterministically in the consuming
+  module.
 - Type-erased generic entry points: `saq_erased_<hash of function id>`. The
   entry has the stable C signature `void(ptr dictionary, ptr return_slot,
   ptr arg...)`; concrete generic layouts stay in the private dictionary and do
@@ -92,7 +101,7 @@ attributes are parsed and retained; a future ABI pass can enforce layout policy.
   "symbol": "saq_f_...",
   "erased_symbol": "saq_erased_...",
   "erased_compatible": true,
-  "dictionary_layout": ["size:T", "align:T", "method:T:Scale::scale"],
+  "dictionary_layout": ["size:T", "align:T", "drop_arg:0", "method:T:Scale::scale"],
   "params": ["T", "i64"],
   "ret": "i64",
   "generics": ["T"]
@@ -106,6 +115,10 @@ default body just like an explicit method.
 The dictionary field order is exactly `dictionary_layout`:
 
 - `size:T` / `align:T`: the concrete type layout used for copies;
+- `drop_arg:<n>`: the caller-selected drop specialization for the `n`th owned
+  parameter whose type mentions a type parameter (for example `value: Box<T>`);
+  the callee invokes it on the parameter slot at function exit. A null pointer
+  means the concrete type needs no drop;
 - `method:T:Trait::name`: one function pointer per declared trait method.
 
 The callee is `void @erased(ptr dict, ptr ret, ptr arg...)`; every argument is a
@@ -126,7 +139,8 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 1` in every interface.
+- `abi_version = 2` in every interface (drop specialization metadata and
+  `drop_arg` dictionary entries).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

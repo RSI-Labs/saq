@@ -9,7 +9,7 @@ use crate::subst::substitute_function;
 use saq_ast::UnaryOp;
 use saq_common::{CompileOptions, Diagnostic, Span};
 use saq_semantic::hir::*;
-use saq_semantic::ty::{ArraySize, Subst, Ty};
+use saq_semantic::ty::{ArraySize, Subst, Ty, TypePath};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -62,7 +62,7 @@ struct Backend<'a> {
     pending_erased: Vec<(HirFunction, String)>,
     dictionary_map: HashMap<String, String>,
     closure_drop_map: HashMap<String, String>,
-    smart_drop_map: HashMap<String, String>,
+    drop_symbols: HashMap<String, String>,
     drop_functions: String,
     drop_counter: usize,
     errors: Vec<Diagnostic>,
@@ -95,7 +95,7 @@ impl<'a> Backend<'a> {
             pending_erased: Vec::new(),
             dictionary_map: HashMap::new(),
             closure_drop_map: HashMap::new(),
-            smart_drop_map: HashMap::new(),
+            drop_symbols: HashMap::new(),
             drop_functions: String::new(),
             drop_counter: 0,
             errors: Vec::new(),
@@ -331,6 +331,9 @@ impl<'a> Backend<'a> {
             if let Ok(symbol) = self.ensure_function(&entry, &[], &[]) {
                 self.entry_symbol = Some(symbol);
             }
+        }
+        if let Err(message) = self.emit_exported_drops() {
+            self.error("G012", message, Span::empty(0));
         }
         let mut guard = 0;
         while !self.pending.is_empty() {
@@ -744,27 +747,96 @@ impl<'a> Backend<'a> {
         if !ty_needs_drop(self.program, &substituted, &Subst::default()) {
             return Ok("null".into());
         }
-        let key = substituted.to_string();
-        if let Some(symbol) = self.smart_drop_map.get(&key) {
-            return Ok(symbol.clone());
+        match self.ensure_drop_symbol(&substituted)? {
+            Some(symbol) => Ok(symbol),
+            None => Ok("null".into()),
         }
-        let symbol = format!("saq_smart_drop_{}", self.drop_counter);
+    }
+
+    fn ensure_drop_symbol(&mut self, ty: &Ty) -> Result<Option<String>, String> {
+        let ty = ty.substitute(&Subst::default());
+        if matches!(ty, Ty::Param(_)) || !ty_needs_drop(self.program, &ty, &Subst::default()) {
+            return Ok(None);
+        }
+        let key = canonical_drop_key(&ty);
+        if let Some(symbol) = self.drop_symbols.get(&key) {
+            return Ok(Some(symbol.clone()));
+        }
+        let symbol = type_drop_symbol(&ty);
+        self.drop_symbols.insert(key, symbol.clone());
         self.drop_counter += 1;
         let mut generator = DropGen::new(
             self.program,
-            subst.clone(),
-            format!("smart_drop_{}", self.drop_counter),
+            Subst::default(),
+            format!("drop_{}", self.drop_counter),
         );
-        generator.emit(&substituted, "%value")?;
+        generator.emit_root(&ty, "%value")?;
         let mut out = String::new();
-        let _ = writeln!(out, "define internal void @{symbol}(ptr %value) {{");
-        let _ = writeln!(out, "entry:");
+        let _ = writeln!(
+            out,
+            "define linkonce_odr void @{symbol}(ptr %value) {{\nentry:"
+        );
         out.push_str(&generator.out);
         let _ = writeln!(out, "  ret void");
         let _ = writeln!(out, "}}");
         self.drop_functions.push_str(&out);
-        self.smart_drop_map.insert(key, symbol.clone());
-        Ok(symbol)
+        Ok(Some(symbol))
+    }
+
+    fn emit_exported_drops(&mut self) -> Result<(), String> {
+        let modules = match &self.local_module {
+            Some(module) => vec![module.clone()],
+            None => self.program.modules.iter().cloned().collect(),
+        };
+        for module in modules {
+            let structures = self
+                .program
+                .structs
+                .values()
+                .filter(|structure| structure.module == module)
+                .cloned()
+                .collect::<Vec<_>>();
+            for structure in structures {
+                let params = structure
+                    .generics
+                    .iter()
+                    .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+                    .collect::<Vec<_>>();
+                if params.is_empty() {
+                    let ty = Ty::Struct(TypePath {
+                        module: structure.module.clone(),
+                        name: structure.name.clone(),
+                        lifetimes: Vec::new(),
+                        args: Vec::new(),
+                    });
+                    self.ensure_drop_symbol(&ty)?;
+                }
+            }
+            let enumerations = self
+                .program
+                .enums
+                .values()
+                .filter(|enumeration| enumeration.module == module)
+                .cloned()
+                .collect::<Vec<_>>();
+            for enumeration in enumerations {
+                let params = enumeration
+                    .generics
+                    .iter()
+                    .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+                    .collect::<Vec<_>>();
+                if params.is_empty() {
+                    let ty = Ty::Enum(TypePath {
+                        module: enumeration.module.clone(),
+                        name: enumeration.name.clone(),
+                        lifetimes: Vec::new(),
+                        args: Vec::new(),
+                    });
+                    self.ensure_drop_symbol(&ty)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn ensure_closure_drop(&mut self, captures: &[Ty]) -> Result<String, String> {
@@ -917,6 +989,24 @@ impl<'a> Backend<'a> {
                     let layout = layout::layout(self.program, ty, &Subst::default(), 0)?;
                     field_tys.push("i64");
                     values.push(format!("i64 {}", layout.align));
+                }
+                ErasedDictionaryField::ValueDrop { param } => {
+                    let template = function
+                        .params
+                        .get(param)
+                        .ok_or_else(|| format!("unknown dictionary parameter {param}"))?;
+                    let mut subst = Subst::default();
+                    for (name, ty) in type_params.iter().zip(type_args) {
+                        subst.types.insert(name.clone(), ty.clone());
+                    }
+                    let ty = template.ty.substitute(&subst);
+                    let symbol = self.ensure_drop_symbol(&ty)?;
+                    field_tys.push("ptr");
+                    values.push(
+                        symbol
+                            .map(|symbol| format!("ptr @{symbol}"))
+                            .unwrap_or_else(|| "ptr null".into()),
+                    );
                 }
                 ErasedDictionaryField::Method {
                     type_param,
@@ -1077,36 +1167,16 @@ impl Value {
     }
 }
 
-fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
-    match ty.substitute(subst) {
-        Ty::String | Ty::Task(_) | Ty::Closure { .. } | Ty::Rc(_) | Ty::Gc(_) => true,
-        Ty::Struct(path) => program
-            .structs
-            .get(&format!("{}::{}", path.module, path.name))
-            .map(|structure| {
-                let inner = layout::type_subst(&structure.generics, &path.args);
-                structure.fields.iter().any(|field| {
-                    ty_needs_drop(program, &field.ty.substitute(&inner), &Subst::default())
-                })
-            })
-            .unwrap_or(false),
-        Ty::Enum(path) => program
-            .enums
-            .get(&format!("{}::{}", path.module, path.name))
-            .map(|enumeration| {
-                let inner = layout::type_subst(&enumeration.generics, &path.args);
-                enumeration.variants.iter().any(|variant| {
-                    variant.fields.iter().any(|field| {
-                        ty_needs_drop(program, &field.ty.substitute(&inner), &Subst::default())
-                    })
-                })
-            })
-            .unwrap_or(false),
-        Ty::Array(element, ArraySize::Const(_)) => {
-            ty_needs_drop(program, &element, &Subst::default())
-        }
+fn erased_param_is_opaque_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Struct(_) | Ty::Enum(_) => ty.contains_param(),
         _ => false,
     }
+}
+
+fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
+    type_needs_drop_with_subst(program, ty, subst)
 }
 
 fn gc_root_offsets(
@@ -1244,6 +1314,10 @@ impl<'a> DropGen<'a> {
             label_counter: 0,
             out: String::new(),
         }
+    }
+
+    fn emit_root(&mut self, ty: &Ty, addr: &str) -> Result<(), String> {
+        self.emit(ty, addr)
     }
 
     fn temp(&mut self) -> String {
@@ -1935,6 +2009,7 @@ struct FunctionGen<'a, 'b> {
     await_counter: usize,
     gc_mark: Option<String>,
     gc_rooted_slots: BTreeSet<LocalId>,
+    moved_locals: BTreeSet<LocalId>,
 }
 
 impl<'a, 'b> FunctionGen<'a, 'b> {
@@ -1990,6 +2065,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             await_counter: 0,
             gc_mark: None,
             gc_rooted_slots: BTreeSet::new(),
+            moved_locals: BTreeSet::new(),
         }
     }
 
@@ -2004,7 +2080,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         for field in &fields {
             field_tys.push(match field {
                 ErasedDictionaryField::Size(_) | ErasedDictionaryField::Align(_) => "i64",
-                ErasedDictionaryField::Method { .. } => "ptr",
+                ErasedDictionaryField::ValueDrop { .. } | ErasedDictionaryField::Method { .. } => {
+                    "ptr"
+                }
             });
         }
         let dict_ty = format!("{{ {} }}", field_tys.join(", "));
@@ -2207,7 +2285,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let _ = writeln!(out, "entry:");
         for param in self.function.params.clone() {
             self.local_types.insert(param.slot, param.ty.clone());
-            if matches!(param.ty, Ty::Param(_)) {
+            if erased_param_is_opaque_value(&param.ty) {
                 self.locals.insert(param.slot, format!("%a{}", param.slot));
             } else {
                 let abi_ty = layout::llvm_ty(self.backend.program, &param.ty, &self.subst)?;
@@ -2239,6 +2317,9 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             self.br(&self.exit_label.clone());
         }
         let _ = writeln!(self.body, "{}:", self.exit_label);
+        self.terminated = false;
+        self.drop_erased_params()?;
+        self.drop_all_locals()?;
         let _ = writeln!(self.body, "  ret void");
         out.push_str(&self.entry_allocas);
         out.push_str(&self.body);
@@ -2278,18 +2359,26 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
 
     fn gen_erased_value_addr(&mut self, expr: &HirExpr) -> Result<String, String> {
         match &expr.kind {
-            HirExprKind::Local(slot) => self
-                .locals
-                .get(slot)
-                .cloned()
-                .ok_or_else(|| format!("unknown generic local {slot}")),
+            HirExprKind::Local(slot) => {
+                let address = self
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown generic local {slot}"))?;
+                self.moved_locals.insert(*slot);
+                Ok(address)
+            }
             _ => Err("a generic return value must be a local parameter".into()),
         }
     }
 
     fn erased_size_for_ty(&mut self, ty: &Ty) -> Result<String, String> {
         if let Ty::Param(name) = ty {
-            let index = erased_type_param_index(&self.function, name)
+            let index = erased_dictionary_fields(self.backend.program, &self.function)
+                .iter()
+                .position(
+                    |field| matches!(field, ErasedDictionaryField::Size(param) if param == name),
+                )
                 .ok_or_else(|| format!("unknown erased type parameter `{name}`"))?;
             let info = self
                 .erased
@@ -2298,8 +2387,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             let field = self.temp();
             self.emit(&format!(
                 "{field} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {}",
-                info.dict_ty,
-                index * 2
+                info.dict_ty, index
             ));
             let size = self.temp();
             self.emit(&format!("{size} = load i64, ptr {field}"));
@@ -3299,17 +3387,60 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         ty_needs_drop(self.backend.program, ty, &self.subst)
     }
 
+    fn drop_erased_params(&mut self) -> Result<(), String> {
+        let Some(info) = self.erased.clone() else {
+            return Ok(());
+        };
+        let fields = erased_dictionary_fields(self.backend.program, &self.function);
+        for (index, field) in fields.iter().enumerate() {
+            let ErasedDictionaryField::ValueDrop { param } = field else {
+                continue;
+            };
+            let Some(parameter) = self.function.params.get(*param) else {
+                continue;
+            };
+            let param_slot = parameter.slot;
+            if self.moved_locals.contains(&param_slot) {
+                continue;
+            }
+            let Some(addr) = self.locals.get(&param_slot).cloned() else {
+                continue;
+            };
+            let slot = self.temp();
+            self.emit(&format!(
+                "{slot} = getelementptr inbounds {}, ptr %dict, i32 0, i32 {index}",
+                info.dict_ty
+            ));
+            let function = self.temp();
+            self.emit(&format!("{function} = load ptr, ptr {slot}"));
+            let done = self.new_label("drop.param.done");
+            let call = self.new_label("drop.param");
+            let present = self.temp();
+            self.emit(&format!("{present} = icmp ne ptr {function}, null"));
+            self.cond_br(&present, &call, &done);
+            self.label(&call);
+            self.emit(&format!("call void {function}(ptr {addr})"));
+            self.br(&done);
+            self.label(&done);
+            self.moved_locals.insert(param_slot);
+        }
+        Ok(())
+    }
+
     fn drop_value(&mut self, ty: &Ty, addr: &str) -> Result<(), String> {
         if !self.needs_drop(ty) {
             return Ok(());
         }
-        let prefix = self.label_name("drop");
-        let mut generator = DropGen::new(self.backend.program, self.subst.clone(), prefix);
-        generator.emit(ty, addr)?;
-        self.body.push_str(&generator.out);
+        if ty.contains_param() {
+            // Generic parameters and aggregates containing them are dropped
+            // through the erased function's dictionary ValueDrop entries.
+            return Ok(());
+        }
+        if let Some(symbol) = self.backend.ensure_drop_symbol(ty)? {
+            self.emit(&format!("call void @{symbol}(ptr {addr})"));
+        }
         Ok(())
     }
-
     fn drop_all_locals(&mut self) -> Result<(), String> {
         let captures = self
             .function
@@ -3324,7 +3455,10 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             .collect::<Vec<_>>();
         locals.sort_by_key(|(slot, _)| std::cmp::Reverse(*slot));
         for (slot, ty) in locals {
-            if captures.contains(&slot) || !self.needs_drop(&ty) {
+            if captures.contains(&slot)
+                || self.moved_locals.contains(&slot)
+                || !self.needs_drop(&ty)
+            {
                 continue;
             }
             let Some(addr) = self.locals.get(&slot).cloned() else {

@@ -363,6 +363,219 @@ export async fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_drop_specialization_metadata_and_leak_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "dropspecialization"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/shapes.saq"),
+        r#"module lib.shapes;
+export struct Holder { text: string; }
+export enum Maybe { None; Some(string); }
+export struct Box<T> { value: T; }
+export fn make_holder() -> Holder effect [alloc] {
+    return Holder { text: "holder" };
+}
+export fn consume_holder(value: Holder) -> i64 effect pure {
+    return 0;
+}
+export fn consume<T>(value: T) -> i64 effect pure {
+    return 0;
+}
+export fn consume_box<T>(value: Box<T>) -> i64 effect pure {
+    return 0;
+}
+export fn identity<T>(value: T) -> T effect pure {
+    return value;
+}
+export fn consume_pair<T, E>(first: T, second: E) -> i64 effect pure {
+    return 0;
+}
+export fn consume_local<T>(marker: T) -> i64 effect pure {
+    let text = "local";
+    return 0;
+}
+export fn consume_holder_with<T>(value: Holder, marker: T) -> i64 effect pure {
+    return 0;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.shapes;
+export fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        print(lib.shapes.consume_holder(lib.shapes.make_holder()));
+        print("\n");
+    }
+    print(alloc_balance() - baseline);
+    print("\n");
+
+    let erased_baseline = alloc_balance();
+    {
+        print(lib.shapes.consume<string>("erased"));
+        print("\n");
+        print(lib.shapes.consume_box<string>(lib.shapes.Box<string> { value: "boxed" }));
+        print("\n");
+        print(lib.shapes.consume<string>(lib.shapes.identity<string>("identity")));
+        print("\n");
+        print(lib.shapes.consume_pair<string, string>("left", "right"));
+        print("\n");
+        print(lib.shapes.consume_local<i64>(7));
+        print("\n");
+        print(lib.shapes.consume_holder_with<i64>(
+            lib.shapes.Holder { text: "holder-argument" },
+            7,
+        ));
+        print("\n");
+    }
+    print(alloc_balance() - erased_baseline);
+    print("\n");
+
+    let rc_baseline = alloc_balance();
+    {
+        let handle: Rc<lib.shapes.Holder> = rc_new(lib.shapes.make_holder());
+        print(rc_count(&handle));
+        print("\n");
+    }
+    print(alloc_balance() - rc_baseline);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("dropspecialization");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "0\n0\n0\n0\n0\n0\n0\n0\n0\n1\n0\n");
+
+    let lib_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "lib.shapes")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        lib_ir.contains("define linkonce_odr void @saq_drop_"),
+        "missing specialized drop definitions:\n{lib_ir}"
+    );
+    assert!(
+        lib_ir.contains("define void @saq_erased_"),
+        "missing erased generic definitions:\n{lib_ir}"
+    );
+    assert!(
+        lib_ir.contains("call void %"),
+        "erased generic parameters were not dropped through the dictionary:\n{lib_ir}"
+    );
+
+    let main_ir = std::fs::read_to_string(
+        result
+            .modules
+            .iter()
+            .find(|module| module.module == "app.main")
+            .map(|module| {
+                root.join(".saq")
+                    .join("cache")
+                    .join("modules")
+                    .join(&module.action_key)
+                    .join("module.ll")
+            })
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    assert!(
+        main_ir.contains("@.saq_dict_") && main_ir.contains("call void @saq_erased_"),
+        "cross-module generic drop dispatch did not use the dictionary ABI:\n{main_ir}"
+    );
+    assert!(
+        lib_ir.contains("call void @saq_drop_"),
+        "cross-module named-type drop did not call the specialized symbol:\n{lib_ir}"
+    );
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_shapes.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let drops = interface
+        .get("drops")
+        .and_then(|drops| drops.as_array())
+        .expect("drop metadata");
+    let holder = drops
+        .iter()
+        .find(|drop| drop.get("ty").and_then(|ty| ty.as_str()) == Some("Holder"))
+        .expect("Holder drop metadata");
+    assert_eq!(
+        holder.get("generic").and_then(|value| value.as_bool()),
+        Some(false)
+    );
+    let holder_symbol = holder
+        .get("symbol")
+        .and_then(|symbol| symbol.as_str())
+        .expect("Holder drop symbol");
+    assert!(lib_ir.contains(&format!("define linkonce_odr void @{holder_symbol}")));
+    let maybe = drops
+        .iter()
+        .find(|drop| drop.get("ty").and_then(|ty| ty.as_str()) == Some("Maybe"))
+        .expect("Maybe drop metadata");
+    assert!(maybe
+        .get("symbol")
+        .and_then(|value| value.as_str())
+        .is_some());
+    let generic = drops
+        .iter()
+        .find(|drop| drop.get("ty").and_then(|ty| ty.as_str()) == Some("Box<T>"))
+        .expect("Box drop metadata");
+    assert_eq!(
+        generic.get("generic").and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    assert!(generic.get("symbol").is_none());
+    assert_eq!(
+        generic
+            .get("params")
+            .and_then(|params| params.as_array())
+            .map(|params| params.len()),
+        Some(1)
+    );
+
+    let consume = interface
+        .get("functions")
+        .and_then(|functions| functions.as_array())
+        .and_then(|functions| {
+            functions.iter().find(|function| {
+                function.get("name").and_then(|name| name.as_str()) == Some("consume_box")
+            })
+        })
+        .expect("consume_box interface");
+    assert!(
+        consume
+            .get("dictionary_layout")
+            .and_then(|layout| layout.as_array())
+            .map(|layout| layout
+                .iter()
+                .any(|entry| entry.as_str() == Some("drop_arg:0")))
+            .unwrap_or(false),
+        "consume_box dictionary does not expose a specialized drop argument: {consume:?}"
+    );
+}
+
+#[test]
 fn cross_module_generic_dictionary_abi_links_and_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

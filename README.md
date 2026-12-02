@@ -22,7 +22,7 @@ cargo build --workspace
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、supertrait upcasting、concrete-over-blanket specialization、trait bounds、supertrait 继承、associated types/associated-type bounds、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
-| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate root maps、concurrent collect）、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate root maps、concurrent collect）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
@@ -99,7 +99,7 @@ local = { path = "../local", version = "0.1.0" }
 - 本地全局 cache 默认在 `~/.saq/cache`（`SAQ_CACHE_DIR` 可覆盖）。每个 action 有 `module.o`、`module.ll`、`metadata.json`，object 同时进入 CAS；
 - 文件锁防止多个 Agent/进程重复编译同一 action；同进程/跨进程 double-check cache；
 - 只改动 main 时，未变模块 object 直接复用；
-- 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、ABI version；
+- 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
 - registry 依赖按 semver 选择最高兼容版本，解析结果写入 `saq.lock`，包含版本、BLAKE3 checksum、签名和依赖闭包；后续构建优先复用 lockfile 与 bundle cache；
@@ -184,7 +184,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 - 53 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 87 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
-- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror discovery/health failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
+- 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、跨模块 drop specialization/generic drop dictionary、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror discovery/health failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
 - 全局 server：注册、artifact、依赖引用、删除客户端→trash→restore、pin/unpin、cache limit GC、16 并发 action claim 去重、lease、dashboard/metrics/config。
 
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 104 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 106 passed, 1 ignored
 ./target/debug/saq test .                    # 53 passed
 ```
 
@@ -233,7 +233,7 @@ draft/                  原始设计稿
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承、generic bound 上的 `T.Item` projection、concrete-over-blanket specialization，以及 supertrait trait-object upcasting；通用 specialization coherence 和更复杂的 projection 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 TLS mirror 运维仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。
-- `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用稳定 handle indirection + semispace moving/compacting collector。同步函数与 async frame 中的直接/聚合 `Gc<T>` 字段由编译器生成精确 root maps；task destroy 会注销 frame roots。`gc_collect_concurrent()` 在线程中执行并受 mutex/root-map 同步保护；`alloc/free` 仍是显式 raw 内存 API。
+- `string`、closure env、Task handle、`Rc<T>`、`Gc<T>` 和 struct/enum/array 聚合值支持 drop/root handling；`Rc<T>` 使用引用计数，`Gc<T>` 使用稳定 handle indirection + semispace moving/compacting collector。同步函数与 async frame 中的直接/聚合 `Gc<T>` 字段由编译器生成精确 root maps；task destroy 会注销 frame roots。`gc_collect_concurrent()` 在线程中执行并受 mutex/root-map 同步保护。drop glue 对每个具体类型生成 module-qualified `saq_drop_<hash>` specialization（lifetime-erased、`linkonce_odr`），generic 跨模块调用通过 dictionary 的 `drop_arg:<index>` 分派；`alloc/free` 仍是显式 raw 内存 API。
 
 详细路线见 [`docs/07-roadmap.md`](docs/07-roadmap.md)。
 

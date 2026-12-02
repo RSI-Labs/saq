@@ -66,7 +66,7 @@ policy, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
-- Cross-module drop specialization, scalable parallel GC, dynamic root maps for erased generic layouts, and concurrent mutator stress tooling.
+- Scalable parallel GC, dynamic root maps for erased generic layouts, and concurrent mutator stress tooling.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - General specialization coherence/negative reasoning, non-contiguous trait-set

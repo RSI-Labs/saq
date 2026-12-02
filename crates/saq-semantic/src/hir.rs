@@ -944,11 +944,172 @@ pub fn erased_symbol(id: &str) -> String {
     )
 }
 
+/// Deterministic, link-once drop specialization symbol for a fully concrete
+/// type (including generic instantiations such as `lib.box::Box<i64>`).
+pub fn type_drop_symbol(ty: &Ty) -> String {
+    format!(
+        "saq_drop_{}",
+        &saq_common::hash_bytes(canonical_drop_key(ty).as_bytes())[..16]
+    )
+}
+
+/// Drop specializations are lifetime-erased: relocation/drop behavior never
+/// depends on region names, so two references that differ only in lifetimes
+/// share one specialization.
+pub fn canonical_drop_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Struct(path) => format!(
+            "struct:{}.{}{}",
+            path.module,
+            path.name,
+            canonical_args(&path.args)
+        ),
+        Ty::Enum(path) => format!(
+            "enum:{}.{}{}",
+            path.module,
+            path.name,
+            canonical_args(&path.args)
+        ),
+        Ty::Array(element, size) => format!(
+            "[{};{}]",
+            canonical_drop_key(element),
+            match size {
+                ArraySize::Const(value) => value.to_string(),
+                ArraySize::Param(name) => format!("param:{name}"),
+            }
+        ),
+        Ty::Slice(element) => format!("[]{}", canonical_drop_key(element)),
+        Ty::Ref { mutable, inner, .. } => format!(
+            "&{}{}",
+            if *mutable { "mut " } else { "" },
+            canonical_drop_key(inner)
+        ),
+        Ty::Ptr(inner) => format!("*{}", canonical_drop_key(inner)),
+        Ty::Rc(inner) => format!("Rc<{}>", canonical_drop_key(inner)),
+        Ty::Gc(inner) => format!("Gc<{}>", canonical_drop_key(inner)),
+        Ty::Task(inner) => format!("Task<{}>", canonical_drop_key(inner)),
+        Ty::Range(inner) => format!("Range<{}>", canonical_drop_key(inner)),
+        Ty::Fn { params, ret, .. } => format!(
+            "fn({})->{}",
+            params
+                .iter()
+                .map(canonical_drop_key)
+                .collect::<Vec<_>>()
+                .join(","),
+            canonical_drop_key(ret)
+        ),
+        Ty::Closure { params, ret } => format!(
+            "closure({})->{}",
+            params
+                .iter()
+                .map(canonical_drop_key)
+                .collect::<Vec<_>>()
+                .join(","),
+            canonical_drop_key(ret)
+        ),
+        Ty::Dyn(traits) => format!(
+            "dyn {}",
+            traits
+                .iter()
+                .map(|trait_ref| trait_ref.trait_id.clone())
+                .collect::<Vec<_>>()
+                .join("+")
+        ),
+        Ty::Param(name) => format!("param:{name}"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn canonical_args(args: &[Ty]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            args.iter()
+                .map(canonical_drop_key)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+pub fn type_needs_drop(program: &HirProgram, ty: &Ty) -> bool {
+    type_needs_drop_with_subst(program, ty, &Subst::default())
+}
+
+pub fn type_needs_drop_with_subst(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
+    type_needs_drop_inner(program, ty, subst, 0)
+}
+
+fn type_needs_drop_inner(program: &HirProgram, ty: &Ty, subst: &Subst, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match ty.substitute(subst) {
+        Ty::String | Ty::Task(_) | Ty::Closure { .. } | Ty::Rc(_) | Ty::Gc(_) => true,
+        Ty::Param(_) => true,
+        Ty::Struct(path) => program
+            .structs
+            .get(&format!("{}::{}", path.module, path.name))
+            .map(|structure| {
+                let inner = struct_type_subst(&structure.generics, &path.args);
+                structure.fields.iter().any(|field| {
+                    type_needs_drop_inner(
+                        program,
+                        &field.ty.substitute(&inner),
+                        &Subst::default(),
+                        depth + 1,
+                    )
+                })
+            })
+            .unwrap_or(false),
+        Ty::Enum(path) => program
+            .enums
+            .get(&format!("{}::{}", path.module, path.name))
+            .map(|enumeration| {
+                let inner = struct_type_subst(&enumeration.generics, &path.args);
+                enumeration.variants.iter().any(|variant| {
+                    variant.fields.iter().any(|field| {
+                        type_needs_drop_inner(
+                            program,
+                            &field.ty.substitute(&inner),
+                            &Subst::default(),
+                            depth + 1,
+                        )
+                    })
+                })
+            })
+            .unwrap_or(false),
+        Ty::Array(element, _) => {
+            type_needs_drop_inner(program, &element, &Subst::default(), depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn struct_type_subst(generics: &[GenericInfo], args: &[Ty]) -> Subst {
+    let mut subst = Subst::default();
+    for (generic, arg) in generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+        .zip(args)
+    {
+        subst.types.insert(generic.name.clone(), arg.clone());
+    }
+    subst
+}
+
 /// One field of the runtime dictionary passed to an erased generic function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ErasedDictionaryField {
     Size(String),
     Align(String),
+    /// Drop function pointer for one owned function parameter whose type
+    /// mentions a type parameter (for example `value: Box<T>`).
+    ValueDrop {
+        param: usize,
+    },
     Method {
         type_param: String,
         trait_id: TraitId,
@@ -983,6 +1144,11 @@ pub fn erased_dictionary_fields(
                     });
                 }
             }
+        }
+    }
+    for (index, param) in function.params.iter().enumerate() {
+        if param.ty.contains_param() && type_needs_drop(program, &param.ty) {
+            fields.push(ErasedDictionaryField::ValueDrop { param: index });
         }
     }
     fields
@@ -1049,7 +1215,9 @@ pub fn erased_compatible(program: &HirProgram, function: &HirFunction) -> bool {
         return false;
     }
     for param in &function.params {
-        if ty_has_associated_projection(&param.ty) || !erased_abi_type_ok(&param.ty, &type_params) {
+        if ty_has_associated_projection(&param.ty)
+            || !erased_param_abi_type_ok(&param.ty, &type_params)
+        {
             return false;
         }
     }
@@ -1085,6 +1253,15 @@ fn ty_has_associated_projection(ty: &Ty) -> bool {
             params.iter().any(ty_has_associated_projection) || ty_has_associated_projection(ret)
         }
         _ => false,
+    }
+}
+
+fn erased_param_abi_type_ok(ty: &Ty, type_params: &BTreeSet<String>) -> bool {
+    match ty {
+        // Named aggregates cross the erased ABI as opaque value pointers and
+        // are dropped through the dictionary ValueDrop entry.
+        Ty::Struct(_) | Ty::Enum(_) => true,
+        _ => erased_abi_type_ok(ty, type_params),
     }
 }
 

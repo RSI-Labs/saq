@@ -209,6 +209,14 @@ The backend emits deterministic drops for owned values:
   completed result. Await transfers result ownership before task destruction;
 - `Task` handles are destroyed if still live;
 - structs/enums/arrays recursively drop active fields/elements.
+- Every concrete named type gets a deterministic, lifetime-erased
+  `saq_drop_<hash>` specialization emitted as `linkonce_odr`. Cross-module drops
+  call this symbol instead of duplicating field logic; `ModuleInterface.drops`
+  records concrete symbols and marks generic definitions with their type
+  parameters for consumer-side specialization.
+- Erased generic functions receive one `drop_arg:<n>` function pointer per owned
+  generic parameter and invoke it at exit; `identity<T>` moves ownership to the
+  return slot and suppresses that drop, while `consume<T>` drops it.
 
 Moves zero the source storage, so a later scope/function drop is idempotent (a
 null pointer or zeroinitializer is a no-op). Locals are zero-initialized at
@@ -256,11 +264,15 @@ stable erased entry point in their defining module:
 
 ```text
 @saq_erased_<hash>(ptr dictionary, ptr return_slot, ptr arg0, ptr arg1, ...) -> void
-dictionary = { i64 size, i64 align, ptr method0, ... }
+dictionary = { i64 size, i64 align, ptr drop_arg0, ptr method0, ... }
 ```
 
 - Every argument and the return slot is passed by pointer; generic values are
   copied with the dictionary's runtime `size`/`align`.
+- Owned parameters whose type mentions a type parameter carry a caller-selected
+  drop specialization in `drop_arg:<n>`. The erased callee invokes it at exit,
+  so both `consume<T>(value: T)` and `consume_box<T>(value: Box<T>)` release
+  cross-module generic arguments without leaking.
 - A trait method on `T` is loaded from the dictionary and called indirectly, so
   the erased body has no concrete `T` layout or monomorphized callee.
 - The dictionary is a private, deterministic constant in the caller. Its field

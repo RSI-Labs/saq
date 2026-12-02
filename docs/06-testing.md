@@ -58,6 +58,15 @@ file; `saq test .` reports 53 passing programs. The drop-glue case compares `all
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
+Cross-module drop coverage compiles a `lib.shapes` module with a concrete
+`Holder`, `Maybe`, and generic `Box<T>`, then builds `app.main` against it. It
+checks the interface `drops` metadata, `drop_arg:0` in the erased dictionary
+layout, `linkonce_odr @saq_drop_*` definitions, dictionary-based generic drop
+dispatch, and `alloc_balance()` returning to baseline for concrete, erased
+`T`, erased `Box<T>`, identity/return transfers, and a cross-module
+`Rc<Holder>` payload drop. A driver test also proves
+same-named types from different modules get distinct module-qualified symbols.
+
 ### 4. Error diagnostics
 
 `crates/saq-driver/tests/errors.rs` exercises 87 stable diagnostics:
@@ -186,10 +195,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (52 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface test |
-| build | 3 unit + 14 integration |
+| driver | native conformance (52 programs + @test file, via `saq test`) + errors (87 cases) + 4 stress/codegen + lifetime HIR/interface + drop-specialization HIR/interface test |
+| build | 3 unit + 15 integration |
 | server | 12 integration |
-| **Total test functions** | 105 Rust test functions (104 passed, 1 native-conformance runner ignored) + 53 native conformance programs + 87 diagnostic cases + fuzz |
+| **Total test functions** | 107 Rust test functions (106 passed, 1 native-conformance runner ignored) + 53 native conformance programs + 87 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

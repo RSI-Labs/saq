@@ -1,6 +1,7 @@
 //! Stable module interface metadata.
 
 use crate::hir::*;
+use crate::ty::{Ty, TypePath};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -13,7 +14,28 @@ pub struct ModuleInterface {
     pub enums: Vec<InterfaceEnum>,
     pub traits: Vec<InterfaceTrait>,
     pub consts: Vec<InterfaceConst>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops: Vec<InterfaceDrop>,
     pub abi_version: u32,
+}
+
+/// A drop specialization known to the defining module.
+///
+/// Non-generic types expose one concrete `saq_drop_<hash>` entry. Generic
+/// types expose `generic: true` plus the runtime generic parameter names
+/// (type and const) so consumers can derive the concrete specialization without
+/// reading the definition body.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceDrop {
+    pub ty: String,
+    /// Concrete specialization symbol. Generic definitions leave this empty:
+    /// consumers substitute `params` and derive `saq_drop_<hash(concrete)>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub generic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -207,6 +229,7 @@ impl ModuleInterface {
                     .map(|field| match field {
                         ErasedDictionaryField::Size(name) => format!("size:{name}"),
                         ErasedDictionaryField::Align(name) => format!("align:{name}"),
+                        ErasedDictionaryField::ValueDrop { param } => format!("drop_arg:{param}"),
                         ErasedDictionaryField::Method {
                             type_param,
                             trait_id,
@@ -406,6 +429,86 @@ impl ModuleInterface {
         }
         consts.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let mut drops = Vec::new();
+        for structure in program.structs.values() {
+            if structure.module != module {
+                continue;
+            }
+            let params = structure
+                .generics
+                .iter()
+                .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+                .map(|generic| generic.name.clone())
+                .collect::<Vec<_>>();
+            if params.is_empty() {
+                let ty = Ty::Struct(TypePath {
+                    module: structure.module.clone(),
+                    name: structure.name.clone(),
+                    lifetimes: Vec::new(),
+                    args: Vec::new(),
+                });
+                if type_needs_drop(program, &ty) {
+                    drops.push(InterfaceDrop {
+                        ty: structure.name.clone(),
+                        symbol: Some(type_drop_symbol(&ty)),
+                        generic: false,
+                        params: Vec::new(),
+                    });
+                }
+            } else if structure
+                .fields
+                .iter()
+                .any(|field| type_needs_drop(program, &field.ty))
+            {
+                drops.push(InterfaceDrop {
+                    ty: format!("{}<{}>", structure.name, params.join(", ")),
+                    symbol: None,
+                    generic: true,
+                    params,
+                });
+            }
+        }
+        for enumeration in program.enums.values() {
+            if enumeration.module != module {
+                continue;
+            }
+            let params = enumeration
+                .generics
+                .iter()
+                .filter(|generic| !matches!(generic.kind, GenericKind::Lifetime))
+                .map(|generic| generic.name.clone())
+                .collect::<Vec<_>>();
+            if params.is_empty() {
+                let ty = Ty::Enum(TypePath {
+                    module: enumeration.module.clone(),
+                    name: enumeration.name.clone(),
+                    lifetimes: Vec::new(),
+                    args: Vec::new(),
+                });
+                if type_needs_drop(program, &ty) {
+                    drops.push(InterfaceDrop {
+                        ty: enumeration.name.clone(),
+                        symbol: Some(type_drop_symbol(&ty)),
+                        generic: false,
+                        params: Vec::new(),
+                    });
+                }
+            } else if enumeration.variants.iter().any(|variant| {
+                variant
+                    .fields
+                    .iter()
+                    .any(|field| type_needs_drop(program, &field.ty))
+            }) {
+                drops.push(InterfaceDrop {
+                    ty: format!("{}<{}>", enumeration.name, params.join(", ")),
+                    symbol: None,
+                    generic: true,
+                    params,
+                });
+            }
+        }
+        drops.sort_by(|a, b| a.ty.cmp(&b.ty));
+
         Self {
             module: module.to_string(),
             compiler_version: saq_common::compiler_version().to_string(),
@@ -414,7 +517,8 @@ impl ModuleInterface {
             enums,
             traits,
             consts,
-            abi_version: 1,
+            drops,
+            abi_version: 2,
         }
     }
 
