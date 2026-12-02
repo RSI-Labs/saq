@@ -418,3 +418,71 @@ export fn main() -> i64 {
     }));
     assert_eq!(response[0]["error"]["code"], -32602, "{response:?}");
 }
+
+#[test]
+fn workspace_symbols_include_local_and_cross_module_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lib = r#"module lib.sym;
+/// A helper exported to other modules.
+export fn helper(value: i64) -> i64 effect pure {
+    return value;
+}
+export struct Widget { value: i64; }
+"#;
+    let main = r#"module app.main;
+import lib.sym;
+fn local_helper(value: i64) -> i64 effect pure {
+    return value + 1;
+}
+export fn main() -> i64 {
+    let a = lib.sym.helper(7i64);
+    let b = local_helper(1i64);
+    return a + b;
+}
+"#;
+    write_project(root, lib, main);
+    let main_path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let lib_path = std::fs::canonicalize(root.join("src/lib.saq")).unwrap();
+    let mut server = LspServer::new(root);
+
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "workspace/symbol",
+        "params": {"query": "helper"}
+    }));
+    let symbols = response[0]["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 2, "{symbols:?}");
+    let helper = symbols
+        .iter()
+        .find(|symbol| symbol["name"] == "helper")
+        .unwrap();
+    assert_eq!(helper["kind"], 12);
+    assert_eq!(helper["location"]["uri"], uri(&lib_path));
+    assert_eq!(helper["containerName"], "lib.sym");
+    let local = symbols
+        .iter()
+        .find(|symbol| symbol["name"] == "local_helper")
+        .unwrap();
+    assert_eq!(local["location"]["uri"], uri(&main_path));
+
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "workspace/symbol",
+        "params": {"query": "widget"}
+    }));
+    let symbols = response[0]["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1, "{symbols:?}");
+    assert_eq!(symbols[0]["kind"], 23);
+    assert_eq!(symbols[0]["containerName"], "lib.sym");
+
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "workspace/symbol",
+        "params": {"query": "does_not_exist"}
+    }));
+    assert_eq!(response[0]["result"].as_array().unwrap().len(), 0);
+}

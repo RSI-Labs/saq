@@ -70,7 +70,7 @@ policy, not the local resolution/download/vendor path.
   implicit imports (excluded by the draft).
 - Relational fixed points for more complex guarded assignments and non-affine
   loop updates.
-- Doc generator, LSP workspace symbols, and richer formatter options.
+- Richer formatter options and LSP document symbols.
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.
 - Cross-compiler-version binary sharing outside the stable interface boundary.
@@ -83,7 +83,7 @@ policy, not the local resolution/download/vendor path.
 2. **Backend**: bitcode/LTO, drop glue, improved vtable deduplication.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
    public multi-region registry deployment, Windows.
-4. **Tooling**: LSP workspace symbols, doc generator, richer formatter options,
-   coverage of @test functions.
+4. **Tooling**: richer formatter options, LSP document symbols, and coverage of
+   @test functions.
 5. **Verification**: expanded conformance matrix, cross-version interface
    fixtures, long-running concurrency stress.

@@ -414,6 +414,7 @@ dependencies = [
  "clap",
  "saq-build",
  "saq-common",
+ "saq-doc",
  "saq-driver",
  "saq-fmt",
  "saq-lsp",
@@ -438,6 +439,14 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "serde",
+]
+
+[[package]]
+name = "saq-doc"
+version = "0.1.0"
+dependencies = [
+ "saq-lexer",
+ "tempfile",
 ]
 
 [[package]]

@@ -72,6 +72,13 @@ enum Command {
         #[arg(default_value = ".")]
         root: PathBuf,
     },
+    /// Generate Markdown documentation for Saq modules.
+    Doc {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Run tests in tests/ and examples/.
     Test {
         #[arg(default_value = ".")]
@@ -142,23 +149,24 @@ fn options(opt: &str, contracts: &str) -> CompileOptions {
     options
 }
 
-fn format_path(path: &std::path::Path, check: bool) -> Result<(usize, usize), ()> {
-    fn collect(path: &std::path::Path, files: &mut Vec<PathBuf>) {
-        if path.is_dir() {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
-            entries.sort_by_key(|entry| entry.path());
-            for entry in entries {
-                collect(&entry.path(), files);
-            }
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("saq") {
-            files.push(path.to_path_buf());
+fn collect_saq_files(path: &std::path::Path, files: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            collect_saq_files(&entry.path(), files);
         }
+    } else if path.extension().and_then(|extension| extension.to_str()) == Some("saq") {
+        files.push(path.to_path_buf());
     }
+}
+
+fn format_path(path: &std::path::Path, check: bool) -> Result<(usize, usize), ()> {
     let mut files = Vec::new();
-    collect(path, &mut files);
+    collect_saq_files(path, &mut files);
     let mut changed = 0;
     for file in &files {
         let source = match std::fs::read_to_string(file) {
@@ -540,6 +548,55 @@ fn main() {
             }
             Err(()) => std::process::exit(1),
         },
+        Command::Doc { path, out } => {
+            let mut files = Vec::new();
+            collect_saq_files(&path, &mut files);
+            if files.is_empty() {
+                eprintln!("no Saq files found in {}", path.display());
+                std::process::exit(1);
+            }
+            let mut rendered = 0;
+            for file in files {
+                let source = match std::fs::read_to_string(&file) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        eprintln!("{}: {error}", file.display());
+                        std::process::exit(1);
+                    }
+                };
+                let markdown = match saq_doc::render_module(&source) {
+                    Ok(markdown) => markdown,
+                    Err(errors) => {
+                        for error in errors {
+                            eprintln!("{}: {error}", file.display());
+                        }
+                        std::process::exit(1);
+                    }
+                };
+                match &out {
+                    Some(directory) => {
+                        if let Err(error) = std::fs::create_dir_all(directory) {
+                            eprintln!("{}: {error}", directory.display());
+                            std::process::exit(1);
+                        }
+                        let module = saq_doc::module_name(&source).unwrap_or_else(|| {
+                            file.file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or("module")
+                                .to_string()
+                        });
+                        let target = directory.join(format!("{module}.md"));
+                        if let Err(error) = std::fs::write(&target, markdown) {
+                            eprintln!("{}: {error}", target.display());
+                            std::process::exit(1);
+                        }
+                    }
+                    None => print!("{markdown}\n"),
+                }
+                rendered += 1;
+            }
+            println!("documented {rendered} module(s)");
+        }
         Command::Lsp { root } => {
             let mut server = saq_lsp::LspServer::new(root);
             let stdin = std::io::stdin();

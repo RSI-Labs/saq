@@ -341,7 +341,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 169 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 174 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -373,18 +373,21 @@ This verifies the full pipeline instead of stopping at IR generation.
 | build | 3 unit + 45 integration |
 | server | 12 integration |
 | fmt | 3 (format/idempotence/doc-comment/all-case round-trip) |
-| lsp | 6 (diagnostics, cross-module diagnostics, JSON-RPC framing, definition/hover, definition framing, rename) |
-| cli | 2 (fmt and lsp process tests) |
-| **Total test functions** | 170 Rust test functions (169 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| lsp | 7 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols) |
+| doc | 3 (render, empty/malformed, all-case render) |
+| cli | 3 (fmt, lsp and doc process tests) |
+| **Total test functions** | 175 Rust test functions (174 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
 parse round-trip and idempotence across every `tests/cases/*.saq` file.
 The LSP server supports full-document sync, diagnostics (including diagnostics
 from other project modules), identifier/keyword completion, and go-to-definition
-and hover for local and imported symbols, plus local/cross-module rename edits;
-its tests drive the JSON-RPC framing through both the library and the `saq lsp`
-process.
+and hover for local and imported symbols, local/cross-module rename edits, and
+workspace symbol search; its tests drive the JSON-RPC framing through both the
+library and the `saq lsp` process. The `saq doc` generator renders per-module
+Markdown from doc comments and item signatures, and the doc tests render every
+conformance case.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

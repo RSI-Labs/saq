@@ -1,0 +1,11 @@
+[package]
+name = "saq-doc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+saq-lexer = { path = "../saq-lexer" }
+
+[dev-dependencies]
+tempfile.workspace = true

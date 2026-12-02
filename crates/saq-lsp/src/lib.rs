@@ -40,6 +40,7 @@ impl LspServer {
                         "definitionProvider": true,
                         "hoverProvider": true,
                         "renameProvider": true,
+                        "workspaceSymbolProvider": true,
                         "completionProvider": {"triggerCharacters": [".", ":" ]}
                     }
                 }
@@ -143,6 +144,33 @@ impl LspServer {
                         "error": {"code": -32602, "message": format!("invalid identifier `{new_name}`")}
                     })]
                 }
+            }
+            "workspace/symbol" => {
+                let query = message
+                    .pointer("/params/query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let symbols = self
+                    .workspace_symbols()
+                    .into_iter()
+                    .filter(|symbol| symbol.name.to_ascii_lowercase().contains(&query))
+                    .map(|symbol| {
+                        json!({
+                            "name": symbol.name,
+                            "kind": symbol_kind(&symbol.kind),
+                            "containerName": symbol.module,
+                            "location": {
+                                "uri": path_to_uri(&symbol.path),
+                                "range": {
+                                    "start": position(&symbol.source, symbol.span.start),
+                                    "end": position(&symbol.source, symbol.span.end)
+                                }
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": symbols})]
             }
             "textDocument/completion" => {
                 let items = self
@@ -313,6 +341,25 @@ impl LspServer {
             signature: target.1.signature.clone(),
             kind: target.1.kind.clone(),
         })
+    }
+
+    fn workspace_symbols(&self) -> Vec<WorkspaceSymbol> {
+        self.symbol_sources()
+            .into_iter()
+            .flat_map(|source| {
+                source
+                    .symbols
+                    .into_iter()
+                    .map(move |symbol| WorkspaceSymbol {
+                        name: symbol.name,
+                        kind: symbol.kind,
+                        span: symbol.span,
+                        path: source.path.clone(),
+                        source: source.source.clone(),
+                        module: source.module.clone(),
+                    })
+            })
+            .collect()
     }
 
     fn rename_edits(
@@ -523,6 +570,15 @@ struct SymbolTarget {
     kind: String,
 }
 
+struct WorkspaceSymbol {
+    name: String,
+    kind: String,
+    span: saq_common::Span,
+    path: PathBuf,
+    source: String,
+    module: String,
+}
+
 struct SourceSymbols {
     module: String,
     path: PathBuf,
@@ -661,6 +717,18 @@ fn offset_from_position(source: &str, line: usize, character: usize) -> usize {
         offset += current.len();
     }
     source.len()
+}
+
+fn symbol_kind(kind: &str) -> u8 {
+    match kind {
+        "function" => 12,
+        "struct" => 23,
+        "enum" => 10,
+        "trait" => 11,
+        "type" => 26,
+        "const" => 14,
+        _ => 13,
+    }
 }
 
 fn is_valid_identifier(name: &str) -> bool {

@@ -12,6 +12,7 @@ members = [
     "crates/saq-server",
     "crates/saq-fmt",
     "crates/saq-lsp",
+    "crates/saq-doc",
     "crates/saq-cli",
 ]
 
