@@ -168,6 +168,8 @@ pub struct InterfaceTrait {
     pub associated_type_consts: Vec<(String, Vec<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub associated_type_constructors: Vec<(String, Vec<(String, usize)>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_predicates: Vec<(String, PredicateSpec)>,
     pub methods: Vec<(String, Vec<String>, String, Vec<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub method_lifetimes: Vec<InterfaceMethodLifetime>,
@@ -1225,6 +1227,44 @@ impl ModuleInterface {
                         (!constructors.is_empty()).then(|| (name.clone(), constructors))
                     })
                     .collect(),
+                method_predicates: trait_def
+                    .methods
+                    .iter()
+                    .filter(|method| method.ret == Ty::Bool)
+                    .filter_map(|method| {
+                        let mut predicate: Option<crate::borrow::InferredPredicate> = None;
+                        let mut valid = true;
+                        for implementation in &program.impls {
+                            if implementation.trait_id.as_deref() != Some(trait_def.id.as_str()) {
+                                continue;
+                            }
+                            let Some(function_id) = implementation.methods.get(&method.name) else {
+                                continue;
+                            };
+                            let Some(candidate) = inferred_return_sources
+                                .get(function_id)
+                                .and_then(|summary| summary.return_predicate.clone())
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            match &predicate {
+                                Some(existing) if existing != &candidate => {
+                                    valid = false;
+                                    break;
+                                }
+                                Some(_) => {}
+                                None => predicate = Some(candidate),
+                            }
+                        }
+                        if valid {
+                            predicate
+                                .map(|predicate| (method.name.clone(), predicate_spec(&predicate)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
                 methods: trait_def
                     .methods
                     .iter()
@@ -1347,7 +1387,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 17,
+            abi_version: 18,
         }
     }
 

@@ -786,6 +786,9 @@ impl<'a> BorrowChecker<'a> {
                 let header = self.node(EventKind::Nop, condition.span);
                 let before = self.snapshot();
                 self.gen_expr(condition, Mode::Read);
+                let condition_initial = self
+                    .caller_predicate(condition)
+                    .and_then(|predicate| self.caller_predicate_value(&predicate));
                 let condition_end = self.current.unwrap_or(header);
                 let exit = self.push_isolated_node(statement.span);
                 let body_start = self.push_isolated_node(body.span);
@@ -805,12 +808,21 @@ impl<'a> BorrowChecker<'a> {
                 self.loop_stack.pop();
                 let breaks = self.break_facts.pop().unwrap_or_default();
                 let after_body = self.snapshot();
-                let exit_seed = before.symbolic.clone();
+                let entry_symbolic = before.symbolic.clone();
+                let body_symbolic = after_body.symbolic.clone();
                 self.restore(before);
                 self.merge(&after_body);
-                self.symbolic = exit_seed;
-                self.assume(condition, false);
-                let mut exit_facts = self.symbolic.clone();
+                let entry_false = self.facts_assuming(entry_symbolic, condition, false);
+                let body_false = self.facts_assuming(body_symbolic, condition, false);
+                let mut exit_facts = match condition_initial {
+                    Some(true) => body_false,
+                    Some(false) => entry_false,
+                    None => {
+                        let mut facts = entry_false;
+                        facts.intersect(&body_false);
+                        facts
+                    }
+                };
                 for break_facts in breaks {
                     exit_facts.intersect(&break_facts);
                 }
@@ -1338,6 +1350,20 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn facts_assuming(
+        &mut self,
+        facts: SymbolicFacts,
+        condition: &HirExpr,
+        truth: bool,
+    ) -> SymbolicFacts {
+        let saved = std::mem::take(&mut self.symbolic);
+        self.symbolic = facts;
+        self.assume(condition, truth);
+        let result = std::mem::take(&mut self.symbolic);
+        self.symbolic = saved;
+        result
+    }
+
     fn assume(&mut self, condition: &HirExpr, truth: bool) {
         if let Some(predicate) = self.caller_predicate(condition) {
             self.assume_predicate(&predicate, truth);
@@ -1389,13 +1415,35 @@ impl<'a> BorrowChecker<'a> {
                 }
                 _ => None,
             },
-            HirExprKind::Call {
-                target: CallTarget::Function { id, .. },
-                args,
-            } => {
-                let predicate = self.summaries.predicate(id)?;
-                self.caller_predicate_from_formal(predicate, args)
-            }
+            HirExprKind::Call { target, args } => match target {
+                CallTarget::Function { id, .. } => {
+                    let predicate = self.summaries.predicate(id)?;
+                    self.caller_predicate_from_formal(predicate, args)
+                }
+                CallTarget::TraitMethod {
+                    trait_id,
+                    method,
+                    self_ty,
+                } => {
+                    let method_name = self
+                        .program
+                        .traits
+                        .get(trait_id)?
+                        .methods
+                        .get(*method)?
+                        .name
+                        .clone();
+                    let (implementation, _) = self.program.find_impl(trait_id, self_ty)?;
+                    let function_id = implementation.methods.get(&method_name)?;
+                    let predicate = self.summaries.predicate(function_id)?;
+                    self.caller_predicate_from_formal(predicate, args)
+                }
+                CallTarget::Dynamic { trait_id, method } => {
+                    let predicate = self.summaries.trait_predicate(trait_id, *method)?;
+                    self.caller_predicate_from_formal(predicate, args)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -2361,6 +2409,7 @@ struct ConditionalSummary {
 #[derive(Default)]
 struct RefSummaries {
     by_id: HashMap<FunctionId, RefSummary>,
+    trait_predicates: HashMap<(TraitId, usize), InferredPredicate>,
 }
 
 impl RefSummaries {
@@ -2371,6 +2420,45 @@ impl RefSummaries {
             let summary = self.summary(program, &id, &mut visiting);
             self.by_id.insert(id, summary);
         }
+        for (trait_id, trait_def) in &program.traits {
+            for (method_index, method) in trait_def.methods.iter().enumerate() {
+                if method.ret != Ty::Bool {
+                    continue;
+                }
+                let mut predicate: Option<InferredPredicate> = None;
+                let mut valid = true;
+                for implementation in &program.impls {
+                    if implementation.trait_id.as_deref() != Some(trait_id) {
+                        continue;
+                    }
+                    let Some(function_id) = implementation.methods.get(&method.name) else {
+                        continue;
+                    };
+                    let Some(candidate) = self
+                        .by_id
+                        .get(function_id)
+                        .and_then(|summary| summary.return_predicate.clone())
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    match &predicate {
+                        Some(existing) if existing != &candidate => {
+                            valid = false;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => predicate = Some(candidate),
+                    }
+                }
+                if valid {
+                    if let Some(predicate) = predicate {
+                        self.trait_predicates
+                            .insert((trait_id.clone(), method_index), predicate);
+                    }
+                }
+            }
+        }
     }
 
     fn get(&self, id: &str) -> Option<&RefSummary> {
@@ -2379,6 +2467,10 @@ impl RefSummaries {
 
     fn predicate(&self, id: &str) -> Option<&InferredPredicate> {
         self.by_id.get(id)?.return_predicate.as_ref()
+    }
+
+    fn trait_predicate(&self, trait_id: &str, method: usize) -> Option<&InferredPredicate> {
+        self.trait_predicates.get(&(trait_id.to_string(), method))
     }
 
     fn summary(

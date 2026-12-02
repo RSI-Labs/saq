@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Loop invariants requiring fixed-point reasoning across multiple iterations,
-  and predicate summaries through trait/dynamic dispatch.
+- Full multi-iteration loop fixed points and predicate summaries through
+  generic/associated trait projections.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.

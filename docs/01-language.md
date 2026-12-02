@@ -254,7 +254,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   `fn is_positive(count) -> bool { count > 0 }` does the same for integer
   predicates. These summaries compose through multiple helpers
   (`forward_flag -> identity_flag`, `forward_not -> negate_flag`,
-  `forward_positive -> is_positive`). Loop conditions contribute facts too:
+  `forward_positive -> is_positive`). Trait methods that return bool publish the
+  same predicate information, so both `widget.ready(flag)` and dynamic
+  `dyn Check` calls refine the caller's `flag`; the metadata appears as
+  `method_predicates` on the trait interface. Loop conditions contribute facts too:
   inside `while current { ... }` the body knows `current == true`; at the exit,
   the condition-false path is intersected with every `break` path, and
   `continue` paths still lead to the condition check. A loop whose `break` paths

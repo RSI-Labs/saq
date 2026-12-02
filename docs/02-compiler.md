@@ -111,9 +111,14 @@ union-find-style table with occurs check.
   evaluation resolves helper calls (`identity_flag(flag)`,
   `is_positive(count)`) and applies the resulting facts to the caller's locals.
   Helper predicate summaries compose recursively through calls
-  (`forward_positive -> is_positive`). Loop bodies assume the loop condition
-  true. At loop exit, negated condition facts are intersected with every
-  `break` path snapshot; `continue` paths remain part of the loop back edge.
+  (`forward_positive -> is_positive`). Impl methods returning bool publish the
+  same predicate metadata; static trait calls use the concrete impl summary and
+  dynamic calls use the trait-level `method_predicates` summary, so
+  `widget.ready(flag)` and `dyn Check::ready(flag)` refine the caller's `flag`.
+  Loop bodies assume the loop condition true. When the condition is initially
+  true, body-exit facts become the loop-exit invariant candidate; otherwise
+  entry/body exits are intersected. Every `break` path snapshot is intersected
+  at the exit, while `continue` paths remain part of the loop back edge.
   Assignments to bool/integer locals record constant facts for these
   intersections. Dynamic indices and assignments through dereferences fall back
   to conservative root-origin unions.

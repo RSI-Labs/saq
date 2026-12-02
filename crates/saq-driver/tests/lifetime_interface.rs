@@ -2171,3 +2171,249 @@ fn main() -> i64 { return use_it(true); }
         result.diagnostics
     );
 }
+
+#[test]
+fn trait_and_fixed_point_predicate_reasoning() {
+    let library = r#"module lib.traitinv;
+export trait Check {
+    fn ready(self: &Self, flag: bool) -> bool;
+    fn positive(self: &Self, count: i64) -> bool;
+}
+export struct Widget {}
+impl Check for Widget {
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+    fn positive(self: &Widget, count: i64) -> bool effect pure {
+        return count > 0;
+    }
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+export fn choose_count(count: i64, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if count > 0 {
+        return first;
+    }
+    return second;
+}
+"#;
+    let main = r#"module app.main;
+import lib.traitinv;
+fn use_static(flag: bool, count: i64) -> i64 {
+    let widget = lib.traitinv.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if widget.ready(flag) {
+        let selected = lib.traitinv.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        second = 42;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    if widget.positive(count) {
+        let selected = lib.traitinv.choose_count(count, &mut first, &mut second);
+        *selected = 44;
+        second = 45;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_dynamic(flag: bool) -> i64 {
+    let widget = lib.traitinv.Widget {};
+    let dynamic: dyn lib.traitinv.Check = cast<dyn lib.traitinv.Check>(&widget);
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if dynamic.ready(flag) {
+        let selected = lib.traitinv.choose(flag, &mut first, &mut second);
+        *selected = 46;
+        second = 47;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_invariant(stop: bool) -> i64 {
+    let mut ready = false;
+    let mut run = true;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while run {
+        ready = true;
+        if stop {
+            break;
+        }
+        run = false;
+    }
+    let selected = lib.traitinv.choose(ready, &mut first, &mut second);
+    *selected = 48;
+    second = 49;
+    print(second);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_static(true, 1));
+    print("\n");
+    print(use_dynamic(true));
+    print("\n");
+    print(use_invariant(true));
+    print("\n");
+    return 0;
+}
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", main),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let program = result.program.expect("checked program");
+    let mut interfaces = BTreeMap::new();
+    for module in &program.modules {
+        interfaces.insert(
+            module.clone(),
+            ModuleInterface::from_program(&program, module),
+        );
+    }
+    let library_interface = interfaces.get("lib.traitinv").expect("library interface");
+    let check = library_interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Check")
+        .expect("Check interface");
+    assert_eq!(
+        check.method_predicates,
+        vec![
+            (
+                "ready".to_string(),
+                saq_semantic::interface::PredicateSpec::BoolParam { index: 1 }
+            ),
+            (
+                "positive".to_string(),
+                saq_semantic::interface::PredicateSpec::Compare {
+                    index: 1,
+                    op: "gt".to_string(),
+                    value: 0,
+                }
+            ),
+        ]
+    );
+
+    let bad_static = r#"module app.bad;
+import lib.traitinv;
+fn use_it(flag: bool) -> i64 {
+    let widget = lib.traitinv.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if widget.ready(flag) {
+        let selected = lib.traitinv.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_static),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "static trait predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_dynamic = r#"module app.bad;
+import lib.traitinv;
+fn use_it(flag: bool) -> i64 {
+    let widget = lib.traitinv.Widget {};
+    let dynamic: dyn lib.traitinv.Check = cast<dyn lib.traitinv.Check>(&widget);
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if dynamic.ready(flag) {
+        let selected = lib.traitinv.choose(flag, &mut first, &mut second);
+        *selected = 40;
+        first = 42;
+        print(first);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_dynamic),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "dynamic trait predicate did not restrict the source: {:?}",
+        result.diagnostics
+    );
+
+    let bad_invariant = r#"module app.bad;
+import lib.traitinv;
+fn use_it(stop: bool) -> i64 {
+    let mut ready = false;
+    let mut run = true;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    while run {
+        ready = true;
+        if stop {
+            break;
+        }
+        run = false;
+    }
+    let selected = lib.traitinv.choose(ready, &mut first, &mut second);
+    *selected = 40;
+    first = 42;
+    print(first);
+    print("\n");
+    print(*selected);
+    print("\n");
+    return 0;
+}
+fn main() -> i64 { return use_it(true); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", bad_invariant),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "loop invariant fact did not restrict the source: {:?}",
+        result.diagnostics
+    );
+}
