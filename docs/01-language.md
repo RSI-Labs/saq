@@ -180,6 +180,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   ```
   Vtable selection matches `impl Mapper<Box>` and dynamic method signatures
   substitute `F = Box`.
+
+  Lifetime metadata follows references through nested struct/enum fields, so
+  elided lifetimes in aggregate returns (`fn wrap(&i64) -> Outer`) remain
+  visible to cross-module validation.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

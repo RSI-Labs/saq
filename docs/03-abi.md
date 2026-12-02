@@ -36,7 +36,7 @@ machines, LLVM IR) never cross it.
   "drops": [
     { "ty": "Holder", "symbol": "saq_drop_<hash>", "generic": false }
   ],
-  "abi_version": 8
+  "abi_version": 9
 }
 ```
 
@@ -113,11 +113,15 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 
 Function and trait interfaces expose `constructor_params` for higher-kinded
 type-constructor parameters (`F<_>`), `higher_ranked_params` binder counts, and
-`dyn Trait<Ctor>` type strings retain constructor arguments, plus `lifetime_params`, `param_lifetimes`,
-`return_lifetimes`, and `return_from_params` (return lifetime -> parameter
-indices). Structs expose `field_lifetimes`; enums expose `variant_lifetimes`.
-These fields form the stable lifetime/outlives ABI used by cross-module
-build-time validation.
+`dyn Trait<Ctor>` type strings retain constructor arguments, plus
+`lifetime_params`, `param_lifetimes`, `return_lifetimes`,
+`return_from_params` (return lifetime -> parameter indices) and
+`param_has_reference`. Lifetime collection recursively traverses nested
+struct/enum fields with type and lifetime substitution, so `struct Outer {
+inner: Inner }` inherits `Inner`'s elided `&i64` as `_`. Structs expose
+`field_lifetimes`; enums expose `variant_lifetimes`. These fields form the
+stable lifetime/outlives ABI used by cross-module build-time validation of
+explicit, elided and higher-ranked flows.
 
 Trait interface entries include associated type names/bounds and a separate
 `associated_type_params` / `associated_type_lifetimes` /
@@ -158,9 +162,9 @@ need OS sandboxing; the interface is a contract, not a proof.
 
 ## Versioning
 
-- `abi_version = 8` in every interface (drop specialization metadata,
-  `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, and lifetime
-  contracts).
+- `abi_version = 9` in every interface (drop specialization metadata,
+  `drop_arg`, dynamic `roots_arg`/`root_count_arg` entries, nested/elided
+  lifetime summaries, `param_has_reference`, and lifetime contracts).
 - `compiler_version` records the producing compiler.
 - Action keys include compiler version and interface hash, so incompatible
   artifacts are never mixed silently.

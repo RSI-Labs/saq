@@ -73,11 +73,14 @@ union-find-style table with occurs check.
   the trait declaration (`S058`).
 - Module interfaces expose stable lifetime summaries: `lifetime_params`,
   `param_lifetimes` (with `_` for elided), `return_lifetimes`,
-  `return_from_params`, `higher_ranked_params`, plus
-  `field_lifetimes`/`variant_lifetimes`. `saq build` validates those summaries
-  and checks explicit, elided and higher-ranked cross-module calls against
-  them, reporting `B126` when a return lifetime is not carried by its source
-  argument or an HR binder count mismatches.
+  `return_from_params`, `param_has_reference`, `higher_ranked_params`, plus
+  `field_lifetimes`/`variant_lifetimes`. Lifetime collection walks nested
+  struct/enum fields with type and lifetime substitution, so aggregate returns
+  expose elided references hidden inside fields. `saq build` validates those
+  summaries and checks explicit, elided and higher-ranked cross-module calls
+  against them, reporting `B126` when a return lifetime is not carried by its
+  source argument, an elided return has no reference-bearing source, or an HR
+  binder count mismatches.
 
 - Function, trait and impl generics support higher-kinded constructor
   parameters `F<_>` (`GenericKind::Constructor`). `F<T>` lowers to `Ty::Apply`;

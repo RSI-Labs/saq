@@ -1,7 +1,7 @@
 //! Stable module interface metadata.
 
 use crate::hir::*;
-use crate::ty::{Lifetime, Ty, TypePath};
+use crate::ty::{Lifetime, Subst, Ty, TypePath};
 use saq_common::Diagnostic;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,8 @@ pub struct InterfaceFunction {
     pub return_from_params: Vec<(String, Vec<usize>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_params: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_has_reference: Vec<bool>,
     pub contract: bool,
 }
 
@@ -243,20 +245,93 @@ fn add_lifetime(lifetime: &Lifetime, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_ty_lifetimes(ty: &Ty, out: &mut BTreeSet<String>) {
+fn collect_ty_lifetimes(program: &HirProgram, ty: &Ty, out: &mut BTreeSet<String>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
     match ty {
         Ty::Ref {
             lifetime, inner, ..
         } => {
-            add_lifetime(lifetime, out);
-            collect_ty_lifetimes(inner, out);
+            if lifetime.name().is_some() {
+                add_lifetime(lifetime, out);
+            } else {
+                out.insert("_".to_string());
+            }
+            collect_ty_lifetimes(program, inner, out, depth + 1);
         }
         Ty::Struct(path) | Ty::Enum(path) => {
             for lifetime in &path.lifetimes {
                 add_lifetime(lifetime, out);
             }
             for arg in &path.args {
-                collect_ty_lifetimes(arg, out);
+                collect_ty_lifetimes(program, arg, out, depth + 1);
+            }
+            let mut subst = Subst::default();
+            let generics = match ty {
+                Ty::Struct(_) => program
+                    .structs
+                    .get(&format!("{}::{}", path.module, path.name))
+                    .map(|definition| definition.generics.clone()),
+                Ty::Enum(_) => program
+                    .enums
+                    .get(&format!("{}::{}", path.module, path.name))
+                    .map(|definition| definition.generics.clone()),
+                _ => None,
+            };
+            if let Some(generics) = generics {
+                for (generic, arg) in generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Type))
+                    .zip(&path.args)
+                {
+                    subst.types.insert(generic.name.clone(), arg.clone());
+                }
+                for (generic, lifetime) in generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                    .zip(&path.lifetimes)
+                {
+                    subst.lifetimes.insert(
+                        generic.name.clone(),
+                        lifetime.name().unwrap_or_default().to_string(),
+                    );
+                }
+            }
+            match ty {
+                Ty::Struct(_) => {
+                    if let Some(definition) = program
+                        .structs
+                        .get(&format!("{}::{}", path.module, path.name))
+                    {
+                        for field in &definition.fields {
+                            collect_ty_lifetimes(
+                                program,
+                                &field.ty.substitute(&subst),
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                Ty::Enum(_) => {
+                    if let Some(definition) = program
+                        .enums
+                        .get(&format!("{}::{}", path.module, path.name))
+                    {
+                        for variant in &definition.variants {
+                            for field in &variant.fields {
+                                collect_ty_lifetimes(
+                                    program,
+                                    &field.ty.substitute(&subst),
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ty::Array(element, _)
@@ -265,7 +340,7 @@ fn collect_ty_lifetimes(ty: &Ty, out: &mut BTreeSet<String>) {
         | Ty::Rc(element)
         | Ty::Gc(element)
         | Ty::Task(element)
-        | Ty::Range(element) => collect_ty_lifetimes(element, out),
+        | Ty::Range(element) => collect_ty_lifetimes(program, element, out, depth + 1),
         Ty::Fn {
             binders,
             params,
@@ -275,20 +350,23 @@ fn collect_ty_lifetimes(ty: &Ty, out: &mut BTreeSet<String>) {
                 add_lifetime(binder, out);
             }
             for param in params {
-                collect_ty_lifetimes(param, out);
+                collect_ty_lifetimes(program, param, out, depth + 1);
             }
-            collect_ty_lifetimes(ret, out);
+            collect_ty_lifetimes(program, ret, out, depth + 1);
         }
         Ty::Closure { params, ret } => {
             for param in params {
-                collect_ty_lifetimes(param, out);
+                collect_ty_lifetimes(program, param, out, depth + 1);
             }
-            collect_ty_lifetimes(ret, out);
+            collect_ty_lifetimes(program, ret, out, depth + 1);
         }
         Ty::Dyn(traits) => {
             for dynamic_trait in traits {
                 for lifetime in &dynamic_trait.lifetimes {
                     add_lifetime(lifetime, out);
+                }
+                for arg in &dynamic_trait.args {
+                    collect_ty_lifetimes(program, arg, out, depth + 1);
                 }
             }
         }
@@ -298,21 +376,21 @@ fn collect_ty_lifetimes(ty: &Ty, out: &mut BTreeSet<String>) {
             lifetimes,
             ..
         } => {
-            collect_ty_lifetimes(base, out);
+            collect_ty_lifetimes(program, base, out, depth + 1);
             for lifetime in lifetimes {
                 add_lifetime(lifetime, out);
             }
             for arg in args {
-                collect_ty_lifetimes(arg, out);
+                collect_ty_lifetimes(program, arg, out, depth + 1);
             }
         }
         _ => {}
     }
 }
 
-fn ty_lifetimes(ty: &Ty) -> Vec<String> {
+fn ty_lifetimes(program: &HirProgram, ty: &Ty) -> Vec<String> {
     let mut lifetimes = BTreeSet::new();
-    collect_ty_lifetimes(ty, &mut lifetimes);
+    collect_ty_lifetimes(program, ty, &mut lifetimes, 0);
     lifetimes.into_iter().collect()
 }
 
@@ -367,11 +445,12 @@ fn lifetime_outlives(bounds: &[(String, String)], from: &str, to: &str) -> bool 
 }
 
 fn function_return_from_params(
+    program: &HirProgram,
     function: &HirFunction,
     param_lifetimes: &[Vec<String>],
 ) -> Vec<(String, Vec<usize>)> {
     let bounds = lifetime_bounds(&function.generics);
-    ty_lifetimes(&function.ret)
+    ty_lifetimes(program, &function.ret)
         .into_iter()
         .filter(|lifetime| lifetime != "'static")
         .map(|lifetime| {
@@ -484,15 +563,16 @@ impl ModuleInterface {
                 param_lifetimes: function
                     .params
                     .iter()
-                    .map(|param| ty_lifetimes(&param.ty))
+                    .map(|param| ty_lifetimes(program, &param.ty))
                     .collect::<Vec<_>>(),
-                return_lifetimes: ty_lifetimes(&function.ret),
+                return_lifetimes: ty_lifetimes(program, &function.ret),
                 return_from_params: function_return_from_params(
+                    program,
                     function,
                     &function
                         .params
                         .iter()
-                        .map(|param| ty_lifetimes(&param.ty))
+                        .map(|param| ty_lifetimes(program, &param.ty))
                         .collect::<Vec<_>>(),
                 ),
                 higher_ranked_params: function
@@ -505,6 +585,11 @@ impl ModuleInterface {
                         }
                         _ => None,
                     })
+                    .collect(),
+                param_has_reference: function
+                    .params
+                    .iter()
+                    .map(|param| !ty_lifetimes(program, &param.ty).is_empty())
                     .collect(),
                 contract: !function.contract.is_empty(),
             });
@@ -537,7 +622,7 @@ impl ModuleInterface {
                 field_lifetimes: structure
                     .fields
                     .iter()
-                    .map(|field| ty_lifetimes(&field.ty))
+                    .map(|field| ty_lifetimes(program, &field.ty))
                     .collect(),
                 invariants: structure.invariants.len(),
             });
@@ -585,7 +670,7 @@ impl ModuleInterface {
                             variant
                                 .fields
                                 .iter()
-                                .map(|field| ty_lifetimes(&field.ty))
+                                .map(|field| ty_lifetimes(program, &field.ty))
                                 .collect(),
                         )
                     })
@@ -809,7 +894,7 @@ impl ModuleInterface {
             traits,
             consts,
             drops,
-            abi_version: 8,
+            abi_version: 9,
         }
     }
 
@@ -885,11 +970,12 @@ impl ModuleInterface {
     /// elided lifetimes and higher-ranked callback binders.
     pub fn check_call_lifetimes_with_types(
         &self,
+        program: &HirProgram,
         function: &InterfaceFunction,
         argument_types: &[Ty],
         result_type: &Ty,
     ) -> Result<(), String> {
-        let result_lifetimes = ty_lifetimes(result_type);
+        let result_lifetimes = ty_lifetimes(program, result_type);
         for lifetime in &function.return_lifetimes {
             let Some((_, sources)) = function
                 .return_from_params
@@ -911,9 +997,22 @@ impl ModuleInterface {
                         "callee return lifetime `{lifetime}` refers to missing argument {source}"
                     ));
                 };
-                let actual = ty_lifetimes(argument);
-                if actual.is_empty() || actual.iter().any(|value| value == "_") {
-                    if !ty_contains_reference(argument) {
+                let actual = ty_lifetimes(program, argument);
+                let formal_has_reference = function
+                    .param_has_reference
+                    .get(*source)
+                    .copied()
+                    .unwrap_or(false);
+                if actual.is_empty() {
+                    if formal_has_reference || ty_contains_reference(argument) {
+                        return Err(format!(
+                            "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
+                        ));
+                    }
+                    continue;
+                }
+                if actual.iter().any(|value| value == "_") {
+                    if !formal_has_reference && !ty_contains_reference(argument) {
                         return Err(format!(
                             "callee return lifetime `{lifetime}` is inferred from non-reference argument {source}"
                         ));
@@ -1046,13 +1145,14 @@ pub fn check_cross_module_lifetimes(
     }
     for function in program.functions.values() {
         if let Some(body) = &function.body {
-            walk_lifetime_block(body, function, interfaces, &mut diagnostics);
+            walk_lifetime_block(program, body, function, interfaces, &mut diagnostics);
         }
     }
     diagnostics
 }
 
 fn walk_lifetime_block(
+    program: &HirProgram,
     block: &HirBlock,
     caller: &HirFunction,
     interfaces: &BTreeMap<String, ModuleInterface>,
@@ -1062,35 +1162,38 @@ fn walk_lifetime_block(
         match &statement.kind {
             HirStmtKind::Let { init, .. } => {
                 if let Some(init) = init {
-                    walk_lifetime_expr(init, caller, interfaces, diagnostics);
+                    walk_lifetime_expr(program, init, caller, interfaces, diagnostics);
                 }
             }
-            HirStmtKind::Expr(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+            HirStmtKind::Expr(expr) => {
+                walk_lifetime_expr(program, expr, caller, interfaces, diagnostics)
+            }
             HirStmtKind::Return(expr) => {
                 if let Some(expr) = expr {
-                    walk_lifetime_expr(expr, caller, interfaces, diagnostics);
+                    walk_lifetime_expr(program, expr, caller, interfaces, diagnostics);
                 }
             }
             HirStmtKind::While { condition, body } => {
-                walk_lifetime_expr(condition, caller, interfaces, diagnostics);
-                walk_lifetime_block(body, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, condition, caller, interfaces, diagnostics);
+                walk_lifetime_block(program, body, caller, interfaces, diagnostics);
             }
             HirStmtKind::For { iter, body, .. } => {
-                walk_lifetime_expr(iter, caller, interfaces, diagnostics);
-                walk_lifetime_block(body, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, iter, caller, interfaces, diagnostics);
+                walk_lifetime_block(program, body, caller, interfaces, diagnostics);
             }
             HirStmtKind::Loop { body } => {
-                walk_lifetime_block(body, caller, interfaces, diagnostics)
+                walk_lifetime_block(program, body, caller, interfaces, diagnostics)
             }
             HirStmtKind::Break | HirStmtKind::Continue => {}
         }
     }
     if let Some(tail) = &block.tail {
-        walk_lifetime_expr(tail, caller, interfaces, diagnostics);
+        walk_lifetime_expr(program, tail, caller, interfaces, diagnostics);
     }
 }
 
 fn walk_lifetime_place(
+    program: &HirProgram,
     place: &HirPlace,
     caller: &HirFunction,
     interfaces: &BTreeMap<String, ModuleInterface>,
@@ -1098,16 +1201,19 @@ fn walk_lifetime_place(
 ) {
     match place {
         HirPlace::Local(_) => {}
-        HirPlace::Field { base, .. } => walk_lifetime_place(base, caller, interfaces, diagnostics),
-        HirPlace::Index { base, index } => {
-            walk_lifetime_place(base, caller, interfaces, diagnostics);
-            walk_lifetime_expr(index, caller, interfaces, diagnostics);
+        HirPlace::Field { base, .. } => {
+            walk_lifetime_place(program, base, caller, interfaces, diagnostics)
         }
-        HirPlace::Deref(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+        HirPlace::Index { base, index } => {
+            walk_lifetime_place(program, base, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, index, caller, interfaces, diagnostics);
+        }
+        HirPlace::Deref(expr) => walk_lifetime_expr(program, expr, caller, interfaces, diagnostics),
     }
 }
 
 fn walk_lifetime_expr(
+    program: &HirProgram,
     expr: &HirExpr,
     caller: &HirFunction,
     interfaces: &BTreeMap<String, ModuleInterface>,
@@ -1127,9 +1233,9 @@ fn walk_lifetime_expr(
                                 .iter()
                                 .map(|argument| argument.ty.clone())
                                 .collect::<Vec<_>>();
-                            if let Err(message) = interface
-                                .check_call_lifetimes_with_types(signature, &arguments, &expr.ty)
-                            {
+                            if let Err(message) = interface.check_call_lifetimes_with_types(
+                                program, signature, &arguments, &expr.ty,
+                            ) {
                                 let mut diagnostic = Diagnostic::error(
                                     "B126",
                                     format!(
@@ -1148,71 +1254,73 @@ fn walk_lifetime_expr(
                 }
             }
             for arg in args {
-                walk_lifetime_expr(arg, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, arg, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Array(items)
         | HirExprKind::StructLit { fields: items, .. }
         | HirExprKind::EnumCtor { fields: items, .. } => {
             for item in items {
-                walk_lifetime_expr(item, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, item, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Field { base, .. } => {
-            walk_lifetime_expr(base, caller, interfaces, diagnostics)
+            walk_lifetime_expr(program, base, caller, interfaces, diagnostics)
         }
         HirExprKind::Index { base, index } => {
-            walk_lifetime_expr(base, caller, interfaces, diagnostics);
-            walk_lifetime_expr(index, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, base, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, index, caller, interfaces, diagnostics);
         }
         HirExprKind::Unary { expr, .. }
         | HirExprKind::Cast { expr }
         | HirExprKind::Borrow { expr, .. }
         | HirExprKind::Deref(expr)
         | HirExprKind::Await(expr)
-        | HirExprKind::Old(expr) => walk_lifetime_expr(expr, caller, interfaces, diagnostics),
+        | HirExprKind::Old(expr) => {
+            walk_lifetime_expr(program, expr, caller, interfaces, diagnostics)
+        }
         HirExprKind::Binary { lhs, rhs, .. } => {
-            walk_lifetime_expr(lhs, caller, interfaces, diagnostics);
-            walk_lifetime_expr(rhs, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, lhs, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, rhs, caller, interfaces, diagnostics);
         }
         HirExprKind::Assign { target, value, .. } => {
-            walk_lifetime_place(target, caller, interfaces, diagnostics);
-            walk_lifetime_expr(value, caller, interfaces, diagnostics);
+            walk_lifetime_place(program, target, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, value, caller, interfaces, diagnostics);
         }
         HirExprKind::If {
             condition,
             then_block,
             else_branch,
         } => {
-            walk_lifetime_expr(condition, caller, interfaces, diagnostics);
-            walk_lifetime_block(then_block, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, condition, caller, interfaces, diagnostics);
+            walk_lifetime_block(program, then_block, caller, interfaces, diagnostics);
             if let Some(branch) = else_branch {
-                walk_lifetime_expr(branch, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, branch, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Match { scrutinee, arms } => {
-            walk_lifetime_expr(scrutinee, caller, interfaces, diagnostics);
+            walk_lifetime_expr(program, scrutinee, caller, interfaces, diagnostics);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
-                    walk_lifetime_expr(guard, caller, interfaces, diagnostics);
+                    walk_lifetime_expr(program, guard, caller, interfaces, diagnostics);
                 }
-                walk_lifetime_expr(&arm.body, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, &arm.body, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
-            walk_lifetime_block(block, caller, interfaces, diagnostics)
+            walk_lifetime_block(program, block, caller, interfaces, diagnostics)
         }
         HirExprKind::Closure { captures, .. } => {
             for capture in captures {
-                walk_lifetime_expr(&capture.source, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, &capture.source, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Range { start, end, .. } => {
             if let Some(start) = start {
-                walk_lifetime_expr(start, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, start, caller, interfaces, diagnostics);
             }
             if let Some(end) = end {
-                walk_lifetime_expr(end, caller, interfaces, diagnostics);
+                walk_lifetime_expr(program, end, caller, interfaces, diagnostics);
             }
         }
         HirExprKind::Int { .. }

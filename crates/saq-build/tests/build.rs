@@ -655,6 +655,105 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_nested_aggregate_lifetimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "nestedlifetime"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.nested;
+export struct Inner { value: &i64; }
+export struct Outer { inner: Inner; }
+export fn wrap(value: &i64) -> Outer effect pure {
+    return Outer { inner: Inner { value: value } };
+}
+export fn pick(outer: &Outer) -> &i64 effect pure {
+    return outer.inner.value;
+}
+export struct Holder<'a> { value: &'a i64; }
+export struct Envelope<'a> { holder: Holder<'a>; }
+export fn wrap_explicit<'a>(value: &'a i64) -> Envelope<'a> effect pure {
+    return Envelope { holder: Holder { value: value } };
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.nested;
+fn use_elided(value: &i64) -> i64 {
+    let outer = lib.nested.wrap(value);
+    let picked = lib.nested.pick(&outer);
+    return *picked + *outer.inner.value;
+}
+fn use_explicit<'a>(value: &'a i64) -> i64 {
+    let envelope = lib.nested.wrap_explicit(value);
+    return *envelope.holder.value;
+}
+export fn main() -> i64 {
+    let value: i64 = 21;
+    print(use_elided(&value));
+    print("\n");
+    print(use_explicit(&value));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("nestedlifetime");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "42\n21\n");
+
+    let interface = std::fs::read_to_string(root.join(".saq/interfaces/lib_nested.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let wrap = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "wrap")
+        .expect("wrap interface");
+    assert_eq!(wrap["return_lifetimes"], serde_json::json!(["_"]));
+    assert_eq!(wrap["return_from_params"], serde_json::json!([["_", [0]]]));
+    assert_eq!(wrap["param_has_reference"], serde_json::json!([true]));
+    assert_eq!(wrap["ret"], "Outer");
+
+    let wrap_explicit = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "wrap_explicit")
+        .expect("wrap_explicit interface");
+    assert_eq!(wrap_explicit["return_lifetimes"], serde_json::json!(["'a"]));
+    assert_eq!(
+        wrap_explicit["return_from_params"],
+        serde_json::json!([["'a", [0]]])
+    );
+
+    let outer = interface["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|structure| structure["name"] == "Outer")
+        .expect("Outer interface");
+    assert_eq!(outer["field_lifetimes"], serde_json::json!([["_"]]));
+    let envelope = interface["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|structure| structure["name"] == "Envelope")
+        .expect("Envelope interface");
+    assert_eq!(envelope["field_lifetimes"], serde_json::json!([["'a"]]));
+}
+
+#[test]
 fn cross_module_const_gat_parameters() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -710,7 +809,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(8)
+        Some(9)
     );
     let buffer = interface["traits"]
         .as_array()
@@ -787,7 +886,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|value| value.as_u64()),
-        Some(8)
+        Some(9)
     );
     let borrow = interface["functions"]
         .as_array()
@@ -1135,7 +1234,7 @@ export fn main() -> i64 {
         interface
             .get("abi_version")
             .and_then(|version| version.as_u64()),
-        Some(8)
+        Some(9)
     );
 }
 
