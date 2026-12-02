@@ -3633,7 +3633,7 @@ fn main() -> i64 { return run(3); }
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
 
     let negative = positive
-        .replace("i - j <= 5", "i - j <= -1")
+        .replace("choose(i - j <= 5", "choose(i - j <= -1")
         .replace("app.diff", "app.diff_bad");
     let result = compile_units(
         vec![
@@ -3772,6 +3772,72 @@ fn main() -> i64 { return run(0, 0, 0, 0, 3); }
     assert!(
         result.diagnostics.iter().any(|d| d.code == "B004"),
         "symbolic-offset difference matrix was incorrectly strengthened: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn parameterized_offset_five_local_matrix_reasoning() {
+    let library = r#"module lib.paramoffset;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let positive = r#"module app.param;
+import lib.paramoffset;
+fn run(a: i64, b: i64, c: i64, d: i64, e: i64, offset: i64, bound: i64) -> i64 {
+    let mut i: i64 = a;
+    let mut j: i64 = b;
+    let mut k: i64 = c;
+    let mut l: i64 = d;
+    let mut m: i64 = e;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if offset <= 5 && i - j <= offset && j - k <= offset && k - l <= offset && l - m <= offset {
+        while i < bound {
+            i = i + 1;
+            j = j + 1;
+            k = k + 1;
+            l = l + 1;
+            m = m + 1;
+        }
+        let selected = lib.paramoffset.choose(i - m <= 20, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(0, 0, 0, 0, 0, 5, 3); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", positive),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let negative = positive
+        .replace("i - m <= 20", "i - m <= 19")
+        .replace("app.param", "app.param_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", negative),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "parameterized offset matrix was incorrectly strengthened: {:?}",
         result.diagnostics
     );
 }

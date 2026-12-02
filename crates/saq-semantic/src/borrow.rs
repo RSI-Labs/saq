@@ -1184,6 +1184,16 @@ fn loop_offset_value(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<i
     }
 }
 
+fn loop_offset_bound(expr: &HirExpr, state: Option<&LoopValueState>, upper: bool) -> Option<i128> {
+    let state = state?;
+    let bounds = loop_eval_int_bounds(expr, state);
+    if upper {
+        bounds.1
+    } else {
+        bounds.0
+    }
+}
+
 fn loop_linear_side(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<(LocalId, i128)> {
     match &expr.kind {
         HirExprKind::Local(slot) => Some((*slot, 0)),
@@ -1209,10 +1219,10 @@ fn loop_linear_side(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<(L
             lhs,
             rhs,
         } => {
-            if let HirExprKind::Local(slot) = &lhs.kind {
-                if let Some(offset) = loop_offset_value(rhs, state) {
-                    return Some((*slot, -offset));
-                }
+            if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
+                (&lhs.kind, &rhs.kind)
+            {
+                return Some((*slot, -(*value as i128)));
             }
             None
         }
@@ -1238,9 +1248,17 @@ fn loop_difference_fact(
     } = &lhs.kind
     {
         if let (HirExprKind::Local(left), HirExprKind::Local(right)) = (&left.kind, &right.kind) {
-            if let Some(offset) = loop_offset_value(rhs, state) {
-                return Some((*left, *right, offset));
-            }
+            let offset = match _op {
+                InferredCompareOp::Eq => loop_offset_value(rhs, state)?,
+                InferredCompareOp::Le | InferredCompareOp::Lt => {
+                    loop_offset_bound(rhs, state, true)?
+                }
+                InferredCompareOp::Ge | InferredCompareOp::Gt => {
+                    loop_offset_bound(rhs, state, false)?
+                }
+                InferredCompareOp::Ne => return None,
+            };
+            return Some((*left, *right, offset));
         }
     }
     None
@@ -2654,8 +2672,32 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn assume(&mut self, condition: &HirExpr, truth: bool) {
-        if let Some(predicate) = self.caller_predicate(condition) {
-            self.assume_predicate(&predicate, truth);
+        match &condition.kind {
+            HirExprKind::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            } if truth => {
+                self.assume(lhs, true);
+                self.assume(rhs, true);
+            }
+            HirExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } if !truth => {
+                self.assume(lhs, false);
+                self.assume(rhs, false);
+            }
+            HirExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => self.assume(expr, !truth),
+            _ => {
+                if let Some(predicate) = self.caller_predicate(condition) {
+                    self.assume_predicate(&predicate, truth);
+                }
+            }
         }
     }
 

@@ -1878,6 +1878,76 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_parameterized_offset_five_local_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "paramoffset"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.paramoffset;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.paramoffset;
+fn run(a: i64, b: i64, c: i64, d: i64, e: i64, offset: i64, bound: i64) -> i64 {
+    let mut i: i64 = a;
+    let mut j: i64 = b;
+    let mut k: i64 = c;
+    let mut l: i64 = d;
+    let mut m: i64 = e;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if offset <= 5 && i - j <= offset && j - k <= offset && k - l <= offset && l - m <= offset {
+        while i < bound {
+            i = i + 1;
+            j = j + 1;
+            k = k + 1;
+            l = l + 1;
+            m = m + 1;
+        }
+        let selected = lib.paramoffset.choose(i - m <= 20, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(run(0, 0, 0, 0, 0, 5, 3));
+    print("\n");
+    print(run(0, 0, 0, 0, 0, 5, 0));
+    print("\n");
+    print(run(0, 0, 0, 0, 0, 6, 3));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("paramoffset");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "91\n90\n0\n91\n90\n0\n0\n");
+}
+
+#[test]
 fn cross_module_relational_loop_facts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

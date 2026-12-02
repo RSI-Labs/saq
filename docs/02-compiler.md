@@ -149,7 +149,10 @@ union-find-style table with occurs check.
   over local pairs), so `i <= j` plus `j <= k` yields `i <= k` for three-local
   loop invariants. A local whose value is exactly known can serve as a symbolic
   offset during guard parsing: `offset = 5` plus three `<= offset` edges yields
-  `i - l <= 15` across four updated locals. Relational helper predicates use
+  `i - l <= 15` across four updated locals. If the offset is a runtime local
+  bounded from above (`offset <= 5`), the same parser uses its upper bound and
+  five chained edges prove `i - m <= 20` across five updated locals. Relational
+  helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

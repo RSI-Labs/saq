@@ -68,8 +68,9 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Parameterized difference constraints with unknown symbolic offsets, 5+ local
-  matrices, non-pairwise affine invariants, and SMT/heap predicates.
+- Difference constraints with fully relational/symbolic offsets (not just
+  bounded runtime offsets), still larger 6+ local matrices, non-pairwise affine
+  invariants, and SMT/heap predicates.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry operations, root-signed global key rotation/revocation
   and key transparency beyond pinned multi-region key rings.

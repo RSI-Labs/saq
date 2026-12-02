@@ -234,6 +234,12 @@ Symbolic-offset four-local coverage
 `symbolic_offset_four_local_difference_matrix`) uses `offset: i64 = 5` in
 `i - j <= offset`, `j - k <= offset`, `k - l <= offset`, updates all four
 locals, and proves `i - l <= 15` through closure; `i - l <= 14` is rejected.
+Parameterized-offset five-local coverage
+(`cross_module_parameterized_offset_five_local_matrix` and
+`parameterized_offset_five_local_matrix_reasoning`) uses a runtime
+`offset: i64` with `offset <= 5`, five chained differences
+`i - j <= offset` ... `l - m <= offset`, updates all five locals, and proves
+`i - m <= 20`; `i - m <= 19` is rejected.
 Static-contract coverage (`static_precondition_verification`,
 `static_postcondition_verification`, `static_loop_invariant_contract_verification`)
 verifies non-constant cross-module preconditions at call sites (guarded dynamic
@@ -372,7 +378,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 201 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 203 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -400,14 +406,14 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 27 lifetime-interface cross-module tests + 3 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
-| build | 3 unit + 51 integration + 1 cross-version integration |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 28 lifetime-interface cross-module tests + 3 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
+| build | 3 unit + 52 integration + 1 cross-version integration |
 | server | 12 integration |
 | fmt | 4 (format/idempotence/doc-comment/all-case/options round-trip) |
 | lsp | 9 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 5 (fmt, fmt options, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 202 Rust test functions (201 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 204 Rust test functions (203 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert

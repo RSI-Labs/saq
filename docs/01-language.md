@@ -294,7 +294,9 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   updating all three locals. Four-local symbolic offsets are supported too:
   with `offset = 5`, guards `i - j <= offset`, `j - k <= offset`,
   `k - l <= offset` imply `i - l <= 15` across updates of all four locals.
-  Bool helpers
+  A runtime offset local with an upper bound works too: `offset <= 5` plus five
+  chained `local - local <= offset` guards proves `i - m <= 20` for five
+  updated locals. Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 
