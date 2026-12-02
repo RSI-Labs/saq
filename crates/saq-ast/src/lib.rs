@@ -11,6 +11,8 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Path {
     pub segments: Vec<String>,
+    /// Lifetime arguments on trait paths, e.g. `Borrow<'a>`.
+    pub lifetimes: Vec<String>,
     pub span: Span,
 }
 
@@ -18,6 +20,7 @@ impl Path {
     pub fn new(segments: impl IntoIterator<Item = String>, span: Span) -> Self {
         Self {
             segments: segments.into_iter().collect(),
+            lifetimes: Vec::new(),
             span,
         }
     }
@@ -25,6 +28,7 @@ impl Path {
     pub fn single(name: impl Into<String>, span: Span) -> Self {
         Self {
             segments: vec![name.into()],
+            lifetimes: Vec::new(),
             span,
         }
     }
@@ -38,7 +42,19 @@ impl Path {
     }
 
     pub fn display(&self) -> String {
-        self.segments.join(".")
+        let mut text = self.segments.join(".");
+        if !self.lifetimes.is_empty() {
+            text.push('<');
+            for (index, lifetime) in self.lifetimes.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push('\'');
+                text.push_str(lifetime);
+            }
+            text.push('>');
+        }
+        text
     }
 }
 

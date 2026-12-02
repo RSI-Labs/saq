@@ -22,7 +22,7 @@ cargo build --workspace
 | 函数 | 普通/导出/async/unsafe 函数、泛型函数、trait 方法、无捕获/有捕获 Lambda、显式捕获、按值/按引用捕获 |
 | 控制流 | `if/else` 表达式、`while`、`for`（range/array/slice/string）、`loop`、`break`、`continue`、`return`、穷尽 `match`、guard、or-pattern、struct-variant pattern |
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、trait bounds、supertrait 继承、associated types/associated-type bounds、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics |
-| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
+| 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
 | Contract | `requires`、`ensures`、`result`、`old(...)`、运行期/关闭模式、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
@@ -181,8 +181,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 45 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function and trait bounds、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
-- 75 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
+- 45 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds and lifetime-parameterized trait paths、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 79 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror failover、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
 - 跨模块泛型 dictionary ABI：opaque `identity<T>`、`apply<T: Scale>` 经 `erased_symbol`/dictionary 调用，合同泛型回退单态化，并检查 module IR/interface JSON；
@@ -229,7 +229,7 @@ draft/                  原始设计稿
 - `for` range/array/slice/string 循环的 index/end/pointer/len 状态进入 async frame，因此 header/body 都可以 await；async `requires`/`ensures` 和 `old(...)` snapshot 也支持 await。
 - package 依赖支持 path 与 HTTP/HTTPS registry；registry 使用 semver、BLAKE3 checksum、Ed25519 签名、bearer auth、mirror fallback、`saq.lock` 和 `saq vendor`，但还没有公共 hosted registry 服务或 mirror 自动发现。
 - 没有 tuples、class、继承、operator overloading、隐式转换、隐式 import（符合 draft exclusion）。
-- 函数/struct/type path 支持显式 lifetime 参数与 `&'a T` / `&'a mut T` 标注；`'a: 'b` bounds（含 where 子句）参与返回 lifetime 检查，类型参数 `T: 'a` 在泛型函数调用和 named-type 实例化处校验，named-type lifetime args 会替换进 struct field 类型，`for<'a> fn(...) -> ...` higher-ranked function types 会进入 HIR/ABI 并参与 NLL 返回值传播，`T: for<'a> Trait` 形式的 higher-ranked trait bound 也会保留并参与 bound 检查。带 lifetime 参数的 higher-ranked trait bound（`for<'a> Trait<'a>`）和跨外部 crate 的 whole-program lifetime 推理仍未实现。
+- 函数/struct/type path 支持显式 lifetime 参数与 `&'a T` / `&'a mut T` 标注；`'a: 'b` bounds（含 where 子句）参与返回 lifetime 检查，类型参数 `T: 'a` 在泛型函数调用和 named-type 实例化处校验，named-type lifetime args 会替换进 struct field 类型，`for<'a> fn(...) -> ...` higher-ranked function types 会进入 HIR/ABI 并参与 NLL 返回值传播，`T: for<'a> Trait<'a>` 形式的 higher-ranked trait bound 及 lifetime-parameterized trait path 会保留并参与 impl/bound 检查。Lifetime-parameterized trait objects（`dyn Trait<'a>` 的完整方法生命周期建模）和跨外部 crate 的 whole-program lifetime 推理仍未实现。
 - trait 支持 default methods、associated types、associated-type bounds、supertrait 继承，以及 generic bound 上的 `T.Item` projection；specialization、trait upcasting 和更复杂的 projection 仍不支持。
 - remote worker 执行循环、HTTPS、bearer-token auth、capability/capacity 调度已实现；worker 会在本机运行 clang 编译提交的源码，仍需部署在受控网络并为 worker 配置 OS 级 sandbox。高级配额、跨区域调度和 hosted registry/TLS mirror 仍是后续工作。
 - LSP/language server 尚未实现；当前工具链提供 check/abi/hir/test/build/server。

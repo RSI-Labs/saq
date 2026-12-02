@@ -9,16 +9,19 @@ fn explicit_lifetimes_survive_hir_and_interface() {
     let source = r#"module test.lifetimeapi;
 export struct Borrowed<'a> { value: &'a i64; }
 export struct Holder<'a> { value: &'a i64; }
-export trait Borrow {
-    fn borrow(self: &Self) -> &i64;
+export trait Borrow<'a> {
+    fn borrow(self: &'a Self) -> &'a i64;
 }
 export struct Sample { value: i64; }
-impl Borrow for Sample {
-    fn borrow(self: &Sample) -> &i64 effect pure { return &self.value; }
+impl<'a> Borrow<'a> for Sample {
+    fn borrow(self: &'a Sample) -> &'a i64 effect pure { return &self.value; }
 }
-export fn borrow_value<T: for<'a> Borrow>(value: T) -> i64 effect pure {
+export fn borrow_value<T: for<'a> Borrow<'a>>(value: T) -> i64 effect pure {
     let reference = value.borrow();
     return *reference;
+}
+export fn get_bound<'x, T: Borrow<'x>>(value: &'x T) -> &'x i64 effect pure {
+    return value.borrow();
 }
 export fn identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return value;
@@ -117,6 +120,29 @@ fn main() -> i64 { return 0; }
         .expect("T generic");
     assert_eq!(higher_ranked.higher_ranked_bounds.len(), 1);
     assert_eq!(higher_ranked.higher_ranked_bounds[0].0, vec!["a"]);
+    let get_bound = program
+        .functions
+        .values()
+        .find(|function| function.name == "get_bound")
+        .expect("get_bound function");
+    let get_bound_generic = get_bound
+        .generics
+        .iter()
+        .find(|generic| generic.name == "T")
+        .expect("get_bound T generic");
+    assert_eq!(get_bound_generic.bound_lifetimes[0][0].name(), Some("x"));
+    let borrow_impl = program
+        .impls
+        .iter()
+        .find(|implementation| {
+            implementation
+                .trait_id
+                .as_deref()
+                .map(|trait_id| trait_id.ends_with("::Borrow"))
+                .unwrap_or(false)
+        })
+        .expect("Borrow impl");
+    assert_eq!(borrow_impl.trait_lifetimes[0].name(), Some("a"));
 
     let field_get = program
         .functions
@@ -214,7 +240,26 @@ fn main() -> i64 { return 0; }
         vec![(
             "T".to_string(),
             vec!["'a".to_string()],
-            "Borrow".to_string()
+            "Borrow<'a>".to_string()
+        )]
+    );
+    let borrow_trait_interface = interface
+        .traits
+        .iter()
+        .find(|trait_def| trait_def.name == "Borrow")
+        .expect("Borrow trait interface");
+    assert_eq!(borrow_trait_interface.generics, vec!["'a"]);
+    let get_bound_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "get_bound")
+        .expect("get_bound interface");
+    assert_eq!(
+        get_bound_interface.trait_bounds,
+        vec![(
+            "T".to_string(),
+            vec!["'x".to_string()],
+            "Borrow<'x>".to_string()
         )]
     );
     let holder_interface = interface

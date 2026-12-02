@@ -81,9 +81,11 @@ input/output boundary and can be cached independently.
    bounds survive HIR/interface serialization and participate in return checks;
    type-parameter bounds (`T: 'a`) are checked at generic call sites and named
    type lifetime arguments substitute into field types. `for<'a> fn(...)` types
-   preserve their binders in HIR/interface metadata and drive return-loan
-   propagation. Disjoint field/index places and function-reference summaries are
-   supported; higher-ranked trait bounds and whole-program propagation across
+   and `Trait<'a>` / `for<'a> Trait<'a>` paths preserve their binders and lifetime
+   arguments in HIR/interface metadata; HR function types drive return-loan
+   propagation and trait-bound lifetimes participate in method substitution.
+   Disjoint field/index places and function-reference summaries are supported;
+   lifetime-parameterized trait objects and whole-program propagation across
    external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor

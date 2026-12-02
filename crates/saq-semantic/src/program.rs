@@ -460,6 +460,7 @@ impl ProgramContext {
                 name: "Self".into(),
                 kind: GenericKind::Type,
                 bounds: Vec::new(),
+                bound_lifetimes: Vec::new(),
                 higher_ranked_bounds: Vec::new(),
                 lifetime_bounds: Vec::new(),
                 span: decl.span,
@@ -931,8 +932,24 @@ impl ProgramContext {
                 );
             }
         }
+        let trait_lifetimes = if let Some(trait_id) = &trait_id {
+            let allowed = generics
+                .iter()
+                .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                .map(|generic| generic.name.clone())
+                .collect::<Vec<_>>();
+            let lifetimes = decl
+                .trait_path
+                .as_ref()
+                .map(|path| path.lifetimes.clone())
+                .unwrap_or_default();
+            self.resolve_bound_lifetimes(trait_id, &lifetimes, &allowed, decl.span)
+        } else {
+            Vec::new()
+        };
         let implementation = HirImpl {
             trait_id: trait_id.clone(),
+            trait_lifetimes,
             self_ty: self_ty.clone(),
             generics: generics.clone(),
             associated_types: associated_types.clone(),
@@ -1168,9 +1185,19 @@ impl ProgramContext {
                 GenericParamKind::Lifetime => GenericKind::Lifetime,
             };
             let mut bounds = Vec::new();
+            let mut bound_lifetimes = Vec::new();
             for bound in &param.bounds {
                 match self.resolve_trait_id(module, bound) {
-                    Ok(Some(id)) => bounds.push(id),
+                    Ok(Some(id)) => {
+                        let lifetimes = self.resolve_bound_lifetimes(
+                            &id,
+                            &bound.lifetimes,
+                            &lifetime_names,
+                            bound.span,
+                        );
+                        bounds.push(id);
+                        bound_lifetimes.push(lifetimes);
+                    }
                     Ok(None) => self.error(
                         "S019",
                         format!("trait bound `{}` was not found", bound.display()),
@@ -1183,10 +1210,19 @@ impl ProgramContext {
             for bound in &param.higher_ranked_bounds {
                 match self.resolve_trait_id(module, &bound.path) {
                     Ok(Some(id)) => {
+                        let mut allowed = lifetime_names.clone();
+                        allowed.extend(bound.binders.iter().cloned());
+                        let lifetimes = self.resolve_bound_lifetimes(
+                            &id,
+                            &bound.path.lifetimes,
+                            &allowed,
+                            bound.span,
+                        );
                         if !bounds.contains(&id) {
                             bounds.push(id.clone());
+                            bound_lifetimes.push(lifetimes.clone());
                         }
-                        higher_ranked_bounds.push((bound.binders.clone(), id));
+                        higher_ranked_bounds.push((bound.binders.clone(), id, lifetimes));
                     }
                     Ok(None) => self.error(
                         "S019",
@@ -1200,6 +1236,7 @@ impl ProgramContext {
                 name: param.name.clone(),
                 kind,
                 bounds,
+                bound_lifetimes,
                 higher_ranked_bounds,
                 lifetime_bounds: param.lifetime_bounds.clone(),
                 span: param.span,
@@ -1730,6 +1767,59 @@ impl ProgramContext {
         args.iter()
             .map(|arg| self.resolve_type(module, arg, generics, self_ty, depth + 1))
             .collect()
+    }
+
+    fn resolve_bound_lifetimes(
+        &mut self,
+        trait_id: &str,
+        lifetimes: &[String],
+        allowed: &[String],
+        span: Span,
+    ) -> Vec<crate::ty::Lifetime> {
+        let declared = self
+            .hir
+            .traits
+            .get(trait_id)
+            .map(|trait_def| {
+                trait_def
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                    .count()
+            })
+            .unwrap_or(0);
+        let mut resolved = Vec::new();
+        if lifetimes.is_empty() {
+            resolved.extend(std::iter::repeat_n(
+                crate::ty::Lifetime::default(),
+                declared,
+            ));
+            return resolved;
+        }
+        if lifetimes.len() != declared {
+            self.error(
+                "S055",
+                format!(
+                    "trait `{trait_id}` expects {declared} lifetime argument(s), found {}",
+                    lifetimes.len()
+                ),
+                span,
+            );
+            return resolved;
+        }
+        for name in lifetimes {
+            if name == "static" || allowed.iter().any(|allowed| allowed == name) {
+                resolved.push(crate::ty::Lifetime::named(name));
+            } else {
+                self.error(
+                    "S054",
+                    format!("unknown lifetime `'{name}` in trait bound"),
+                    span,
+                );
+                resolved.push(crate::ty::Lifetime::default());
+            }
+        }
+        resolved
     }
 
     fn resolve_lifetime_args(

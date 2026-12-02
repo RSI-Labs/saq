@@ -4,7 +4,7 @@
 //! `Ty::Param`/`ArraySize::Param`, and the backend substitutes them when it
 //! instantiates a function or type.
 
-use crate::ty::{ArraySize, Subst, Ty, TypePath};
+use crate::ty::{ArraySize, Lifetime, Subst, Ty, TypePath};
 use saq_ast::{AssignOp, BinaryOp, LiteralPattern, PrimitiveType, UnaryOp};
 use saq_common::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -267,8 +267,10 @@ pub struct GenericInfo {
     pub name: String,
     pub kind: GenericKind,
     pub bounds: Vec<TraitId>,
+    /// Lifetime arguments parallel to `bounds`.
+    pub bound_lifetimes: Vec<Vec<Lifetime>>,
     /// Bounds introduced with `for<'a> Trait`.
-    pub higher_ranked_bounds: Vec<(Vec<String>, TraitId)>,
+    pub higher_ranked_bounds: Vec<(Vec<String>, TraitId, Vec<Lifetime>)>,
     /// Outlives bounds such as `'a: 'b` on a lifetime parameter.
     pub lifetime_bounds: Vec<String>,
     pub span: Span,
@@ -413,6 +415,7 @@ pub struct HirTraitMethod {
 #[derive(Clone, Debug)]
 pub struct HirImpl {
     pub trait_id: Option<TraitId>,
+    pub trait_lifetimes: Vec<Lifetime>,
     pub self_ty: Ty,
     pub generics: Vec<GenericInfo>,
     pub associated_types: BTreeMap<String, Ty>,

@@ -60,7 +60,7 @@ zero net allocations.
 
 ### 4. Error diagnostics
 
-`crates/saq-driver/tests/errors.rs` exercises 75 stable diagnostics:
+`crates/saq-driver/tests/errors.rs` exercises 79 stable diagnostics:
 
 - type mismatch, unknown type/variable/field, arg count, array length;
 - use after move, alias/borrow conflicts, immutable assignment, mutable borrow
@@ -69,7 +69,8 @@ zero net allocations.
   names (`S050`), lifetime-argument arity (`S051`), unknown lifetime bounds
   (`S052`), return lifetimes not tied to a matching parameter (`B014`), and
   type-argument lifetime-bound failures (`B015`), duplicate higher-ranked
-  binders (`S053`), and malformed higher-ranked types (`P025`);
+  binders (`S053`), malformed higher-ranked types (`P025`), unknown trait-bound
+  lifetimes (`S054`), and trait lifetime-argument arity (`S055`);
 - non-exhaustive match;
 - hidden/public effects, FFI without unsafe, raw deref without unsafe;
 - generic inference failures, trait-bound failures, missing trait methods
@@ -180,10 +181,10 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (44 programs + @test file, via `saq test`) + errors (75 cases) + 4 stress/codegen + lifetime HIR/interface test |
+| driver | native conformance (44 programs + @test file, via `saq test`) + errors (79 cases) + 4 stress/codegen + lifetime HIR/interface test |
 | build | 3 unit + 13 integration |
 | server | 12 integration |
-| **Total test functions** | 103 Rust test functions (102 passed, 1 native-conformance runner ignored) + 45 native conformance programs + 75 diagnostic cases + fuzz |
+| **Total test functions** | 103 Rust test functions (102 passed, 1 native-conformance runner ignored) + 45 native conformance programs + 79 diagnostic cases + fuzz |
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.

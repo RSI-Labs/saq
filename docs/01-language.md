@@ -217,8 +217,15 @@ match status {
   fn call<T: for<'a> Borrow>(value: T) -> i64 { ... }
   ```
   The binder is preserved in HIR/ABI and the underlying trait bound is checked.
-  Traits with lifetime arguments in the bound (`for<'a> Trait<'a>`) are not yet
-  implemented.
+  Traits may carry lifetime parameters and bounds may bind them:
+  ```saq
+  trait Borrow<'a> { fn borrow(self: &'a Self) -> &'a i64; }
+  impl<'a> Borrow<'a> for Sample { ... }
+  fn call<T: for<'a> Borrow<'a>>(value: T) -> i64 { ... }
+  ```
+  Trait lifetime arguments participate in impl arity/name validation and method
+  signature substitution. Full lifetime-parameterized trait objects (`dyn
+  Trait<'a>`) still need deeper vtable lifetime modelling.
 - Rules enforced:
   - use after move;
   - move while borrowed;

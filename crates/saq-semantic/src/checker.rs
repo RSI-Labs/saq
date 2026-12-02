@@ -3656,23 +3656,50 @@ impl<'a> FunctionChecker<'a> {
         if let Ty::Param(name) = &base_ty {
             let direct_bounds = if name.contains('.') {
                 self.projection_bounds(name)
+                    .into_iter()
+                    .map(|id| (id, Vec::new()))
+                    .collect::<Vec<_>>()
             } else {
                 self.info
                     .generics
                     .iter()
                     .find(|generic| &generic.name == name)
-                    .map(|generic| generic.bounds.clone())
+                    .map(|generic| {
+                        generic
+                            .bounds
+                            .iter()
+                            .enumerate()
+                            .map(|(index, bound)| {
+                                (
+                                    bound.clone(),
+                                    generic
+                                        .bound_lifetimes
+                                        .get(index)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default()
             };
             let mut bounds = Vec::new();
-            for bound in direct_bounds {
+            for (bound, lifetimes) in direct_bounds {
                 for id in trait_closure(&self.ctx.hir, &bound) {
-                    if !bounds.contains(&id) {
-                        bounds.push(id);
+                    if !bounds
+                        .iter()
+                        .any(|(existing, _): &(TraitId, Vec<_>)| existing == &id)
+                    {
+                        let lifetimes = if id == bound {
+                            lifetimes.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        bounds.push((id, lifetimes));
                     }
                 }
             }
-            for trait_id in bounds {
+            for (trait_id, bound_lifetimes) in bounds {
                 let Some(trait_def) = self.ctx.hir.traits.get(&trait_id).cloned() else {
                     continue;
                 };
@@ -3684,6 +3711,17 @@ impl<'a> FunctionChecker<'a> {
                 {
                     let mut subst = Subst::default();
                     subst.types.insert("Self".into(), base_ty.clone());
+                    for (generic, lifetime) in trait_def
+                        .generics
+                        .iter()
+                        .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                        .zip(&bound_lifetimes)
+                    {
+                        subst.lifetimes.insert(
+                            generic.name.clone(),
+                            lifetime.name().map(str::to_string).unwrap_or_default(),
+                        );
+                    }
                     if let Ty::Param(base) = &base_ty {
                         for closure_id in trait_closure(&self.ctx.hir, &trait_id) {
                             let Some(definition) = self.ctx.hir.traits.get(&closure_id) else {
@@ -3896,6 +3934,7 @@ impl<'a> FunctionChecker<'a> {
                 (
                     HirImpl {
                         trait_id: None,
+                        trait_lifetimes: Vec::new(),
                         self_ty: type_ty.clone(),
                         generics: Vec::new(),
                         associated_types: BTreeMap::new(),

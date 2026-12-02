@@ -124,9 +124,14 @@ lifetime arguments.
 Named-type lifetime arguments are substituted into struct field/enum payload
 types through `Subst::lifetimes`. `Ty::Fn` carries `binders: Vec<Lifetime>` for
 `for<'a> fn(...)` types; function items with explicit lifetime generics derive
-matching binders. `GenericInfo::higher_ranked_bounds` preserves
-`for<'a> Trait` binders on generic parameters while also inserting the trait into
-the ordinary bound set for impl checking. Repeat/arity mismatches are rejected
+matching binders. `Path.lifetimes` carries trait-path lifetime arguments. `GenericInfo` stores
+parallel `bound_lifetimes` plus `higher_ranked_bounds` entries containing the
+binder names, trait id and lifetime arguments. `HirImpl` stores the impl trait's
+lifetime arguments and validates arity/name rules (`S054`/`S055`). Trait-bound
+lifetime arguments are substituted through `Subst::lifetimes` when resolving
+method signatures, so `T: Borrow<'x>` and `T: for<'a> Borrow<'a>` expose methods
+with the correct lifetime relationships. Interface metadata records normal
+`trait_bounds`, higher-ranked bounds, and trait generic lifetime parameters. Repeat/arity mismatches are rejected
 during unification and at ABI metadata boundaries. The borrow checker uses the binder names to map a
 higher-ranked call's returned reference to the correct argument loan, rather than
 conservatively retaining every argument loan. Type compatibility intentionally

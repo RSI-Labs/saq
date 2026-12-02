@@ -37,6 +37,8 @@ pub struct InterfaceFunction {
     pub lifetime_bounds: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_bounds: Vec<(String, Vec<String>, String)>,
     pub contract: bool,
 }
 
@@ -49,6 +51,8 @@ pub struct InterfaceStruct {
     pub lifetime_bounds: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_bounds: Vec<(String, Vec<String>, String)>,
     pub invariants: usize,
 }
 
@@ -61,11 +65,15 @@ pub struct InterfaceEnum {
     pub lifetime_bounds: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_bounds: Vec<(String, Vec<String>, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceTrait {
     pub name: String,
+    #[serde(default)]
+    pub generics: Vec<String>,
     #[serde(default)]
     pub supertraits: Vec<String>,
     #[serde(default)]
@@ -79,6 +87,55 @@ pub struct InterfaceConst {
     pub ty: String,
 }
 
+fn trait_bounds(
+    program: &HirProgram,
+    generics: &[GenericInfo],
+) -> Vec<(String, Vec<String>, String)> {
+    generics
+        .iter()
+        .flat_map(|generic| {
+            generic.bounds.iter().enumerate().map(|(index, trait_id)| {
+                let lifetimes = generic
+                    .bound_lifetimes
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut trait_name = program
+                    .traits
+                    .get(trait_id)
+                    .map(|definition| definition.name.clone())
+                    .unwrap_or_else(|| trait_id.clone());
+                if !lifetimes.is_empty() {
+                    let arguments = lifetimes
+                        .iter()
+                        .map(|lifetime| {
+                            lifetime
+                                .name()
+                                .map(|name| format!("'{name}"))
+                                .unwrap_or_else(|| "'_".to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    trait_name.push_str(&format!("<{arguments}>"));
+                }
+                (
+                    generic.name.clone(),
+                    lifetimes
+                        .iter()
+                        .map(|lifetime| {
+                            lifetime
+                                .name()
+                                .map(|name| format!("'{name}"))
+                                .unwrap_or_else(|| "'_".to_string())
+                        })
+                        .collect(),
+                    trait_name,
+                )
+            })
+        })
+        .collect()
+}
+
 fn higher_ranked_bounds(
     program: &HirProgram,
     generics: &[GenericInfo],
@@ -89,12 +146,25 @@ fn higher_ranked_bounds(
             generic
                 .higher_ranked_bounds
                 .iter()
-                .map(|(binders, trait_id)| {
-                    let trait_name = program
+                .map(|(binders, trait_id, lifetimes)| {
+                    let mut trait_name = program
                         .traits
                         .get(trait_id)
                         .map(|definition| definition.name.clone())
                         .unwrap_or_else(|| trait_id.clone());
+                    if !lifetimes.is_empty() {
+                        let arguments = lifetimes
+                            .iter()
+                            .map(|lifetime| {
+                                lifetime
+                                    .name()
+                                    .map(|name| format!("'{name}"))
+                                    .unwrap_or_else(|| "'_".to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        trait_name.push_str(&format!("<{arguments}>"));
+                    }
                     (
                         generic.name.clone(),
                         binders.iter().map(|binder| format!("'{binder}")).collect(),
@@ -192,6 +262,7 @@ impl ModuleInterface {
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&function.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &function.generics),
+                trait_bounds: trait_bounds(program, &function.generics),
                 contract: !function.contract.is_empty(),
             });
         }
@@ -219,6 +290,7 @@ impl ModuleInterface {
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&structure.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &structure.generics),
+                trait_bounds: trait_bounds(program, &structure.generics),
                 invariants: structure.invariants.len(),
             });
         }
@@ -255,6 +327,7 @@ impl ModuleInterface {
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&enumeration.generics),
                 higher_ranked_bounds: higher_ranked_bounds(program, &enumeration.generics),
+                trait_bounds: trait_bounds(program, &enumeration.generics),
             });
         }
         enums.sort_by(|a, b| a.name.cmp(&b.name));
@@ -266,6 +339,15 @@ impl ModuleInterface {
             }
             traits.push(InterfaceTrait {
                 name: trait_def.name.clone(),
+                generics: trait_def
+                    .generics
+                    .iter()
+                    .filter(|generic| generic.name != "Self")
+                    .map(|generic| match generic.kind {
+                        GenericKind::Lifetime => format!("'{}", generic.name),
+                        _ => generic.name.clone(),
+                    })
+                    .collect(),
                 supertraits: trait_def
                     .supertraits
                     .iter()

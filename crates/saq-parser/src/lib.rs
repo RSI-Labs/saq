@@ -679,7 +679,7 @@ impl Parser {
         let mut supertraits = Vec::new();
         if self.eat(&TokenKind::Colon) {
             loop {
-                supertraits.push(self.parse_path()?);
+                supertraits.push(self.parse_trait_path()?);
                 if !self.eat(&TokenKind::Plus) {
                     break;
                 }
@@ -729,7 +729,15 @@ impl Parser {
         let first_ty = self.parse_type()?;
         let (trait_path, self_ty) = if self.eat(&TokenKind::For) {
             let path = match &first_ty.kind {
-                TypeKind::Named { path, .. } => path.clone(),
+                TypeKind::Named {
+                    path: trait_path,
+                    lifetimes,
+                    ..
+                } => {
+                    let mut path = trait_path.clone();
+                    path.lifetimes = lifetimes.clone();
+                    path
+                }
                 _ => {
                     return self.error("P010", "expected a trait path before `for` in impl");
                 }
@@ -1061,7 +1069,7 @@ impl Parser {
                             let bound_start = self.pos;
                             self.bump();
                             let binders = self.parse_for_binders()?;
-                            let path = self.parse_path()?;
+                            let path = self.parse_trait_path()?;
                             higher_ranked_bounds.push(HigherRankedBound {
                                 binders,
                                 path,
@@ -1070,7 +1078,7 @@ impl Parser {
                         } else if matches!(self.peek().kind, TokenKind::Lifetime(_)) {
                             lifetime_bounds.push(self.parse_lifetime_name("lifetime bound")?);
                         } else {
-                            bounds.push(self.parse_path()?);
+                            bounds.push(self.parse_trait_path()?);
                         }
                         if !self.eat(&TokenKind::Plus) {
                             break;
@@ -1121,7 +1129,7 @@ impl Parser {
                 self.bump(); // colon
                 let mut names = Vec::new();
                 loop {
-                    names.push(self.parse_path()?);
+                    names.push(self.parse_trait_path()?);
                     if !self.eat(&TokenKind::Plus) {
                         break;
                     }
@@ -1530,7 +1538,7 @@ impl Parser {
             self.bump();
             let mut traits = Vec::new();
             loop {
-                traits.push(self.parse_path()?);
+                traits.push(self.parse_trait_path()?);
                 if !self.eat(&TokenKind::Plus) {
                     break;
                 }
@@ -2543,6 +2551,30 @@ impl Parser {
             self.pos = save;
             Ok(Vec::new())
         }
+    }
+
+    fn parse_trait_path(&mut self) -> PResult<Path> {
+        let start = self.pos;
+        let mut path = self.parse_path()?;
+        if self.eat(&TokenKind::Lt) {
+            while !self.at_gt() && !self.at(&TokenKind::Eof) {
+                if matches!(self.peek().kind, TokenKind::Lifetime(_)) {
+                    path.lifetimes
+                        .push(self.parse_lifetime_name("trait lifetime argument")?);
+                } else {
+                    return self.error(
+                        "P026",
+                        "trait type arguments are not supported; only lifetime arguments",
+                    );
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt("`>` after trait arguments")?;
+        }
+        path.span = self.span_since(start);
+        Ok(path)
     }
 
     fn parse_path(&mut self) -> PResult<Path> {
