@@ -1,0 +1,138 @@
+// expect: 2
+// expect: 3
+// expect: 10
+// expect: 20
+// expect: 5
+// expect: 6
+// expect: 12
+// expect: 13
+// expect: 7
+// expect: 8
+// expect: 9
+// expect: 11
+// expect: 1
+// expect: 20
+// expect: 3
+// expect: 4
+// expect: 60
+module test.nll_borrow;
+
+struct Pair { left: i64; right: i64; }
+
+fn identity(value: &mut i64) -> &mut i64 effect pure {
+    return value;
+}
+
+fn reborrow(value: &mut i64) -> &mut i64 effect pure {
+    return &mut *value;
+}
+
+fn second(left: &mut i64, right: &mut i64) -> &mut i64 effect pure {
+    let mut selected = left;
+    selected = right;
+    return selected;
+}
+
+fn add_pair(values: &mut Pair) -> i64 effect pure {
+    let left = &mut values.left;
+    let right = &mut values.right;
+    *left += 10;
+    *right += 20;
+    return values.left + values.right;
+}
+
+fn main() -> i64 {
+    let mut x: i64 = 1;
+    {
+        let first = &mut x;
+        *first = 2;
+    }
+    let shared = &x;
+    print(*shared);
+    print("\n");
+    x = 3;
+    print(x);
+    print("\n");
+
+    let mut pair = Pair { left: 1, right: 2 };
+    let left = &mut pair.left;
+    let right = &mut pair.right;
+    *left = 10;
+    *right = 20;
+    print(pair.left);
+    print("\n");
+    print(pair.right);
+    print("\n");
+
+    let parent = &mut x;
+    let child = &mut *parent;
+    *child = 5;
+    print(*child);
+    print("\n");
+    *parent = 6;
+    print(*parent);
+    print("\n");
+
+    let grandparent = &mut x;
+    let child = &mut *grandparent;
+    let grandchild = &mut *child;
+    *grandchild = 12;
+    print(*grandchild);
+    print("\n");
+    *grandparent = 13;
+    print(*grandparent);
+    print("\n");
+
+    let identity_ref = identity(&mut x);
+    *identity_ref = 7;
+    print(*identity_ref);
+    print("\n");
+
+    let reborrowed = reborrow(&mut x);
+    *reborrowed = 8;
+    print(*reborrowed);
+    print("\n");
+
+    let flag = true;
+    if flag {
+        let branch_ref = &mut x;
+        *branch_ref = 9;
+    } else {
+        let branch_ref = &mut x;
+        *branch_ref = 10;
+    }
+    print(x);
+    print("\n");
+
+    let mut index: i64 = 0;
+    while index < 2 {
+        let loop_ref = &mut x;
+        *loop_ref += 1;
+        index += 1;
+    }
+    print(x);
+    print("\n");
+
+    let mut left_value: i64 = 1;
+    let mut right_value: i64 = 2;
+    let second_ref = second(&mut left_value, &mut right_value);
+    *second_ref = 20;
+    print(left_value);
+    print("\n");
+    print(right_value);
+    print("\n");
+
+    let mut values: [i64; 2] = [1, 2];
+    let first = &mut values[0];
+    let second = &mut values[1];
+    *first = 3;
+    *second = 4;
+    print(values[0]);
+    print("\n");
+    print(values[1]);
+    print("\n");
+
+    print(add_pair(&mut pair));
+    print("\n");
+    return 0;
+}

@@ -91,20 +91,32 @@ Effects are inferred by a fixed point over HIR:
 
 ### Ownership/borrow checker
 
-The checker walks HIR with a per-function local table. A loan records:
+The checker builds a small per-function CFG while walking HIR. A loan records:
 
 ```text
-origin local, mutable?, tied-to reference local?, temporary?
+place (root local + field/index projections), mutable?, parent loans
 ```
 
-Loans tied to a reference local expire after that local's last use (computed
-from source spans). Temporary loans expire at the end of the statement where
-they were created. Branches/arms merge moved sets and loan sets; loops process
-the body and merge end state.
+Reference values carry sets of possible loans through locals, branches, loops,
+closures and calls. After building the graph, each loan gets an NLL region:
+
+```text
+live(loan) = reachable-from-creation ∩ can-reach-a-use
+```
+
+Conflicts are checked only against loans live at the current CFG point. This
+lets a borrow end at its last use, permits a mutable reborrow to outlive the
+parent use, rejects using the parent while the child is live, and tracks
+disjoint fields/indexes precisely (dynamic indexes overlap conservatively).
+Reference parameters start with an external loan, and function summaries
+propagate returned references back to the caller's argument loans. Branch joins
+merge moved/ref states; loops merge the pre-state with the body state.
 
 Checked errors include use-after-move, move/borrow conflicts, reading while
 mutably borrowed, immutable assignment, `&mut` of immutable place, dangling
-local reference returns, write through `&`, and move-out-of-reference.
+local reference returns, write through `&`, move-out-of-reference, conflicting
+reborrows, parent use while a reborrow is live, and references whose live region
+extends past the referenced local's storage (`B013`).
 
 ### Contracts and invariants
 

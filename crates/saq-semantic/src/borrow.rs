@@ -1,31 +1,204 @@
-//! Ownership, move and borrow checking.
+//! Ownership, move and NLL borrow checking.
 //!
-//! The checker is deliberately conservative but NLL-flavoured: each loan is
-//! attached to the reference local that carries it and expires after that
-//! local's last use. Temporary borrows live for the statement. This catches
-//! use-after-move, aliasing mutable borrows, mutation through shared borrows,
-//! moves out of borrowed values and dangling returns of local references.
+//! The checker builds a small control-flow graph while it walks the HIR. A
+//! borrow creates a loan with a place (root local plus field/index projections)
+//! and, for reborrows, a parent loan. Reference values are tracked as sets of
+//! possible loans; branches and loops merge those sets.
+//!
+//! After the graph is built, every loan gets a non-lexical region: the points
+//! that are both reachable from the loan's creation and can reach one of its
+//! uses. Conflicts are checked only against loans whose regions contain the
+//! current point. This is what lets a borrow end at its last use instead of at
+//! the end of the enclosing lexical scope, and it lets a mutable borrow be
+//! reborrowed without treating the parent loan as a simultaneous conflicting
+//! loan.
+//!
+//! Disjoint field/index places do not overlap, so `&mut value.left` and
+//! `&mut value.right` are accepted. Dynamic indices are conservatively treated
+//! as overlapping all indices of the same array.
 
 use crate::hir::*;
 use crate::ty::Ty;
+use saq_ast::BinaryOp;
 use saq_common::{Diagnostic, Span};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub fn check_program(program: &HirProgram) -> Vec<Diagnostic> {
+    let mut summaries = RefSummaries::default();
+    summaries.build(program);
     let mut diagnostics = Vec::new();
     for function in program.functions.values() {
         if function.body.is_none() || function.is_extern() {
             continue;
         }
-        let mut last_use = HashMap::new();
-        if let Some(body) = &function.body {
-            collect_block_uses(body, &mut last_use);
-        }
-        let mut checker = BorrowChecker::new(function, last_use);
+        let mut checker = BorrowChecker::new(program, function, &summaries);
         checker.check_function();
         diagnostics.extend(checker.diagnostics);
     }
     diagnostics
+}
+
+type NodeId = usize;
+type LoanId = usize;
+type RefSet = BTreeSet<LoanId>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PlaceRoot {
+    Local(LocalId),
+    /// The value behind a reference parameter or capture. Two references to the
+    /// same external parameter share this root, which is enough to enforce
+    /// reborrow rules inside a function.
+    Referent(LocalId),
+    /// A temporary whose identity is only needed to keep unrelated temporary
+    /// borrows separate.
+    Temp(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Projection {
+    Field(usize),
+    Index(Option<u64>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Place {
+    root: PlaceRoot,
+    projections: Vec<Projection>,
+}
+
+impl Place {
+    fn local(slot: LocalId) -> Self {
+        Self {
+            root: PlaceRoot::Local(slot),
+            projections: Vec::new(),
+        }
+    }
+
+    fn referent(slot: LocalId) -> Self {
+        Self {
+            root: PlaceRoot::Referent(slot),
+            projections: Vec::new(),
+        }
+    }
+
+    fn temp(at: usize) -> Self {
+        Self {
+            root: PlaceRoot::Temp(at),
+            projections: Vec::new(),
+        }
+    }
+
+    fn field(mut self, index: usize) -> Self {
+        self.projections.push(Projection::Field(index));
+        self
+    }
+
+    fn index(mut self, index: Option<u64>) -> Self {
+        self.projections.push(Projection::Index(index));
+        self
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        for (a, b) in self.projections.iter().zip(&other.projections) {
+            match (a, b) {
+                (Projection::Field(a), Projection::Field(b)) if a == b => {}
+                (Projection::Index(Some(a)), Projection::Index(Some(b))) if a == b => {}
+                (Projection::Index(None), _) | (_, Projection::Index(None)) => {}
+                (Projection::Index(Some(_)), Projection::Index(Some(_))) => return false,
+                // Different projection kinds are rare; assume they can alias.
+                (Projection::Field(_), Projection::Index(_))
+                | (Projection::Index(_), Projection::Field(_)) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn describe(&self) -> String {
+        let mut text = match self.root {
+            PlaceRoot::Local(slot) => format!("local {slot}"),
+            PlaceRoot::Referent(slot) => format!("*local {slot}"),
+            PlaceRoot::Temp(at) => format!("temporary@{at}"),
+        };
+        for projection in &self.projections {
+            match projection {
+                Projection::Field(index) => text.push_str(&format!(".{index}")),
+                Projection::Index(Some(index)) => text.push_str(&format!("[{index}]")),
+                Projection::Index(None) => text.push_str("[..]"),
+            }
+        }
+        text
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Loan {
+    place: Place,
+    mutable: bool,
+    created: NodeId,
+    parents: RefSet,
+    span: Span,
+}
+
+impl Loan {
+    fn has_ancestor(&self, loan: LoanId, loans: &[Loan]) -> bool {
+        let mut pending = self.parents.iter().copied().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if parent == loan {
+                return true;
+            }
+            if !seen.insert(parent) {
+                continue;
+            }
+            if let Some(parent) = loans.get(parent) {
+                pending.extend(parent.parents.iter().copied());
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessMode {
+    Read,
+    Write,
+    Move,
+}
+
+#[derive(Clone, Debug)]
+enum EventKind {
+    Nop,
+    Borrow {
+        loans: Vec<LoanId>,
+    },
+    Use {
+        refs: RefSet,
+    },
+    Access {
+        places: Vec<Place>,
+        mode: AccessMode,
+        carriers: RefSet,
+    },
+    Return {
+        refs: RefSet,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Event {
+    kind: EventKind,
+    span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Snapshot {
+    moved: BTreeSet<LocalId>,
+    uninitialized: BTreeSet<LocalId>,
+    refs: HashMap<LocalId, RefSet>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,51 +208,74 @@ enum Mode {
     Place,
 }
 
-#[derive(Clone, Debug)]
-struct Loan {
-    origin: LocalId,
-    mutable: bool,
-    tied_to: Option<LocalId>,
-    temporary: bool,
+impl Mode {
+    fn access(self) -> AccessMode {
+        match self {
+            Mode::Read | Mode::Place => AccessMode::Read,
+            Mode::Move => AccessMode::Move,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default)]
-struct Snapshot {
-    moved: BTreeSet<LocalId>,
-    uninitialized: BTreeSet<LocalId>,
-    loans: Vec<Loan>,
+#[derive(Clone, Copy, Debug)]
+struct LoopTargets {
+    break_to: NodeId,
+    continue_to: NodeId,
 }
 
 struct BorrowChecker<'a> {
+    #[allow(dead_code)]
+    program: &'a HirProgram,
     function: &'a HirFunction,
+    summaries: &'a RefSummaries,
     diagnostics: Vec<Diagnostic>,
-    last_use: HashMap<LocalId, usize>,
+    reported: BTreeSet<(String, usize, usize, String)>,
     mutable: HashMap<LocalId, bool>,
     types: HashMap<LocalId, Ty>,
     params: BTreeSet<LocalId>,
     moved: BTreeSet<LocalId>,
     uninitialized: BTreeSet<LocalId>,
+    refs: HashMap<LocalId, RefSet>,
+    storage_end: HashMap<LocalId, NodeId>,
     loans: Vec<Loan>,
+    events: Vec<Event>,
+    successors: Vec<Vec<NodeId>>,
+    predecessors: Vec<Vec<NodeId>>,
+    current: Option<NodeId>,
+    start: NodeId,
     scopes: Vec<Vec<LocalId>>,
-    loop_depth: usize,
+    loop_stack: Vec<LoopTargets>,
     current_span: Span,
 }
 
 impl<'a> BorrowChecker<'a> {
-    fn new(function: &'a HirFunction, last_use: HashMap<LocalId, usize>) -> Self {
+    fn new(
+        program: &'a HirProgram,
+        function: &'a HirFunction,
+        summaries: &'a RefSummaries,
+    ) -> Self {
         let mut checker = Self {
+            program,
             function,
+            summaries,
             diagnostics: Vec::new(),
-            last_use,
+            reported: BTreeSet::new(),
             mutable: HashMap::new(),
             types: HashMap::new(),
             params: BTreeSet::new(),
             moved: BTreeSet::new(),
             uninitialized: BTreeSet::new(),
+            refs: HashMap::new(),
+            storage_end: HashMap::new(),
             loans: Vec::new(),
+            events: Vec::new(),
+            successors: Vec::new(),
+            predecessors: Vec::new(),
+            current: None,
+            start: 0,
             scopes: vec![Vec::new()],
-            loop_depth: 0,
-            current_span: Span::empty(0),
+            loop_stack: Vec::new(),
+            current_span: function.span,
         };
         for param in &function.params {
             checker.params.insert(param.slot);
@@ -89,15 +285,54 @@ impl<'a> BorrowChecker<'a> {
         for capture in &function.captures {
             checker.mutable.insert(capture.slot, capture.mutable);
             checker.types.insert(capture.slot, capture.ty.clone());
+            if matches!(capture.ty, Ty::Ref { .. }) {
+                checker.params.insert(capture.slot);
+            }
         }
         if let Some(result_slot) = function.contract.result_slot {
             checker.mutable.insert(result_slot, false);
             checker.types.insert(result_slot, function.ret.clone());
         }
+
+        checker.start = checker.push_isolated_node(function.span);
+        checker.current = Some(checker.start);
+        // Reference parameters enter the function with an already-live loan
+        // behind them. Reborrows attach to this loan, and returning the
+        // parameter is allowed because this root is external.
+        let external: Vec<(LocalId, Ty)> = function
+            .params
+            .iter()
+            .map(|param| (param.slot, param.ty.clone()))
+            .chain(
+                function
+                    .captures
+                    .iter()
+                    .map(|capture| (capture.slot, capture.ty.clone())),
+            )
+            .collect();
+        for (slot, ty) in external {
+            let Ty::Ref { mutable, .. } = ty else {
+                continue;
+            };
+            let loan = checker.loans.len();
+            checker.loans.push(Loan {
+                place: Place::referent(slot),
+                mutable,
+                created: checker.start,
+                parents: BTreeSet::new(),
+                span: function.span,
+            });
+            checker.refs.entry(slot).or_default().insert(loan);
+        }
         checker
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        let message = message.into();
+        let key = (code.to_string(), span.start, span.end, message.clone());
+        if !self.reported.insert(key) {
+            return;
+        }
         let mut diagnostic = Diagnostic::error(code, message).at(span);
         if let Some(path) = self.function.path.clone() {
             diagnostic = diagnostic.in_file(path);
@@ -105,31 +340,111 @@ impl<'a> BorrowChecker<'a> {
         self.diagnostics.push(diagnostic);
     }
 
-    fn check_function(&mut self) {
-        if let Some(body) = &self.function.body {
-            self.gen_block(body);
+    fn push_isolated_node(&mut self, span: Span) -> NodeId {
+        let id = self.events.len();
+        self.events.push(Event {
+            kind: EventKind::Nop,
+            span,
+        });
+        self.successors.push(Vec::new());
+        self.predecessors.push(Vec::new());
+        id
+    }
+
+    fn link(&mut self, from: NodeId, to: NodeId) {
+        if from == to {
+            return;
         }
-        // Contract clauses are read-only expressions.
-        for expr in self
-            .function
-            .contract
-            .requires
-            .iter()
-            .chain(self.function.contract.ensures.iter())
-        {
-            self.gen_expr(expr, Mode::Read);
+        if !self.successors[from].contains(&to) {
+            self.successors[from].push(to);
+            self.predecessors[to].push(from);
         }
     }
 
-    fn declare(&mut self, slot: LocalId, ty: &Ty, mutable: bool, initialized: bool) {
-        self.types.insert(slot, ty.clone());
-        self.mutable.insert(slot, mutable);
-        if !initialized {
-            self.uninitialized.insert(slot);
+    fn node(&mut self, kind: EventKind, span: Span) -> NodeId {
+        let id = self.push_isolated_node(span);
+        self.events[id].kind = kind;
+        if let Some(current) = self.current {
+            self.link(current, id);
         }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.push(slot);
+        self.current = Some(id);
+        id
+    }
+
+    fn record_use(&mut self, refs: &RefSet, span: Span) {
+        if refs.is_empty() {
+            return;
         }
+        self.node(EventKind::Use { refs: refs.clone() }, span);
+    }
+
+    fn record_access(
+        &mut self,
+        places: Vec<Place>,
+        mode: AccessMode,
+        carriers: RefSet,
+        span: Span,
+    ) {
+        let places = dedup_places(places);
+        if places.is_empty() {
+            return;
+        }
+        self.node(
+            EventKind::Access {
+                places,
+                mode,
+                carriers,
+            },
+            span,
+        );
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            moved: self.moved.clone(),
+            uninitialized: self.uninitialized.clone(),
+            refs: self.refs.clone(),
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.moved = snapshot.moved;
+        self.uninitialized = snapshot.uninitialized;
+        self.refs = snapshot.refs;
+    }
+
+    fn merge(&mut self, snapshot: &Snapshot) {
+        self.moved.extend(snapshot.moved.iter().copied());
+        self.uninitialized
+            .extend(snapshot.uninitialized.iter().copied());
+        for (slot, refs) in &snapshot.refs {
+            self.refs
+                .entry(*slot)
+                .or_default()
+                .extend(refs.iter().copied());
+        }
+    }
+
+    /// Merge states of paths that all reach a join point. Moves and reference
+    /// loans are merged by union (may-analysis), while definite initialization
+    /// is the intersection of the reachable paths.
+    fn merge_branch_states(&mut self, branches: &[Snapshot]) {
+        let Some(first) = branches.first() else {
+            return;
+        };
+        let mut moved = first.moved.clone();
+        let mut uninitialized = first.uninitialized.clone();
+        let mut refs = first.refs.clone();
+        for branch in branches.iter().skip(1) {
+            moved.extend(branch.moved.iter().copied());
+            uninitialized.retain(|slot| branch.uninitialized.contains(slot));
+            for (slot, loans) in &branch.refs {
+                refs.entry(*slot).or_default().extend(loans.iter().copied());
+            }
+        }
+        self.moved = moved;
+        self.uninitialized = uninitialized;
+        self.refs = refs;
     }
 
     fn push_scope(&mut self) {
@@ -138,67 +453,38 @@ impl<'a> BorrowChecker<'a> {
 
     fn pop_scope(&mut self) {
         if let Some(locals) = self.scopes.pop() {
-            let set: BTreeSet<LocalId> = locals.into_iter().collect();
-            self.loans.retain(|loan| {
-                loan.tied_to
-                    .map(|slot| !set.contains(&slot))
-                    .unwrap_or(true)
-            });
-        }
-    }
-
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            moved: self.moved.clone(),
-            uninitialized: self.uninitialized.clone(),
-            loans: self.loans.clone(),
-        }
-    }
-
-    fn restore(&mut self, snapshot: Snapshot) {
-        self.moved = snapshot.moved;
-        self.uninitialized = snapshot.uninitialized;
-        self.loans = snapshot.loans;
-    }
-
-    fn merge(&mut self, other: &Snapshot) {
-        self.moved.extend(other.moved.iter().cloned());
-        self.uninitialized
-            .extend(other.uninitialized.iter().cloned());
-        for loan in &other.loans {
-            if !self.loans.iter().any(|existing| {
-                existing.origin == loan.origin
-                    && existing.mutable == loan.mutable
-                    && existing.tied_to == loan.tied_to
-            }) {
-                self.loans.push(loan.clone());
+            if !locals.is_empty() && self.current.is_some() {
+                let end = self.node(EventKind::Nop, self.current_span);
+                for slot in &locals {
+                    self.storage_end.insert(*slot, end);
+                }
+            }
+            for slot in locals {
+                self.refs.remove(&slot);
+                self.moved.remove(&slot);
+                self.uninitialized.remove(&slot);
             }
         }
     }
 
-    fn expire_before(&mut self, position: usize) {
-        self.loans.retain(|loan| {
-            if let Some(ref_local) = loan.tied_to {
-                let last = self.last_use.get(&ref_local).copied().unwrap_or(0);
-                last >= position
-            } else {
-                true
-            }
-        });
-    }
-
-    fn release_temporaries(&mut self) {
-        self.loans.retain(|loan| !loan.temporary);
+    fn declare(&mut self, slot: LocalId, ty: &Ty, mutable: bool, initialized: bool) {
+        self.types.insert(slot, ty.clone());
+        self.mutable.insert(slot, mutable);
+        if initialized {
+            self.uninitialized.remove(&slot);
+        } else {
+            self.uninitialized.insert(slot);
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(slot);
+        }
     }
 
     fn is_initialized(&mut self, slot: LocalId, span: Span) -> bool {
         if self.uninitialized.contains(&slot) || self.moved.contains(&slot) {
             self.error(
                 "B001",
-                format!(
-                    "local `{}` is used after move or before initialization",
-                    slot
-                ),
+                format!("local `{slot}` is used after move or before initialization"),
                 span,
             );
             false
@@ -207,90 +493,27 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
-    fn active_loans(&self, origin: LocalId) -> Vec<&Loan> {
-        self.loans
-            .iter()
-            .filter(|loan| loan.origin == origin)
-            .collect()
+    fn check_read(&mut self, slot: LocalId, span: Span) {
+        self.is_initialized(slot, span);
     }
 
-    fn check_read(&mut self, origin: LocalId, span: Span) {
-        if self.active_loans(origin).iter().any(|loan| loan.mutable) {
-            self.error(
-                "B002",
-                format!("cannot read `{origin}` while it is mutably borrowed"),
-                span,
-            );
-        }
-        self.is_initialized(origin, span);
-    }
-
-    fn check_move(&mut self, origin: LocalId, ty: &Ty, span: Span) {
-        if !self.is_initialized(origin, span) {
+    fn check_move(&mut self, slot: LocalId, ty: &Ty, span: Span) {
+        if !self.is_initialized(slot, span) {
             return;
-        }
-        if !self.active_loans(origin).is_empty() {
-            self.error(
-                "B003",
-                format!("cannot move `{origin}` while it is borrowed"),
-                span,
-            );
         }
         if !ty.is_copy() {
-            self.moved.insert(origin);
+            self.moved.insert(slot);
         }
     }
 
-    fn check_write(&mut self, origin: LocalId, span: Span) {
-        if !self.active_loans(origin).is_empty() {
-            self.error(
-                "B004",
-                format!("cannot write `{origin}` while it is borrowed"),
-                span,
-            );
-        }
-        if !self.mutable.get(&origin).copied().unwrap_or(false) {
+    fn check_write(&mut self, slot: LocalId, span: Span) {
+        if !self.mutable.get(&slot).copied().unwrap_or(false) {
             self.error(
                 "B005",
-                format!("cannot assign to immutable local `{origin}`"),
+                format!("cannot assign to immutable local `{slot}`"),
                 span,
             );
         }
-    }
-
-    fn create_loan(
-        &mut self,
-        origin: LocalId,
-        mutable: bool,
-        tied_to: Option<LocalId>,
-        temporary: bool,
-        span: Span,
-        move_check: bool,
-    ) {
-        if move_check && !self.is_initialized(origin, span) {
-            return;
-        }
-        let has_any = self.active_loans(origin).len();
-        let has_mutable = self.active_loans(origin).iter().any(|loan| loan.mutable);
-        if mutable && has_any > 0 {
-            self.error(
-                "B006",
-                format!("cannot mutably borrow `{origin}`: it is already borrowed"),
-                span,
-            );
-        } else if !mutable && has_mutable {
-            self.error(
-                "B007",
-                format!("cannot immutably borrow `{origin}`: it is mutably borrowed"),
-                span,
-            );
-        }
-        self.loans.push(Loan {
-            origin,
-            mutable,
-            tied_to,
-            temporary,
-        });
     }
 
     fn mutable_place(&self, expr: &HirExpr) -> bool {
@@ -298,8 +521,8 @@ impl<'a> BorrowChecker<'a> {
             HirExprKind::Local(slot) => self.mutable.get(slot).copied().unwrap_or(false),
             HirExprKind::Field { base, .. } => self.mutable_place(base),
             HirExprKind::Index { base, .. } => self.mutable_place(base),
-            HirExprKind::Deref(inner) => match inner.ty.substitute(&Default::default()) {
-                Ty::Ref { mutable, .. } => mutable,
+            HirExprKind::Deref(inner) => match &inner.ty {
+                Ty::Ref { mutable, .. } => *mutable,
                 Ty::Ptr(_) => true,
                 _ => false,
             },
@@ -316,385 +539,6 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
-    fn gen_block(&mut self, block: &HirBlock) {
-        self.push_scope();
-        for statement in &block.statements {
-            self.gen_stmt(statement);
-        }
-        if let Some(tail) = &block.tail {
-            self.gen_expr(tail, Mode::Move);
-        }
-        self.pop_scope();
-    }
-
-    fn gen_stmt(&mut self, statement: &HirStmt) {
-        self.current_span = statement.span;
-        let temporaries = self.loans.len();
-        match &statement.kind {
-            HirStmtKind::Let {
-                slot,
-                mutable,
-                ty,
-                init,
-                ..
-            } => {
-                if let Some(init) = init {
-                    if let HirExprKind::Borrow {
-                        mutable: borrow_mut,
-                        expr,
-                    } = &init.kind
-                    {
-                        self.check_borrow(expr, *borrow_mut, Some(*slot), init.span);
-                    } else {
-                        self.gen_expr(init, Mode::Move);
-                        if let HirExprKind::Cast { expr } = &init.kind {
-                            if let HirExprKind::Borrow { expr, mutable } = &expr.kind {
-                                if let Some(root) = Self::root_local(expr) {
-                                    self.loans.retain(|loan| {
-                                        !(loan.temporary
-                                            && loan.origin == root
-                                            && loan.mutable == *mutable)
-                                    });
-                                    self.create_loan(
-                                        root,
-                                        *mutable,
-                                        Some(*slot),
-                                        false,
-                                        init.span,
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                        if let HirExprKind::Closure { captures, .. } = &init.kind {
-                            for capture in captures {
-                                if !capture.by_ref {
-                                    continue;
-                                }
-                                if let HirExprKind::Borrow { expr, mutable } = &capture.source.kind
-                                {
-                                    if let Some(root) = Self::root_local(expr) {
-                                        self.loans.retain(|loan| {
-                                            !(loan.temporary
-                                                && loan.origin == root
-                                                && loan.mutable == *mutable)
-                                        });
-                                        self.create_loan(
-                                            root,
-                                            *mutable,
-                                            Some(*slot),
-                                            false,
-                                            capture.source.span,
-                                            true,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                self.declare(*slot, ty, *mutable, init.is_some());
-            }
-            HirStmtKind::Expr(expr) => {
-                self.gen_expr(expr, Mode::Read);
-            }
-            HirStmtKind::Return(value) => {
-                if let Some(value) = value {
-                    self.check_return_reference(value);
-                    self.gen_expr(value, Mode::Move);
-                }
-            }
-            HirStmtKind::Break | HirStmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    self.error("B008", "loop control outside a loop", statement.span);
-                }
-            }
-            HirStmtKind::While { condition, body } => {
-                let before = self.snapshot();
-                self.gen_expr(condition, Mode::Read);
-                self.release_temporaries();
-                self.loop_depth += 1;
-                self.gen_block(body);
-                self.loop_depth -= 1;
-                let after = self.snapshot();
-                self.restore(before);
-                self.merge(&after);
-            }
-            HirStmtKind::For {
-                slot,
-                mutable,
-                element_ty,
-                iter,
-                body,
-                ..
-            } => {
-                let before = self.snapshot();
-                self.gen_expr(iter, Mode::Move);
-                self.release_temporaries();
-                self.push_scope();
-                self.declare(*slot, element_ty, *mutable, true);
-                self.loop_depth += 1;
-                self.gen_block(body);
-                self.loop_depth -= 1;
-                self.pop_scope();
-                let after = self.snapshot();
-                self.restore(before);
-                self.merge(&after);
-            }
-            HirStmtKind::Loop { body } => {
-                let before = self.snapshot();
-                self.loop_depth += 1;
-                self.gen_block(body);
-                self.loop_depth -= 1;
-                let after = self.snapshot();
-                self.restore(before);
-                self.merge(&after);
-            }
-        }
-        // Temporaries created in this statement end here. Keep tied loans.
-        let mut index = 0;
-        while index < self.loans.len() {
-            if self.loans[index].temporary && index >= temporaries {
-                self.loans.remove(index);
-            } else {
-                index += 1;
-            }
-        }
-    }
-
-    fn check_return_reference(&mut self, expr: &HirExpr) {
-        if !matches!(expr.ty, Ty::Ref { .. }) {
-            return;
-        }
-        let origin = match &expr.kind {
-            HirExprKind::Local(slot) => self
-                .loans
-                .iter()
-                .find(|loan| loan.tied_to == Some(*slot))
-                .map(|loan| loan.origin),
-            HirExprKind::Borrow { expr, .. } => Self::root_local(expr),
-            _ => Self::root_local(expr),
-        };
-        if let Some(origin) = origin {
-            if !self.params.contains(&origin) {
-                self.error(
-                    "B009",
-                    "cannot return a reference to a local value",
-                    expr.span,
-                );
-            }
-        }
-    }
-
-    fn gen_expr(&mut self, expr: &HirExpr, mode: Mode) {
-        self.current_span = expr.span;
-        self.expire_before(expr.span.start);
-        match &expr.kind {
-            HirExprKind::Local(slot) => match mode {
-                Mode::Place => {}
-                Mode::Read => self.check_read(*slot, expr.span),
-                Mode::Move => self.check_move(*slot, &expr.ty, expr.span),
-            },
-            HirExprKind::Field { base, .. } => {
-                if let Some(root) = Self::root_local(expr) {
-                    match mode {
-                        Mode::Place => {}
-                        Mode::Read => self.check_read(root, expr.span),
-                        Mode::Move => {
-                            if !expr.ty.is_copy() {
-                                self.check_move(root, &expr.ty, expr.span);
-                            } else {
-                                self.check_read(root, expr.span);
-                            }
-                        }
-                    }
-                } else {
-                    self.gen_expr(base, Mode::Read);
-                }
-            }
-            HirExprKind::Index { base, index } => {
-                self.gen_expr(index, Mode::Read);
-                if let Some(root) = Self::root_local(expr) {
-                    match mode {
-                        Mode::Place => {}
-                        Mode::Read => self.check_read(root, expr.span),
-                        Mode::Move => {
-                            if !expr.ty.is_copy() {
-                                self.check_move(root, &expr.ty, expr.span);
-                            } else {
-                                self.check_read(root, expr.span);
-                            }
-                        }
-                    }
-                } else {
-                    self.gen_expr(base, Mode::Read);
-                }
-            }
-            HirExprKind::Deref(inner) => {
-                self.gen_expr(inner, Mode::Read);
-                if matches!(mode, Mode::Move) && !expr.ty.is_copy() {
-                    self.error("B010", "cannot move a value out of a reference", expr.span);
-                }
-            }
-            HirExprKind::Borrow {
-                mutable,
-                expr: inner,
-            } => {
-                self.check_borrow(inner, *mutable, None, expr.span);
-            }
-            HirExprKind::Unary { expr: inner, .. } => {
-                self.gen_expr(inner, Mode::Read);
-            }
-            HirExprKind::Binary { lhs, rhs, .. } => {
-                self.gen_expr(lhs, Mode::Read);
-                self.gen_expr(rhs, Mode::Read);
-            }
-            HirExprKind::Assign { target, value, .. } => {
-                self.gen_place_write(target);
-                self.gen_expr(value, Mode::Move);
-            }
-            HirExprKind::Call { target, args } => {
-                match target {
-                    CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) => {
-                        self.gen_expr(callee, Mode::Read)
-                    }
-                    _ => {}
-                }
-                let arg_mode = if matches!(target, CallTarget::Intrinsic(_)) {
-                    Mode::Read
-                } else {
-                    Mode::Move
-                };
-                for arg in args {
-                    self.gen_expr(arg, arg_mode);
-                }
-                self.release_temporaries();
-            }
-            HirExprKind::Cast { expr: inner } => self.gen_expr(inner, mode),
-            HirExprKind::StructLit { fields, .. }
-            | HirExprKind::EnumCtor { fields, .. }
-            | HirExprKind::Array(fields) => {
-                for field in fields {
-                    self.gen_expr(field, Mode::Move);
-                }
-            }
-            HirExprKind::If {
-                condition,
-                then_block,
-                else_branch,
-            } => {
-                self.gen_expr(condition, Mode::Read);
-                self.release_temporaries();
-                let before = self.snapshot();
-                self.gen_block(then_block);
-                let then_snapshot = self.snapshot();
-                self.restore(before.clone());
-                if let Some(branch) = else_branch {
-                    self.gen_expr(branch, Mode::Move);
-                }
-                let else_snapshot = self.snapshot();
-                self.restore(before);
-                self.merge_three(&then_snapshot, &else_snapshot);
-            }
-            HirExprKind::Match { scrutinee, arms } => {
-                self.gen_expr(scrutinee, Mode::Move);
-                self.release_temporaries();
-                let before = self.snapshot();
-                let mut snapshots = Vec::new();
-                for arm in arms {
-                    self.restore(before.clone());
-                    self.push_scope();
-                    self.declare_pattern(&arm.pattern);
-                    if let Some(guard) = &arm.guard {
-                        self.gen_expr(guard, Mode::Read);
-                    }
-                    self.gen_expr(&arm.body, Mode::Move);
-                    snapshots.push(self.snapshot());
-                    self.pop_scope();
-                }
-                self.restore(before);
-                for snapshot in &snapshots {
-                    self.merge(snapshot);
-                }
-            }
-            HirExprKind::Block(block) => self.gen_block(block),
-            HirExprKind::Await(inner) => self.gen_expr(inner, Mode::Read),
-            HirExprKind::Old(inner) => self.gen_expr(inner, Mode::Read),
-            HirExprKind::Unsafe(block) => self.gen_block(block),
-            HirExprKind::Closure { captures, .. } => {
-                for capture in captures {
-                    self.gen_expr(&capture.source, Mode::Move);
-                }
-            }
-            HirExprKind::FnRef { .. } => {}
-            HirExprKind::Range { start, end, .. } => {
-                if let Some(start) = start {
-                    self.gen_expr(start, Mode::Read);
-                }
-                if let Some(end) = end {
-                    self.gen_expr(end, Mode::Read);
-                }
-            }
-            HirExprKind::Int { .. }
-            | HirExprKind::Float { .. }
-            | HirExprKind::Bool(_)
-            | HirExprKind::Char(_)
-            | HirExprKind::Str(_)
-            | HirExprKind::Unit
-            | HirExprKind::SizeOf(_)
-            | HirExprKind::Const(_) => {}
-        }
-    }
-
-    fn check_borrow(
-        &mut self,
-        inner: &HirExpr,
-        mutable: bool,
-        tied_to: Option<LocalId>,
-        span: Span,
-    ) {
-        if mutable && !self.mutable_place(inner) {
-            self.error("B011", "cannot mutably borrow an immutable place", span);
-        }
-        if let Some(root) = Self::root_local(inner) {
-            self.create_loan(root, mutable, tied_to, tied_to.is_none(), span, true);
-        } else {
-            // Borrowing through a reference does not create a local loan.
-            self.gen_expr(inner, Mode::Place);
-        }
-    }
-
-    fn gen_place_write(&mut self, place: &HirPlace) {
-        match place {
-            HirPlace::Local(slot) => {
-                self.check_write(*slot, self.current_span);
-                self.moved.remove(slot);
-                self.uninitialized.remove(slot);
-            }
-            HirPlace::Field { base, .. } => {
-                if let Some(root) = Self::root_place(base) {
-                    self.check_write(root, self.current_span);
-                }
-            }
-            HirPlace::Index { base, index } => {
-                self.gen_expr(index, Mode::Read);
-                if let Some(root) = Self::root_place(base) {
-                    self.check_write(root, self.current_span);
-                }
-            }
-            HirPlace::Deref(inner) => {
-                self.gen_expr(inner, Mode::Read);
-                if let Ty::Ref { mutable: false, .. } = &inner.ty {
-                    self.error(
-                        "B012",
-                        "cannot write through a shared reference",
-                        Span::empty(0),
-                    );
-                }
-            }
-        }
-    }
-
     fn root_place(place: &HirPlace) -> Option<LocalId> {
         match place {
             HirPlace::Local(slot) => Some(*slot),
@@ -704,151 +548,1313 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
-    fn declare_pattern(&mut self, pattern: &HirPattern) {
+    fn check_function(&mut self) {
+        if let Some(body) = self.function.body.clone() {
+            self.gen_block(&body);
+        }
+        let contract_exprs = self
+            .function
+            .contract
+            .requires
+            .iter()
+            .chain(self.function.contract.ensures.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        for expr in &contract_exprs {
+            self.gen_expr(expr, Mode::Read);
+        }
+        self.check_regions();
+    }
+
+    fn gen_block(&mut self, block: &HirBlock) -> RefSet {
+        self.push_scope();
+        for statement in &block.statements {
+            if self.current.is_none() {
+                break;
+            }
+            self.gen_stmt(statement);
+        }
+        let refs = if self.current.is_some() {
+            block
+                .tail
+                .as_ref()
+                .map(|tail| self.gen_expr(tail, Mode::Move))
+                .unwrap_or_default()
+        } else {
+            RefSet::new()
+        };
+        self.pop_scope();
+        refs
+    }
+
+    fn gen_stmt(&mut self, statement: &HirStmt) {
+        self.current_span = statement.span;
+        match &statement.kind {
+            HirStmtKind::Let {
+                slot,
+                mutable,
+                ty,
+                init,
+                ..
+            } => {
+                let refs = init
+                    .as_ref()
+                    .map(|expr| self.gen_expr(expr, Mode::Move))
+                    .unwrap_or_default();
+                self.declare(*slot, ty, *mutable, init.is_some());
+                self.refs.insert(*slot, refs);
+            }
+            HirStmtKind::Expr(expr) => {
+                self.gen_expr(expr, Mode::Read);
+            }
+            HirStmtKind::Return(value) => {
+                let refs = if let Some(value) = value {
+                    let refs = self.gen_expr(value, Mode::Move);
+                    self.check_return_reference(value, &refs);
+                    refs
+                } else {
+                    RefSet::new()
+                };
+                self.node(EventKind::Return { refs }, statement.span);
+                self.current = None;
+            }
+            HirStmtKind::Break => {
+                if let Some(target) = self.loop_stack.last().copied() {
+                    if let Some(current) = self.current {
+                        self.link(current, target.break_to);
+                    }
+                    self.current = None;
+                } else {
+                    self.error("B008", "loop control outside a loop", statement.span);
+                }
+            }
+            HirStmtKind::Continue => {
+                if let Some(target) = self.loop_stack.last().copied() {
+                    if let Some(current) = self.current {
+                        self.link(current, target.continue_to);
+                    }
+                    self.current = None;
+                } else {
+                    self.error("B008", "loop control outside a loop", statement.span);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                let header = self.node(EventKind::Nop, condition.span);
+                let before = self.snapshot();
+                self.gen_expr(condition, Mode::Read);
+                let condition_end = self.current.unwrap_or(header);
+                let exit = self.push_isolated_node(statement.span);
+                let body_start = self.push_isolated_node(body.span);
+                self.link(condition_end, body_start);
+                self.link(condition_end, exit);
+                self.current = Some(body_start);
+                self.loop_stack.push(LoopTargets {
+                    break_to: exit,
+                    continue_to: header,
+                });
+                self.gen_block(body);
+                if let Some(end) = self.current {
+                    self.link(end, header);
+                }
+                self.loop_stack.pop();
+                let after_body = self.snapshot();
+                self.restore(before);
+                self.merge(&after_body);
+                self.current = Some(exit);
+            }
+            HirStmtKind::For {
+                slot,
+                mutable,
+                element_ty,
+                iter,
+                body,
+                ..
+            } => {
+                let iter_refs = self.gen_expr(iter, Mode::Move);
+                let header = self.node(EventKind::Nop, iter.span);
+                self.record_use(&iter_refs, iter.span);
+                let before = self.snapshot();
+                let exit = self.push_isolated_node(statement.span);
+                let body_start = self.push_isolated_node(body.span);
+                self.link(self.current.unwrap_or(header), body_start);
+                self.current = Some(body_start);
+                self.push_scope();
+                self.declare(*slot, element_ty, *mutable, true);
+                let element_refs = if matches!(element_ty, Ty::Ref { .. }) {
+                    iter_refs
+                } else {
+                    RefSet::new()
+                };
+                self.refs.insert(*slot, element_refs);
+                self.loop_stack.push(LoopTargets {
+                    break_to: exit,
+                    continue_to: header,
+                });
+                self.gen_block(body);
+                if let Some(end) = self.current {
+                    self.link(end, header);
+                }
+                self.loop_stack.pop();
+                let after_body = self.snapshot();
+                self.pop_scope();
+                self.restore(before);
+                self.merge(&after_body);
+                self.current = Some(exit);
+            }
+            HirStmtKind::Loop { body } => {
+                let header = self.node(EventKind::Nop, body.span);
+                let before = self.snapshot();
+                let exit = self.push_isolated_node(statement.span);
+                let body_start = self.push_isolated_node(body.span);
+                self.link(header, body_start);
+                self.current = Some(body_start);
+                self.loop_stack.push(LoopTargets {
+                    break_to: exit,
+                    continue_to: header,
+                });
+                self.gen_block(body);
+                if let Some(end) = self.current {
+                    self.link(end, header);
+                }
+                self.loop_stack.pop();
+                let after_body = self.snapshot();
+                self.restore(before);
+                self.merge(&after_body);
+                self.current = Some(exit);
+            }
+        }
+    }
+
+    fn check_return_reference(&mut self, expr: &HirExpr, refs: &RefSet) {
+        if !ty_is_reference_like(&expr.ty) {
+            return;
+        }
+        if refs.is_empty() {
+            if let Some(root) = Self::root_local(expr) {
+                if !self.params.contains(&root) {
+                    self.error(
+                        "B009",
+                        "cannot return a reference to a local value",
+                        expr.span,
+                    );
+                }
+            }
+            return;
+        }
+        for loan in refs {
+            let Some(loan) = self.loans.get(*loan) else {
+                continue;
+            };
+            let local_root = match loan.place.root {
+                PlaceRoot::Local(root) => Some(root),
+                PlaceRoot::Referent(root) => Some(root),
+                PlaceRoot::Temp(_) => None,
+            };
+            if let Some(root) = local_root {
+                if !self.params.contains(&root) {
+                    self.error(
+                        "B009",
+                        "cannot return a reference to a local value",
+                        expr.span,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    fn gen_expr(&mut self, expr: &HirExpr, mode: Mode) -> RefSet {
+        self.current_span = expr.span;
+        match &expr.kind {
+            HirExprKind::Local(slot) => {
+                let refs = self.refs.get(slot).cloned().unwrap_or_default();
+                self.record_use(&refs, expr.span);
+                match mode {
+                    Mode::Read | Mode::Place => self.check_read(*slot, expr.span),
+                    Mode::Move => self.check_move(*slot, &expr.ty, expr.span),
+                }
+                if mode != Mode::Place {
+                    self.record_access(
+                        vec![Place::local(*slot)],
+                        mode.access(),
+                        RefSet::new(),
+                        expr.span,
+                    );
+                }
+                if mode == Mode::Move && !expr.ty.is_copy() {
+                    self.refs.remove(slot);
+                }
+                refs
+            }
+            HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+                let (places, carriers) = self.gen_place(expr);
+                if let Some(root) = Self::root_local(expr) {
+                    match mode {
+                        Mode::Place => {}
+                        Mode::Read => self.check_read(root, expr.span),
+                        Mode::Move => {
+                            if !expr.ty.is_copy() {
+                                self.check_move(root, &expr.ty, expr.span);
+                            } else {
+                                self.check_read(root, expr.span);
+                            }
+                        }
+                    }
+                }
+                if mode != Mode::Place {
+                    self.record_access(places, mode.access(), carriers.clone(), expr.span);
+                }
+                if ty_may_carry_loans(&expr.ty) {
+                    Self::root_local(base)
+                        .and_then(|root| self.refs.get(&root).cloned())
+                        .unwrap_or_default()
+                } else {
+                    RefSet::new()
+                }
+            }
+            HirExprKind::Deref(inner) => {
+                let refs = self.gen_expr(inner, Mode::Read);
+                if mode == Mode::Move && !expr.ty.is_copy() {
+                    self.error("B010", "cannot move a value out of a reference", expr.span);
+                }
+                if mode != Mode::Place {
+                    let places = self.places_for_refs(&refs, inner);
+                    self.record_access(places, mode.access(), refs.clone(), expr.span);
+                }
+                refs
+            }
+            HirExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } => self.create_borrow(inner, *mutable, expr.span),
+            HirExprKind::Unary { expr: inner, .. } => {
+                let refs = self.gen_expr(inner, Mode::Read);
+                if matches!(expr.ty, Ty::Ref { .. }) {
+                    refs
+                } else {
+                    RefSet::new()
+                }
+            }
+            HirExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    self.gen_expr(lhs, Mode::Read);
+                    let before_rhs = self.snapshot();
+                    let short_circuit_end = self.current;
+                    let rhs_start = self.push_isolated_node(rhs.span);
+                    if let Some(current) = self.current {
+                        self.link(current, rhs_start);
+                    }
+                    self.current = Some(rhs_start);
+                    self.gen_expr(rhs, Mode::Read);
+                    let rhs_end = self.current;
+                    let join = self.push_isolated_node(expr.span);
+                    if let Some(end) = rhs_end {
+                        self.link(end, join);
+                    }
+                    if let Some(end) = short_circuit_end {
+                        self.link(end, join);
+                    }
+                    let rhs_state = self.snapshot();
+                    self.restore(before_rhs);
+                    self.merge(&rhs_state);
+                    self.current = Some(join);
+                    RefSet::new()
+                } else {
+                    self.gen_expr(lhs, Mode::Read);
+                    self.gen_expr(rhs, Mode::Read);
+                    RefSet::new()
+                }
+            }
+            HirExprKind::Assign { target, value, .. } => {
+                self.gen_place_write(target);
+                let refs = self.gen_expr(value, Mode::Move);
+                if let HirPlace::Local(slot) = target {
+                    self.refs.insert(*slot, refs.clone());
+                    self.moved.remove(slot);
+                    self.uninitialized.remove(slot);
+                }
+                RefSet::new()
+            }
+            HirExprKind::Call { target, args } => self.gen_call(target, args, expr),
+            HirExprKind::Cast { expr: inner } => {
+                let refs = self.gen_expr(inner, mode);
+                if ty_may_carry_loans(&expr.ty) {
+                    refs
+                } else {
+                    RefSet::new()
+                }
+            }
+            HirExprKind::StructLit { fields, .. }
+            | HirExprKind::EnumCtor { fields, .. }
+            | HirExprKind::Array(fields) => {
+                let mut refs = RefSet::new();
+                for field in fields {
+                    refs.extend(self.gen_expr(field, Mode::Move));
+                }
+                refs
+            }
+            HirExprKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                self.gen_expr(condition, Mode::Read);
+                let condition_end = self.current;
+                let before = self.snapshot();
+                let then_start = self.push_isolated_node(then_block.span);
+                if let Some(end) = condition_end {
+                    self.link(end, then_start);
+                }
+                self.current = Some(then_start);
+                let then_refs = self.gen_block(then_block);
+                let then_end = self.current;
+                let then_state = self.snapshot();
+                self.restore(before.clone());
+                let else_start = self.push_isolated_node(
+                    else_branch
+                        .as_ref()
+                        .map(|branch| branch.span)
+                        .unwrap_or(expr.span),
+                );
+                if let Some(end) = condition_end {
+                    self.link(end, else_start);
+                }
+                self.current = Some(else_start);
+                let else_refs = if let Some(branch) = else_branch {
+                    self.gen_expr(branch, Mode::Move)
+                } else {
+                    RefSet::new()
+                };
+                let else_end = self.current;
+                let else_state = self.snapshot();
+                let join = self.push_isolated_node(expr.span);
+                let mut has_pred = false;
+                if let Some(end) = then_end {
+                    self.link(end, join);
+                    has_pred = true;
+                }
+                if let Some(end) = else_end {
+                    self.link(end, join);
+                    has_pred = true;
+                }
+                self.restore(before);
+                let mut branch_states = Vec::new();
+                if then_end.is_some() {
+                    branch_states.push(then_state);
+                }
+                if else_end.is_some() {
+                    branch_states.push(else_state);
+                }
+                self.merge_branch_states(&branch_states);
+                self.current = has_pred.then_some(join);
+                let mut refs = then_refs;
+                refs.extend(else_refs);
+                refs
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                let scrutinee_refs = self.gen_expr(scrutinee, Mode::Move);
+                self.record_use(&scrutinee_refs, scrutinee.span);
+                let scrutinee_end = self.current;
+                let before = self.snapshot();
+                let join = self.push_isolated_node(expr.span);
+                let mut snapshots = Vec::new();
+                let mut result = RefSet::new();
+                let mut has_pred = false;
+                for arm in arms {
+                    self.restore(before.clone());
+                    let start = self.push_isolated_node(arm.span);
+                    if let Some(end) = scrutinee_end {
+                        self.link(end, start);
+                    }
+                    self.current = Some(start);
+                    self.push_scope();
+                    self.declare_pattern(&arm.pattern, &scrutinee_refs, scrutinee);
+                    if let Some(guard) = &arm.guard {
+                        self.gen_expr(guard, Mode::Read);
+                    }
+                    result.extend(self.gen_expr(&arm.body, Mode::Move));
+                    self.pop_scope();
+                    if let Some(end) = self.current {
+                        self.link(end, join);
+                        has_pred = true;
+                        snapshots.push(self.snapshot());
+                    }
+                }
+                self.restore(before);
+                self.merge_branch_states(&snapshots);
+                self.current = has_pred.then_some(join);
+                result
+            }
+            HirExprKind::Block(block) => self.gen_block(block),
+            HirExprKind::Await(inner) => {
+                let refs = self.gen_expr(inner, Mode::Read);
+                if matches!(expr.ty, Ty::Ref { .. }) {
+                    refs
+                } else {
+                    RefSet::new()
+                }
+            }
+            HirExprKind::Old(inner) => self.gen_expr(inner, Mode::Read),
+            HirExprKind::Unsafe(block) => self.gen_block(block),
+            HirExprKind::Closure { captures, .. } => {
+                let mut refs = RefSet::new();
+                for capture in captures {
+                    refs.extend(self.gen_expr(&capture.source, Mode::Move));
+                }
+                refs
+            }
+            HirExprKind::FnRef { .. } => RefSet::new(),
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.gen_expr(start, Mode::Read);
+                }
+                if let Some(end) = end {
+                    self.gen_expr(end, Mode::Read);
+                }
+                RefSet::new()
+            }
+            HirExprKind::Int { .. }
+            | HirExprKind::Float { .. }
+            | HirExprKind::Bool(_)
+            | HirExprKind::Char(_)
+            | HirExprKind::Str(_)
+            | HirExprKind::Unit
+            | HirExprKind::SizeOf(_)
+            | HirExprKind::Const(_) => RefSet::new(),
+        }
+    }
+
+    fn create_borrow(&mut self, inner: &HirExpr, mutable: bool, span: Span) -> RefSet {
+        if mutable && !self.mutable_place(inner) {
+            self.error("B011", "cannot mutably borrow an immutable place", span);
+        }
+        if let Some(root) = Self::root_local(inner) {
+            if !self.is_initialized(root, span) {
+                return RefSet::new();
+            }
+        }
+        let (places, carriers) = self.gen_place(inner);
+        let id = self.push_isolated_node(span);
+        if let Some(current) = self.current {
+            self.link(current, id);
+        }
+        self.current = Some(id);
+        let mut loans = Vec::new();
+        for place in dedup_places(places) {
+            let loan = self.loans.len();
+            self.loans.push(Loan {
+                place,
+                mutable,
+                created: id,
+                parents: carriers.clone(),
+                span,
+            });
+            loans.push(loan);
+        }
+        self.events[id].kind = EventKind::Borrow {
+            loans: loans.clone(),
+        };
+        loans.into_iter().collect()
+    }
+
+    /// Evaluate a place expression: indices are evaluated, dereferences read the
+    /// reference value, and the returned set is the loan set used to reach the
+    /// place. The actual access event is recorded by the caller so borrow
+    /// creation and access can use different conflict rules.
+    fn gen_place(&mut self, expr: &HirExpr) -> (Vec<Place>, RefSet) {
+        match &expr.kind {
+            HirExprKind::Local(slot) => (vec![Place::local(*slot)], RefSet::new()),
+            HirExprKind::Field { base, index, .. } => {
+                let (places, carriers) = self.gen_place(base);
+                (
+                    places
+                        .into_iter()
+                        .map(|place| place.field(*index))
+                        .collect(),
+                    carriers,
+                )
+            }
+            HirExprKind::Index { base, index } => {
+                self.gen_expr(index, Mode::Read);
+                let index = match &index.kind {
+                    HirExprKind::Int { value } => Some(*value as u64),
+                    _ => None,
+                };
+                let (places, carriers) = self.gen_place(base);
+                (
+                    places.into_iter().map(|place| place.index(index)).collect(),
+                    carriers,
+                )
+            }
+            HirExprKind::Deref(inner) => {
+                let refs = self.gen_expr(inner, Mode::Read);
+                let places = self.places_for_refs(&refs, inner);
+                (places, refs)
+            }
+            _ => {
+                let (places, carriers) = (vec![Place::temp(expr.span.start)], RefSet::new());
+                self.gen_expr(expr, Mode::Read);
+                (places, carriers)
+            }
+        }
+    }
+
+    fn places_for_refs(&self, refs: &RefSet, inner: &HirExpr) -> Vec<Place> {
+        if !refs.is_empty() {
+            return refs
+                .iter()
+                .filter_map(|loan| self.loans.get(*loan))
+                .map(|loan| loan.place.clone())
+                .collect();
+        }
+        if let Some(root) = Self::root_local(inner) {
+            return vec![Place::referent(root)];
+        }
+        vec![Place::temp(inner.span.start)]
+    }
+
+    fn gen_call(&mut self, target: &CallTarget, args: &[HirExpr], expr: &HirExpr) -> RefSet {
+        let mut callee_refs = RefSet::new();
+        match target {
+            CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) => {
+                callee_refs = self.gen_expr(callee, Mode::Read);
+            }
+            _ => {}
+        }
+        let arg_mode = if matches!(target, CallTarget::Intrinsic(_)) {
+            Mode::Read
+        } else {
+            Mode::Move
+        };
+        let mut argument_refs = Vec::new();
+        let mut all_refs = callee_refs.clone();
+        for arg in args {
+            let refs = self.gen_expr(arg, arg_mode);
+            all_refs.extend(refs.iter().copied());
+            argument_refs.push(refs);
+        }
+        self.record_use(&all_refs, expr.span);
+        // A call may read or write through reference arguments. Recording those
+        // accesses here makes calls visible to the region solver even when the
+        // callee body is in another module.
+        for (arg, refs) in args.iter().zip(&argument_refs) {
+            if refs.is_empty() {
+                continue;
+            }
+            let Ty::Ref { mutable, .. } = arg.ty else {
+                continue;
+            };
+            let places = if let Some(root) = Self::root_local(arg) {
+                let loan_places = refs
+                    .iter()
+                    .filter_map(|loan| self.loans.get(*loan))
+                    .map(|loan| loan.place.clone())
+                    .collect::<Vec<_>>();
+                if loan_places.is_empty() {
+                    vec![Place::referent(root)]
+                } else {
+                    loan_places
+                }
+            } else {
+                self.places_for_refs(refs, arg)
+            };
+            self.record_access(
+                places,
+                if mutable {
+                    AccessMode::Write
+                } else {
+                    AccessMode::Read
+                },
+                refs.clone(),
+                expr.span,
+            );
+        }
+        if matches!(target, CallTarget::ClosureValue(_)) && !callee_refs.is_empty() {
+            for loan in callee_refs.iter().copied() {
+                if let Some(definition) = self.loans.get(loan) {
+                    self.record_access(
+                        vec![definition.place.clone()],
+                        if definition.mutable {
+                            AccessMode::Write
+                        } else {
+                            AccessMode::Read
+                        },
+                        callee_refs.clone(),
+                        expr.span,
+                    );
+                }
+            }
+        }
+        if !ty_may_carry_loans(&expr.ty) {
+            return RefSet::new();
+        }
+        match target {
+            CallTarget::Intrinsic(_) => RefSet::new(),
+            CallTarget::Function { id, .. } => {
+                if let Some(summary) = self.summaries.get(id) {
+                    let mut result = RefSet::new();
+                    for index in &summary.params {
+                        if let Some(refs) = argument_refs.get(*index) {
+                            result.extend(refs.iter().copied());
+                        }
+                    }
+                    if !result.is_empty() || !summary.params.is_empty() {
+                        return result;
+                    }
+                }
+                argument_refs.into_iter().flatten().collect()
+            }
+            CallTarget::TraitMethod {
+                trait_id,
+                method,
+                self_ty,
+            } => {
+                let function_id =
+                    self.program
+                        .traits
+                        .get(trait_id)
+                        .and_then(|trait_def| trait_def.methods.get(*method))
+                        .and_then(|method_def| {
+                            self.program.find_impl(trait_id, self_ty).and_then(
+                                |(implementation, _)| implementation.methods.get(&method_def.name),
+                            )
+                        });
+                if let Some(summary) = function_id.and_then(|id| self.summaries.get(id)) {
+                    let mut result = RefSet::new();
+                    for index in &summary.params {
+                        if let Some(refs) = argument_refs.get(*index) {
+                            result.extend(refs.iter().copied());
+                        }
+                    }
+                    if !result.is_empty() || !summary.params.is_empty() {
+                        return result;
+                    }
+                }
+                argument_refs.into_iter().flatten().collect()
+            }
+            CallTarget::Dynamic { .. } => argument_refs.into_iter().flatten().collect(),
+            CallTarget::ClosureValue(_) | CallTarget::FnValue(_) => {
+                let mut result = callee_refs;
+                for refs in argument_refs {
+                    result.extend(refs);
+                }
+                result
+            }
+        }
+    }
+
+    fn gen_place_write(&mut self, place: &HirPlace) {
+        match place {
+            HirPlace::Local(slot) => {
+                self.check_write(*slot, self.current_span);
+                self.record_access(
+                    vec![Place::local(*slot)],
+                    AccessMode::Write,
+                    RefSet::new(),
+                    self.current_span,
+                );
+                self.moved.remove(slot);
+                self.uninitialized.remove(slot);
+            }
+            HirPlace::Field { .. } | HirPlace::Index { .. } => {
+                let (places, carriers) = self.gen_hir_place(place);
+                if let Some(root) = Self::root_place(place) {
+                    self.check_write(root, self.current_span);
+                }
+                self.record_access(places, AccessMode::Write, carriers, self.current_span);
+            }
+            HirPlace::Deref(inner) => {
+                if let Ty::Ref { mutable: false, .. } = &inner.ty {
+                    self.error(
+                        "B012",
+                        "cannot write through a shared reference",
+                        self.current_span,
+                    );
+                }
+                let refs = self.gen_expr(inner, Mode::Read);
+                let places = self.places_for_refs(&refs, inner);
+                self.record_access(places, AccessMode::Write, refs, self.current_span);
+            }
+        }
+    }
+
+    fn gen_hir_place(&mut self, place: &HirPlace) -> (Vec<Place>, RefSet) {
+        match place {
+            HirPlace::Local(slot) => (vec![Place::local(*slot)], RefSet::new()),
+            HirPlace::Field { base, index } => {
+                let (places, carriers) = self.gen_hir_place(base);
+                (
+                    places
+                        .into_iter()
+                        .map(|place| place.field(*index))
+                        .collect(),
+                    carriers,
+                )
+            }
+            HirPlace::Index { base, index } => {
+                self.gen_expr(index, Mode::Read);
+                let index = match &index.kind {
+                    HirExprKind::Int { value } => Some(*value as u64),
+                    _ => None,
+                };
+                let (places, carriers) = self.gen_hir_place(base);
+                (
+                    places.into_iter().map(|place| place.index(index)).collect(),
+                    carriers,
+                )
+            }
+            HirPlace::Deref(inner) => {
+                let refs = self.gen_expr(inner, Mode::Read);
+                let places = self.places_for_refs(&refs, inner);
+                (places, refs)
+            }
+        }
+    }
+
+    fn declare_pattern(
+        &mut self,
+        pattern: &HirPattern,
+        scrutinee_refs: &RefSet,
+        scrutinee: &HirExpr,
+    ) {
         match &pattern.kind {
-            HirPatternKind::Binding { slot, mutable, .. } => {
-                self.declare(*slot, &pattern.ty, *mutable, true)
+            HirPatternKind::Binding {
+                slot,
+                mutable,
+                by_ref,
+                ..
+            } => {
+                self.declare(*slot, &pattern.ty, *mutable, true);
+                let refs = if matches!(pattern.ty, Ty::Ref { .. }) {
+                    if !scrutinee_refs.is_empty() {
+                        scrutinee_refs.clone()
+                    } else if *by_ref {
+                        let (places, _) = self.gen_place(scrutinee);
+                        let id = self.push_isolated_node(pattern.span);
+                        if let Some(current) = self.current {
+                            self.link(current, id);
+                        }
+                        self.current = Some(id);
+                        let Ty::Ref { mutable, .. } = pattern.ty else {
+                            return;
+                        };
+                        let mut loans = Vec::new();
+                        for place in dedup_places(places) {
+                            let loan = self.loans.len();
+                            self.loans.push(Loan {
+                                place,
+                                mutable,
+                                created: id,
+                                parents: RefSet::new(),
+                                span: pattern.span,
+                            });
+                            loans.push(loan);
+                        }
+                        self.events[id].kind = EventKind::Borrow {
+                            loans: loans.clone(),
+                        };
+                        loans.into_iter().collect()
+                    } else {
+                        RefSet::new()
+                    }
+                } else {
+                    RefSet::new()
+                };
+                self.refs.insert(*slot, refs);
             }
             HirPatternKind::Enum { payload, .. } => {
                 for pattern in payload {
-                    self.declare_pattern(pattern);
+                    self.declare_pattern(pattern, scrutinee_refs, scrutinee);
                 }
             }
             HirPatternKind::Or(alternatives) => {
                 if let Some(first) = alternatives.first() {
-                    self.declare_pattern(first);
+                    self.declare_pattern(first, scrutinee_refs, scrutinee);
                 }
             }
             _ => {}
         }
     }
 
-    fn merge_three(&mut self, a: &Snapshot, b: &Snapshot) {
-        self.merge(a);
-        self.merge(b);
+    fn check_regions(&mut self) {
+        let count = self.events.len();
+        let loan_uses = self.collect_loan_uses();
+        let mut live: Vec<BTreeSet<NodeId>> = Vec::with_capacity(self.loans.len());
+        for (loan_id, loan) in self.loans.iter().enumerate() {
+            let forward = reachable(loan.created, count, &self.successors);
+            let mut backward = BTreeSet::new();
+            let mut queue = VecDeque::new();
+            for node in loan_uses
+                .get(loan_id)
+                .into_iter()
+                .flatten()
+                .filter(|node| forward.contains(node))
+                .copied()
+            {
+                if backward.insert(node) {
+                    queue.push_back(node);
+                }
+            }
+            while let Some(node) = queue.pop_front() {
+                for predecessor in &self.predecessors[node] {
+                    if forward.contains(predecessor) && backward.insert(*predecessor) {
+                        queue.push_back(*predecessor);
+                    }
+                }
+            }
+            backward.insert(loan.created);
+            live.push(backward);
+        }
+
+        let mut diagnostics = Vec::new();
+        // A reference derived from a local must not be used after that local's
+        // storage scope ends. NLL allows the loan itself to end earlier, so we
+        // only report uses that are still live after the storage-end point.
+        for (loan_id, loan) in self.loans.iter().enumerate() {
+            let PlaceRoot::Local(root) = loan.place.root else {
+                continue;
+            };
+            if self.params.contains(&root) {
+                continue;
+            }
+            let Some(end) = self.storage_end.get(&root).copied() else {
+                continue;
+            };
+            let after_end = reachable(end, count, &self.successors);
+            if live[loan_id]
+                .iter()
+                .any(|node| *node != end && after_end.contains(node))
+            {
+                diagnostics.push(borrow_diagnostic(
+                    "B013",
+                    format!(
+                        "borrowed value `{}` does not live long enough",
+                        loan.place.describe()
+                    ),
+                    loan.span,
+                    self.function,
+                ));
+            }
+        }
+        for node in 0..count {
+            match &self.events[node].kind {
+                EventKind::Borrow { loans } => {
+                    for new_loan in loans {
+                        let Some(definition) = self.loans.get(*new_loan) else {
+                            continue;
+                        };
+                        let mut saw_shared = false;
+                        for other in 0..self.loans.len() {
+                            if other == *new_loan
+                                || self.loans[other].created == node
+                                || !live[other].contains(&node)
+                            {
+                                continue;
+                            }
+                            let existing = &self.loans[other];
+                            if definition.has_ancestor(other, &self.loans) {
+                                continue;
+                            }
+                            if !definition.place.overlaps(&existing.place) {
+                                continue;
+                            }
+                            if definition.mutable {
+                                diagnostics.push(borrow_diagnostic(
+                                    "B006",
+                                    format!(
+                                        "cannot mutably borrow `{}`: it is already borrowed as `{}`",
+                                        definition.place.describe(),
+                                        existing.place.describe()
+                                    ),
+                                    definition.span,
+                                    self.function,
+                                ));
+                                break;
+                            } else if existing.mutable {
+                                saw_shared = true;
+                            }
+                        }
+                        if saw_shared {
+                            diagnostics.push(borrow_diagnostic(
+                                "B007",
+                                format!(
+                                    "cannot immutably borrow `{}`: it is mutably borrowed",
+                                    definition.place.describe()
+                                ),
+                                definition.span,
+                                self.function,
+                            ));
+                        }
+                    }
+                }
+                EventKind::Access {
+                    places,
+                    mode,
+                    carriers,
+                } => {
+                    for place in places {
+                        for other in 0..self.loans.len() {
+                            if !live[other].contains(&node) {
+                                continue;
+                            }
+                            let definition = &self.loans[other];
+                            if carriers.contains(&other)
+                                || carriers.iter().any(|carrier| {
+                                    self.loans
+                                        .get(*carrier)
+                                        .map(|carrier| carrier.has_ancestor(other, &self.loans))
+                                        .unwrap_or(false)
+                                })
+                            {
+                                continue;
+                            }
+                            if !place.overlaps(&definition.place) {
+                                continue;
+                            }
+                            let (code, message) = match mode {
+                                AccessMode::Read if definition.mutable => (
+                                    "B002",
+                                    format!(
+                                        "cannot read `{}` while it is mutably borrowed",
+                                        place.describe()
+                                    ),
+                                ),
+                                AccessMode::Write => (
+                                    "B004",
+                                    format!(
+                                        "cannot write `{}` while it is borrowed",
+                                        place.describe()
+                                    ),
+                                ),
+                                AccessMode::Move => (
+                                    "B003",
+                                    format!(
+                                        "cannot move `{}` while it is borrowed",
+                                        place.describe()
+                                    ),
+                                ),
+                                AccessMode::Read => continue,
+                            };
+                            diagnostics.push(borrow_diagnostic(
+                                code,
+                                message,
+                                self.events[node].span,
+                                self.function,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                EventKind::Nop | EventKind::Use { .. } | EventKind::Return { .. } => {}
+            }
+        }
+        for diagnostic in diagnostics {
+            let key = (
+                diagnostic.code.clone(),
+                diagnostic.span.map(|span| span.start).unwrap_or(0),
+                diagnostic.span.map(|span| span.end).unwrap_or(0),
+                diagnostic.message.clone(),
+            );
+            if self.reported.insert(key) {
+                self.diagnostics.push(diagnostic);
+            }
+        }
+    }
+
+    fn collect_loan_uses(&self) -> Vec<BTreeSet<NodeId>> {
+        let mut uses = vec![BTreeSet::new(); self.loans.len()];
+        for (node, event) in self.events.iter().enumerate() {
+            match &event.kind {
+                EventKind::Use { refs } | EventKind::Return { refs } => {
+                    for loan in refs {
+                        if let Some(entries) = uses.get_mut(*loan) {
+                            entries.insert(node);
+                        }
+                    }
+                }
+                EventKind::Access { carriers, .. } => {
+                    for loan in carriers {
+                        if let Some(entries) = uses.get_mut(*loan) {
+                            entries.insert(node);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        uses
     }
 }
 
-fn collect_block_uses(block: &HirBlock, uses: &mut HashMap<LocalId, usize>) {
-    for statement in &block.statements {
-        match &statement.kind {
-            HirStmtKind::Let { init, .. } => {
-                if let Some(init) = init {
-                    collect_expr_uses(init, uses);
-                }
+fn borrow_diagnostic(
+    code: &str,
+    message: String,
+    span: Span,
+    function: &HirFunction,
+) -> Diagnostic {
+    let mut diagnostic = Diagnostic::error(code, message).at(span);
+    if let Some(path) = function.path.clone() {
+        diagnostic = diagnostic.in_file(path);
+    }
+    diagnostic
+}
+
+fn dedup_places(places: Vec<Place>) -> Vec<Place> {
+    let mut seen = BTreeSet::new();
+    places
+        .into_iter()
+        .filter(|place| seen.insert(place.clone()))
+        .collect()
+}
+
+fn reachable(start: NodeId, count: usize, successors: &[Vec<NodeId>]) -> BTreeSet<NodeId> {
+    let mut result = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if start < count {
+        result.insert(start);
+        queue.push_back(start);
+    }
+    while let Some(node) = queue.pop_front() {
+        for successor in &successors[node] {
+            if *successor < count && result.insert(*successor) {
+                queue.push_back(*successor);
             }
-            HirStmtKind::Expr(expr) => collect_expr_uses(expr, uses),
-            HirStmtKind::Return(expr) => {
-                if let Some(expr) = expr {
-                    collect_expr_uses(expr, uses);
-                }
-            }
-            HirStmtKind::While { condition, body } => {
-                collect_expr_uses(condition, uses);
-                collect_block_uses(body, uses);
-            }
-            HirStmtKind::For { iter, body, .. } => {
-                collect_expr_uses(iter, uses);
-                collect_block_uses(body, uses);
-            }
-            HirStmtKind::Loop { body } => collect_block_uses(body, uses),
-            _ => {}
         }
     }
-    if let Some(tail) = &block.tail {
-        collect_expr_uses(tail, uses);
+    result
+}
+
+fn ty_is_reference_like(ty: &Ty) -> bool {
+    matches!(ty, Ty::Ref { .. } | Ty::Dyn(_) | Ty::Slice(_))
+}
+
+fn ty_may_carry_loans(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::Dyn(_) | Ty::Slice(_) | Ty::Closure { .. } => true,
+        Ty::Array(element, _) | Ty::Task(element) | Ty::Range(element) => {
+            ty_may_carry_loans(element)
+        }
+        Ty::Struct(path) | Ty::Enum(path) => path.args.iter().any(ty_may_carry_loans),
+        Ty::Fn { params, ret } => params.iter().any(ty_may_carry_loans) || ty_may_carry_loans(ret),
+        _ => false,
     }
 }
 
-fn collect_expr_uses(expr: &HirExpr, uses: &mut HashMap<LocalId, usize>) {
-    match &expr.kind {
-        HirExprKind::Local(slot) => {
-            let entry = uses.entry(*slot).or_insert(0);
-            *entry = (*entry).max(expr.span.end);
+/// A conservative summary of which parameters a returned reference can derive
+/// from. It is used to propagate loans through calls such as
+/// `fn identity(x: &mut i64) -> &mut i64`.
+#[derive(Clone, Debug, Default)]
+struct RefSummary {
+    params: BTreeSet<usize>,
+}
+
+#[derive(Default)]
+struct RefSummaries {
+    by_id: HashMap<FunctionId, RefSummary>,
+}
+
+impl RefSummaries {
+    fn build(&mut self, program: &HirProgram) {
+        let ids = program.functions.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let mut visiting = BTreeSet::new();
+            let summary = self.summary(program, &id, &mut visiting);
+            self.by_id.insert(id, summary);
         }
-        HirExprKind::Field { base, .. } => collect_expr_uses(base, uses),
-        HirExprKind::Index { base, index } => {
-            collect_expr_uses(base, uses);
-            collect_expr_uses(index, uses);
+    }
+
+    fn get(&self, id: &str) -> Option<&RefSummary> {
+        self.by_id.get(id)
+    }
+
+    fn summary(
+        &self,
+        program: &HirProgram,
+        id: &str,
+        visiting: &mut BTreeSet<FunctionId>,
+    ) -> RefSummary {
+        if let Some(summary) = self.by_id.get(id) {
+            return summary.clone();
         }
-        HirExprKind::Unary { expr, .. }
-        | HirExprKind::Cast { expr }
-        | HirExprKind::Borrow { expr, .. }
-        | HirExprKind::Deref(expr)
-        | HirExprKind::Await(expr)
-        | HirExprKind::Old(expr) => collect_expr_uses(expr, uses),
-        HirExprKind::Binary { lhs, rhs, .. } => {
-            collect_expr_uses(lhs, uses);
-            collect_expr_uses(rhs, uses);
+        let Some(function) = program.functions.get(id) else {
+            return RefSummary::default();
+        };
+        if !ty_may_carry_loans(&function.ret) {
+            return RefSummary::default();
         }
-        HirExprKind::Assign { target, value, .. } => {
-            collect_place_uses(target, uses);
-            collect_expr_uses(value, uses);
+        let reference_params = function
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, param)| matches!(param.ty, Ty::Ref { .. }))
+            .map(|(index, _)| index)
+            .collect::<BTreeSet<_>>();
+        if !visiting.insert(id.to_string()) {
+            return RefSummary {
+                params: reference_params,
+            };
         }
-        HirExprKind::Call { args, target } => {
-            if let CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) = target {
-                collect_expr_uses(callee, uses);
-            }
-            for arg in args {
-                collect_expr_uses(arg, uses);
-            }
+        let mut tracer = SummaryTracer {
+            program,
+            summaries: self,
+            visiting,
+            params: function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| (param.slot, index))
+                .collect(),
+            env: HashMap::new(),
+            returned: BTreeSet::new(),
+        };
+        if let Some(body) = &function.body {
+            tracer.block(body);
         }
-        HirExprKind::StructLit { fields, .. }
-        | HirExprKind::EnumCtor { fields, .. }
-        | HirExprKind::Array(fields) => {
-            for field in fields {
-                collect_expr_uses(field, uses);
-            }
+        let mut params = tracer.returned;
+        if params.is_empty() && reference_params.len() == 1 {
+            params = reference_params;
         }
-        HirExprKind::If {
-            condition,
-            then_block,
-            else_branch,
-        } => {
-            collect_expr_uses(condition, uses);
-            collect_block_uses(then_block, uses);
-            if let Some(branch) = else_branch {
-                collect_expr_uses(branch, uses);
-            }
-        }
-        HirExprKind::Match { scrutinee, arms } => {
-            collect_expr_uses(scrutinee, uses);
-            for arm in arms {
-                if let Some(guard) = &arm.guard {
-                    collect_expr_uses(guard, uses);
-                }
-                collect_expr_uses(&arm.body, uses);
-            }
-        }
-        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => collect_block_uses(block, uses),
-        HirExprKind::Closure { captures, .. } => {
-            for capture in captures {
-                collect_expr_uses(&capture.source, uses);
-            }
-        }
-        HirExprKind::Range { start, end, .. } => {
-            if let Some(start) = start {
-                collect_expr_uses(start, uses);
-            }
-            if let Some(end) = end {
-                collect_expr_uses(end, uses);
-            }
-        }
-        _ => {}
+        visiting.remove(id);
+        RefSummary { params }
     }
 }
 
-fn collect_place_uses(place: &HirPlace, uses: &mut HashMap<LocalId, usize>) {
-    match place {
-        HirPlace::Local(slot) => {
-            let entry = uses.entry(*slot).or_insert(0);
-            *entry = (*entry).max(0);
+struct SummaryTracer<'a> {
+    program: &'a HirProgram,
+    summaries: &'a RefSummaries,
+    visiting: &'a mut BTreeSet<FunctionId>,
+    params: HashMap<LocalId, usize>,
+    env: HashMap<LocalId, BTreeSet<usize>>,
+    returned: BTreeSet<usize>,
+}
+
+impl SummaryTracer<'_> {
+    fn origins(&mut self, expr: &HirExpr) -> BTreeSet<usize> {
+        match &expr.kind {
+            HirExprKind::Local(slot) => {
+                if let Some(index) = self.params.get(slot) {
+                    BTreeSet::from([*index])
+                } else {
+                    self.env.get(slot).cloned().unwrap_or_default()
+                }
+            }
+            HirExprKind::Borrow { expr, .. } => match &expr.kind {
+                HirExprKind::Deref(inner) => self.origins(inner),
+                HirExprKind::Local(slot) => {
+                    if let Some(index) = self.params.get(slot) {
+                        BTreeSet::from([*index])
+                    } else {
+                        self.env.get(slot).cloned().unwrap_or_default()
+                    }
+                }
+                HirExprKind::Field { base, .. } => self.origins(base),
+                _ => BTreeSet::new(),
+            },
+            HirExprKind::Deref(inner)
+            | HirExprKind::Cast { expr: inner }
+            | HirExprKind::Await(inner)
+            | HirExprKind::Old(inner) => self.origins(inner),
+            HirExprKind::Field { base, .. } => self.origins(base),
+            HirExprKind::Call { target, args } => {
+                let mut result = BTreeSet::new();
+                for arg in args {
+                    result.extend(self.origins(arg));
+                }
+                if let CallTarget::Function { id, .. } = target {
+                    let summary = self.summaries.summary(self.program, id, self.visiting);
+                    if !summary.params.is_empty() {
+                        let mut mapped = BTreeSet::new();
+                        for index in summary.params {
+                            if let Some(arg) = args.get(index) {
+                                mapped.extend(self.origins(arg));
+                            }
+                        }
+                        return mapped;
+                    }
+                }
+                result
+            }
+            HirExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                let saved = self.env.clone();
+                let mut result = self.block(then_block);
+                self.env = saved.clone();
+                if let Some(branch) = else_branch {
+                    result.extend(self.origins(branch));
+                }
+                self.env = saved;
+                result
+            }
+            HirExprKind::Block(block) | HirExprKind::Unsafe(block) => self.block(block),
+            HirExprKind::Match { arms, .. } => {
+                let saved = self.env.clone();
+                let mut result = BTreeSet::new();
+                for arm in arms {
+                    self.env = saved.clone();
+                    result.extend(self.origins(&arm.body));
+                }
+                self.env = saved;
+                result
+            }
+            HirExprKind::StructLit { fields, .. }
+            | HirExprKind::EnumCtor { fields, .. }
+            | HirExprKind::Array(fields) => {
+                let mut result = BTreeSet::new();
+                for field in fields {
+                    result.extend(self.origins(field));
+                }
+                result
+            }
+            _ => BTreeSet::new(),
         }
-        HirPlace::Field { base, .. } => collect_place_uses(base, uses),
-        HirPlace::Index { base, index } => {
-            collect_place_uses(base, uses);
-            collect_expr_uses(index, uses);
+    }
+
+    fn block(&mut self, block: &HirBlock) -> BTreeSet<usize> {
+        for statement in &block.statements {
+            match &statement.kind {
+                HirStmtKind::Let { slot, init, .. } => {
+                    let origins = init
+                        .as_ref()
+                        .map(|init| self.origins(init))
+                        .unwrap_or_default();
+                    self.env.insert(*slot, origins);
+                }
+                HirStmtKind::Expr(expr) => {
+                    if let HirExprKind::Assign { target, value, .. } = &expr.kind {
+                        if let HirPlace::Local(slot) = target {
+                            let origins = self.origins(value);
+                            self.env.insert(*slot, origins);
+                        }
+                    }
+                    self.origins(expr);
+                }
+                HirStmtKind::Return(value) => {
+                    if let Some(value) = value {
+                        let origins = self.origins(value);
+                        self.returned.extend(origins);
+                    }
+                }
+                HirStmtKind::While { condition, body } => {
+                    self.origins(condition);
+                    self.block(body);
+                }
+                HirStmtKind::For { iter, body, .. } => {
+                    self.origins(iter);
+                    self.block(body);
+                }
+                HirStmtKind::Loop { body } => {
+                    self.block(body);
+                }
+                _ => {}
+            }
         }
-        HirPlace::Deref(expr) => collect_expr_uses(expr, uses),
+        block
+            .tail
+            .as_ref()
+            .map(|tail| self.origins(tail))
+            .unwrap_or_default()
     }
 }

@@ -74,9 +74,12 @@ input/output boundary and can be cached independently.
    lowered to a heap frame and a `poll(task) -> i32` CFG. `await` saves the
    resume state and returns pending when the child is not ready; `block_on`
    drives the waiting chain. The public ABI still exposes only `ptr`.
-3. **Conservative borrow checker.** Last-use based loan expiry catches common
-   NLL cases without a full region solver. It rejects some complex escaping
-   patterns rather than accepting unsound ones.
+3. **CFG-based NLL region solver.** Borrows create loans with places and
+   parent reborrow links. A loan region is the intersection of points reachable
+   from its creation and points that can reach one of its uses, so borrows end
+   at their last use on each control-flow path. Disjoint field/index places and
+   function-reference summaries are supported; whole-program lifetime bounds
+   across external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor
    trees are implemented over HTTP/HTTPS with bearer auth and ordered mirrors.

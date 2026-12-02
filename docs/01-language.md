@@ -185,16 +185,18 @@ match status {
 - Primitive values, pointers, references, function values and arrays of copy
   values are `Copy`.
 - Structs, enums, `string` and slices are move-only.
-- Borrows are checked with a last-use/loan model: a loan held by a reference
-  local ends after that local's last use.
+- Borrows use non-lexical lifetimes: a loan's region is derived from the CFG
+  and expires at the last use on each path. Mutable borrows can be reborrowed
+  (`&mut *r`), and disjoint field/index places can be borrowed independently.
 - Rules enforced:
   - use after move;
   - move while borrowed;
   - mutable and shared borrow conflicts;
   - assignment to immutable locals;
   - `&mut` of an immutable place;
-  - writing through `&`.
-  - returning a reference to a local;
+  - writing through `&`;
+  - using a parent reference while a reborrow is live;
+  - returning a reference to a local or letting a reference outlive its local storage;
   - moving out of a reference when the value is not Copy.
 - `unsafe { ... }` is required for raw pointer dereference and FFI calls.
 - `string`, closure environments, `Task` handles and struct/enum/array

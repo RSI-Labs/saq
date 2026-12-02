@@ -29,12 +29,16 @@ Why: explicit state machine lowering without compiler/LLVM-version-specific
 coroutine intrinsics, stable ABI, inspectable IR and deterministic cooperative
 scheduling/cancellation.
 
-### NLL-lite borrow checking
+### NLL region solver
 
-Loans expire after the last use of the carrying reference local. Branch joins
-merge moves and loans; closures by reference tie loans to the closure variable.
-This is conservative and predictable, and avoids unsound acceptance of obvious
-aliasing cases.
+The borrow checker builds a CFG and gives every loan a non-lexical region
+derived from the points that can reach one of its uses. Reborrows carry parent
+loans, so `&mut *r` can be used while the parent is reserved, but using the
+parent while the child is live is rejected. Places include field/index
+projections, allowing disjoint field borrows; dynamic indexes are treated
+conservatively. Reference values flow through locals, branches, loops and
+closures, and returned references are summarized back to argument loans at
+call sites.
 
 ### Hybrid generics
 
@@ -65,7 +69,7 @@ distribution, not the local resolution/download/vendor path.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - Trait specialization, trait-object upcasting and higher-order associated-type projections.
-- Full NLL region solver and Polonius-style reborrows.
+- Whole-program lifetime bounds and Polonius-style loan propagation across external crate boundaries.
 - LSP, formatter and doc generator (separate tooling).
 - Windows/MSVC ABI conformance.
 - Formal contract verification beyond constant folding/runtime checks.
