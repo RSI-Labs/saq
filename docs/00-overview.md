@@ -84,8 +84,10 @@ input/output boundary and can be cached independently.
    and `Trait<'a>` / `for<'a> Trait<'a>` paths preserve their binders and lifetime
    arguments in HIR/interface metadata; HR function types drive return-loan
    propagation and trait-bound lifetimes participate in method substitution.
+   `dyn Trait<'a>` stores lifetime arguments in `DynTrait`, keeps vtable slot
+   selection by trait id, and substitutes trait lifetimes in dynamic methods.
    Disjoint field/index places and function-reference summaries are supported;
-   lifetime-parameterized trait objects and whole-program propagation across
+   trait-object upcasting/specialization and whole-program propagation across
    external crates remain conservative.
 4. **Registry dependencies with a local trust policy.** Semver resolution,
    lockfile pinning, BLAKE3 checksums, optional Ed25519 signatures and vendor

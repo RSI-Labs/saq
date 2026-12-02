@@ -120,8 +120,8 @@ impl HirProgram {
 
     pub fn resolve_method(&self, self_ty: &Ty, name: &str) -> Option<(FunctionId, Subst, bool)> {
         if let Ty::Dyn(traits) = self_ty {
-            for trait_id in traits {
-                if let Some(tr) = self.traits.get(trait_id) {
+            for dynamic_trait in traits {
+                if let Some(tr) = self.traits.get(&dynamic_trait.trait_id) {
                     if let Some((index, method)) = tr
                         .methods
                         .iter()
@@ -152,7 +152,10 @@ impl HirProgram {
 
 fn known_traits(self_ty: &Ty, program: &HirProgram) -> Vec<String> {
     match self_ty {
-        Ty::Dyn(traits) => traits.clone(),
+        Ty::Dyn(traits) => traits
+            .iter()
+            .map(|dynamic_trait| dynamic_trait.trait_id.clone())
+            .collect(),
         _ => program
             .impls
             .iter()

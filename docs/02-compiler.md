@@ -131,7 +131,12 @@ lifetime arguments and validates arity/name rules (`S054`/`S055`). Trait-bound
 lifetime arguments are substituted through `Subst::lifetimes` when resolving
 method signatures, so `T: Borrow<'x>` and `T: for<'a> Borrow<'a>` expose methods
 with the correct lifetime relationships. Interface metadata records normal
-`trait_bounds`, higher-ranked bounds, and trait generic lifetime parameters. Repeat/arity mismatches are rejected
+`trait_bounds`, higher-ranked bounds, and trait generic lifetime parameters.
+`Ty::Dyn(Vec<DynTrait>)` stores each trait id with its lifetime arguments.
+Vtable layout/slot lookup still uses the trait-id sequence, while dynamic method
+calls substitute the corresponding `DynTrait::lifetimes` into trait method
+signatures before type/NLL checking. Casting `&T` to `dyn Trait<'a>` preserves
+the underlying loan, so dynamic method results participate in NLL. Repeat/arity mismatches are rejected
 during unification and at ABI metadata boundaries. The borrow checker uses the binder names to map a
 higher-ranked call's returned reference to the correct argument loan, rather than
 conservatively retaining every argument loan. Type compatibility intentionally

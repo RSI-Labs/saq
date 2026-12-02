@@ -224,8 +224,13 @@ match status {
   fn call<T: for<'a> Borrow<'a>>(value: T) -> i64 { ... }
   ```
   Trait lifetime arguments participate in impl arity/name validation and method
-  signature substitution. Full lifetime-parameterized trait objects (`dyn
-  Trait<'a>`) still need deeper vtable lifetime modelling.
+  signature substitution. Trait objects preserve lifetime arguments:
+  ```saq
+  let object: dyn Borrow<'a> = cast<dyn Borrow<'a>>(value);
+  let reference = object.borrow();
+  ```
+  The vtable is selected by trait id while dynamic method signatures use the
+  trait-object lifetime arguments.
 - Rules enforced:
   - use after move;
   - move while borrowed;

@@ -4397,7 +4397,11 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 if let Ty::Array(..) = source_inner.as_ref() {
                     return Err("cannot cast an array reference to a trait object".into());
                 }
-                let vtable = self.backend.ensure_vtable(traits, source_inner)?;
+                let trait_ids = traits
+                    .iter()
+                    .map(|dynamic_trait| dynamic_trait.trait_id.clone())
+                    .collect::<Vec<_>>();
+                let vtable = self.backend.ensure_vtable(&trait_ids, source_inner)?;
                 let first = self.temp();
                 let second = self.temp();
                 self.emit(&format!(
@@ -4840,11 +4844,15 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     "{vtable} = extractvalue {{ ptr, ptr }} {}, 1",
                     receiver_value.repr
                 ));
-                let offset = vtable_offset(self.backend.program, &traits, trait_id, *method)?;
+                let trait_ids = traits
+                    .iter()
+                    .map(|dynamic_trait| dynamic_trait.trait_id.clone())
+                    .collect::<Vec<_>>();
+                let offset = vtable_offset(self.backend.program, &trait_ids, trait_id, *method)?;
                 let slot = self.temp();
                 self.emit(&format!(
                     "{slot} = getelementptr inbounds [{} x ptr], ptr {vtable}, i64 0, i64 {offset}",
-                    vtable_size(self.backend.program, &traits)?
+                    vtable_size(self.backend.program, &trait_ids)?
                 ));
                 let function = self.temp();
                 self.emit(&format!("{function} = load ptr, ptr {slot}"));

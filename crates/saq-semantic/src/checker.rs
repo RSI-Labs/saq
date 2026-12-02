@@ -3449,7 +3449,21 @@ impl<'a> FunctionChecker<'a> {
         let mut subst = Subst::default();
         subst.types.insert("Self".into(), self_ty.clone());
         if let Ty::Dyn(traits) = &first_ty {
-            if traits.iter().any(|id| id == trait_id) {
+            if let Some(dynamic_trait) = traits
+                .iter()
+                .find(|dynamic_trait| dynamic_trait.trait_id == trait_id)
+            {
+                for (generic, lifetime) in trait_def
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                    .zip(&dynamic_trait.lifetimes)
+                {
+                    subst.lifetimes.insert(
+                        generic.name.clone(),
+                        lifetime.name().map(str::to_string).unwrap_or_default(),
+                    );
+                }
                 return self.finish_trait_method_call(
                     &trait_def,
                     method_index,
@@ -3594,7 +3608,8 @@ impl<'a> FunctionChecker<'a> {
     ) -> HirExpr {
         let receiver_ty = self.resolve_ty(&receiver.ty);
         if let Ty::Dyn(traits) = &receiver_ty {
-            for trait_id in traits {
+            for dynamic_trait in traits {
+                let trait_id = &dynamic_trait.trait_id;
                 let Some(trait_def) = self.ctx.hir.traits.get(trait_id).cloned() else {
                     continue;
                 };
@@ -3606,6 +3621,17 @@ impl<'a> FunctionChecker<'a> {
                 {
                     let mut subst = Subst::default();
                     subst.types.insert("Self".into(), receiver_ty.clone());
+                    for (generic, lifetime) in trait_def
+                        .generics
+                        .iter()
+                        .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                        .zip(&dynamic_trait.lifetimes)
+                    {
+                        subst.lifetimes.insert(
+                            generic.name.clone(),
+                            lifetime.name().map(str::to_string).unwrap_or_default(),
+                        );
+                    }
                     return self.finish_trait_method_call(
                         &trait_def,
                         method_index,
@@ -4508,10 +4534,10 @@ impl<'a> FunctionChecker<'a> {
                 }
             }
             Ty::Dyn(traits) => {
-                if !traits
-                    .iter()
-                    .any(|id| id == trait_id || trait_extends(&self.ctx.hir, id, trait_id))
-                {
+                if !traits.iter().any(|dynamic_trait| {
+                    dynamic_trait.trait_id == trait_id
+                        || trait_extends(&self.ctx.hir, &dynamic_trait.trait_id, trait_id)
+                }) {
                     self.error(
                         "T109",
                         format!("`dyn {ty}` does not implement `{trait_id}`"),

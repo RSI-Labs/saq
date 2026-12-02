@@ -23,6 +23,14 @@ export fn borrow_value<T: for<'a> Borrow<'a>>(value: T) -> i64 effect pure {
 export fn get_bound<'x, T: Borrow<'x>>(value: &'x T) -> &'x i64 effect pure {
     return value.borrow();
 }
+export fn read_dyn<'a>(value: &'a Sample) -> &'a i64 effect pure {
+    let object: dyn Borrow<'a> = cast<dyn Borrow<'a>>(value);
+    return object.borrow();
+}
+export fn dyn_value<'a>(object: dyn Borrow<'a>) -> i64 effect pure {
+    let reference = object.borrow();
+    return *reference;
+}
 export fn identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return value;
 }
@@ -143,6 +151,17 @@ fn main() -> i64 { return 0; }
         })
         .expect("Borrow impl");
     assert_eq!(borrow_impl.trait_lifetimes[0].name(), Some("a"));
+    let dyn_value = program
+        .functions
+        .values()
+        .find(|function| function.name == "dyn_value")
+        .expect("dyn_value function");
+    match &dyn_value.params[0].ty {
+        Ty::Dyn(traits) => {
+            assert_eq!(traits[0].lifetimes[0].name(), Some("a"));
+        }
+        other => panic!("expected dyn trait object, got {other:?}"),
+    }
 
     let field_get = program
         .functions
@@ -262,6 +281,13 @@ fn main() -> i64 { return 0; }
             "Borrow<'x>".to_string()
         )]
     );
+    let dyn_value_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "dyn_value")
+        .expect("dyn_value interface");
+    assert!(dyn_value_interface.params[0].starts_with("dyn "));
+    assert!(dyn_value_interface.params[0].contains("Borrow<'a>"));
     let holder_interface = interface
         .structs
         .iter()

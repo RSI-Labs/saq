@@ -120,6 +120,29 @@ impl fmt::Display for Lifetime {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DynTrait {
+    pub trait_id: String,
+    pub lifetimes: Vec<Lifetime>,
+}
+
+impl DynTrait {
+    pub fn display(&self) -> String {
+        let mut text = self.trait_id.clone();
+        let lifetimes = self
+            .lifetimes
+            .iter()
+            .filter_map(|lifetime| lifetime.name().map(|name| format!("'{name}")))
+            .collect::<Vec<_>>();
+        if !lifetimes.is_empty() {
+            text.push('<');
+            text.push_str(&lifetimes.join(", "));
+            text.push('>');
+        }
+        text
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ty {
     Bool,
     I8,
@@ -155,7 +178,7 @@ pub enum Ty {
         params: Vec<Ty>,
         ret: Box<Ty>,
     },
-    Dyn(Vec<String>),
+    Dyn(Vec<DynTrait>),
     Task(Box<Ty>),
     Range(Box<Ty>),
     /// A generic type parameter inside a template (`T`).
@@ -469,7 +492,15 @@ impl fmt::Display for Ty {
                 }
                 write!(f, ") -> {ret}")
             }
-            Self::Dyn(traits) => write!(f, "dyn {}", traits.join(" + ")),
+            Self::Dyn(traits) => write!(
+                f,
+                "dyn {}",
+                traits
+                    .iter()
+                    .map(DynTrait::display)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            ),
             Self::Task(inner) => write!(f, "Task<{inner}>"),
             Self::Range(inner) => write!(f, "Range<{inner}>"),
             Self::Param(name) => f.write_str(name),

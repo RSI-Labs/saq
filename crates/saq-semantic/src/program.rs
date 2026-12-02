@@ -1350,10 +1350,18 @@ impl ProgramContext {
                 })
             }
             TypeKind::Dyn(traits) => {
-                let mut ids = Vec::new();
+                let mut resolved = Vec::new();
                 for trait_path in traits {
                     match self.resolve_trait_id(module, trait_path)? {
-                        Some(id) => ids.push(id),
+                        Some(id) => {
+                            let lifetimes = self.resolve_bound_lifetimes(
+                                &id,
+                                &trait_path.lifetimes,
+                                generics,
+                                trait_path.span,
+                            );
+                            resolved.push((id, lifetimes));
+                        }
                         None => {
                             return Err(Diagnostic::error(
                                 "S022",
@@ -1364,11 +1372,37 @@ impl ProgramContext {
                     }
                 }
                 let mut flattened = Vec::new();
-                for id in ids {
+                for (id, lifetimes) in resolved {
                     for closure_id in trait_closure(&self.hir, &id) {
-                        if !flattened.contains(&closure_id) {
-                            flattened.push(closure_id);
+                        if flattened
+                            .iter()
+                            .any(|existing: &crate::ty::DynTrait| existing.trait_id == closure_id)
+                        {
+                            continue;
                         }
+                        let closure_count = self
+                            .hir
+                            .traits
+                            .get(&closure_id)
+                            .map(|trait_def| {
+                                trait_def
+                                    .generics
+                                    .iter()
+                                    .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        let closure_lifetimes = if closure_id == id
+                            || closure_count == lifetimes.len()
+                        {
+                            lifetimes.clone()
+                        } else {
+                            self.resolve_bound_lifetimes(&closure_id, &[], generics, Span::empty(0))
+                        };
+                        flattened.push(crate::ty::DynTrait {
+                            trait_id: closure_id,
+                            lifetimes: closure_lifetimes,
+                        });
                     }
                 }
                 Ok(Ty::Dyn(flattened))

@@ -1,0 +1,31 @@
+// expect: 42
+// expect: 42
+module test.dyn_lifetime;
+
+trait Borrow<'a> {
+    fn borrow(self: &'a Self) -> &'a i64;
+}
+
+struct Sample { value: i64; }
+
+impl<'a> Borrow<'a> for Sample {
+    fn borrow(self: &'a Sample) -> &'a i64 effect pure {
+        return &self.value;
+    }
+}
+
+fn borrow_dyn<'a>(value: &'a Sample) -> &'a i64 effect pure {
+    let object: dyn Borrow<'a> = cast<dyn Borrow<'a>>(value);
+    return object.borrow();
+}
+
+fn main() -> i64 {
+    let sample = Sample { value: 42 };
+    let reference = borrow_dyn(&sample);
+    print(*reference);
+    print("\n");
+    let moved = sample;
+    print(moved.value);
+    print("\n");
+    return 0;
+}
