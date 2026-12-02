@@ -415,6 +415,12 @@ export fn wrap<'a>(value: &'a i64) -> Borrowed<'a> effect pure {
 export fn outlives<'a, 'b: 'a>(value: &'b i64) -> &'a i64 effect pure {
     return value;
 }
+export fn identity_hr<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+export fn apply_hr(callback: for<'a> fn(&'a i64) -> &'a i64, value: &i64) -> &i64 effect pure {
+    return callback(value);
+}
 export fn identity_contract<T>(value: T) -> T effect pure
     contract {
         ensures true;
@@ -453,6 +459,8 @@ export fn main() -> i64 {
     print("\n");
     print(*lib.generic.outlives(&lifetime_value));
     print("\n");
+    print(*lib.generic.apply_hr(lib.generic.identity_hr, &lifetime_value));
+    print("\n");
     return 0;
 }
 "#,
@@ -463,7 +471,7 @@ export fn main() -> i64 {
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(
         run(&executable),
-        "42\nopaque\n9\nfallback\n10\n22\n22\n22\n"
+        "42\nopaque\n9\nfallback\n10\n22\n22\n22\n22\n"
     );
 
     let lib_ir = std::fs::read_to_string(
@@ -567,6 +575,13 @@ export fn main() -> i64 {
         .find(|function| function["name"] == "wrap")
         .expect("struct lifetime interface");
     assert_eq!(wrap["ret"], "Borrowed<'a>");
+    let apply_hr = interface_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "apply_hr")
+        .expect("higher-ranked function interface");
+    assert_eq!(apply_hr["params"][0], "for<'a> fn(&'a i64) -> &'a i64");
     let borrowed = interface_json["structs"]
         .as_array()
         .unwrap()

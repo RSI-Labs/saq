@@ -745,7 +745,7 @@ impl<'a> BorrowChecker<'a> {
                 if !self.params.contains(&root) {
                     self.error(
                         "B009",
-                        "cannot return a reference to a local value",
+                        format!("cannot return a reference to local `{root}`"),
                         expr.span,
                     );
                 } else {
@@ -779,7 +779,7 @@ impl<'a> BorrowChecker<'a> {
                 if !self.params.contains(&root) {
                     self.error(
                         "B009",
-                        "cannot return a reference to a local value",
+                        format!("cannot return a reference to local `{root}`"),
                         expr.span,
                     );
                     return;
@@ -859,7 +859,11 @@ impl<'a> BorrowChecker<'a> {
                     let places = self.places_for_refs(&refs, inner);
                     self.record_access(places, mode.access(), refs.clone(), expr.span);
                 }
-                refs
+                if ty_may_carry_loans(&expr.ty) {
+                    refs
+                } else {
+                    RefSet::new()
+                }
             }
             HirExprKind::Borrow {
                 mutable,
@@ -1271,7 +1275,10 @@ impl<'a> BorrowChecker<'a> {
                 argument_refs.into_iter().flatten().collect()
             }
             CallTarget::Dynamic { .. } => argument_refs.into_iter().flatten().collect(),
-            CallTarget::ClosureValue(_) | CallTarget::FnValue(_) => {
+            CallTarget::ClosureValue(callee) | CallTarget::FnValue(callee) => {
+                if let Some(result) = hrtb_result_refs(&callee.ty, &argument_refs) {
+                    return result;
+                }
                 let mut result = callee_refs;
                 for refs in argument_refs {
                     result.extend(refs);
@@ -1740,7 +1747,7 @@ fn ty_satisfies_lifetime(
                     .iter()
                     .any(|argument| ty_satisfies_lifetime(argument, required, relations))
         }
-        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
             params
                 .iter()
                 .any(|parameter| ty_satisfies_lifetime(parameter, required, relations))
@@ -1748,6 +1755,74 @@ fn ty_satisfies_lifetime(
         }
         _ => false,
     }
+}
+
+fn ty_contains_lifetime(ty: &Ty, required: &str) -> bool {
+    match ty {
+        Ty::Ref {
+            lifetime, inner, ..
+        } => lifetime.name() == Some(required) || ty_contains_lifetime(inner, required),
+        Ty::Array(element, _)
+        | Ty::Slice(element)
+        | Ty::Ptr(element)
+        | Ty::Task(element)
+        | Ty::Range(element) => ty_contains_lifetime(element, required),
+        Ty::Struct(path) | Ty::Enum(path) => {
+            path.lifetimes
+                .iter()
+                .any(|lifetime| lifetime.name() == Some(required))
+                || path
+                    .args
+                    .iter()
+                    .any(|argument| ty_contains_lifetime(argument, required))
+        }
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            params
+                .iter()
+                .any(|parameter| ty_contains_lifetime(parameter, required))
+                || ty_contains_lifetime(ret, required)
+        }
+        _ => false,
+    }
+}
+
+fn hrtb_result_refs(ty: &Ty, argument_refs: &[RefSet]) -> Option<RefSet> {
+    let Ty::Fn {
+        binders,
+        params,
+        ret,
+    } = ty
+    else {
+        return None;
+    };
+    if binders.is_empty() {
+        return None;
+    }
+    let binder_names = binders
+        .iter()
+        .filter_map(|binder| binder.name().map(str::to_string))
+        .collect::<BTreeSet<_>>();
+    let required = required_return_lifetimes(ret)
+        .into_iter()
+        .filter(|lifetime| binder_names.contains(lifetime))
+        .collect::<BTreeSet<_>>();
+    if required.is_empty() {
+        return Some(RefSet::new());
+    }
+    let mut result = RefSet::new();
+    let mut matched = false;
+    for (index, parameter) in params.iter().enumerate() {
+        if required
+            .iter()
+            .any(|lifetime| ty_contains_lifetime(parameter, lifetime))
+        {
+            if let Some(refs) = argument_refs.get(index) {
+                result.extend(refs.iter().copied());
+                matched = true;
+            }
+        }
+    }
+    matched.then_some(result)
 }
 
 fn required_return_lifetimes(ty: &Ty) -> BTreeSet<String> {
@@ -1781,7 +1856,7 @@ fn collect_return_lifetimes(ty: &Ty, lifetimes: &mut BTreeSet<String>) {
                 collect_return_lifetimes(argument, lifetimes);
             }
         }
-        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
             for parameter in params {
                 collect_return_lifetimes(parameter, lifetimes);
             }
@@ -1804,7 +1879,9 @@ fn ty_may_carry_loans(ty: &Ty) -> bool {
         Ty::Struct(path) | Ty::Enum(path) => {
             !path.lifetimes.is_empty() || path.args.iter().any(ty_may_carry_loans)
         }
-        Ty::Fn { params, ret } => params.iter().any(ty_may_carry_loans) || ty_may_carry_loans(ret),
+        Ty::Fn { params, ret, .. } => {
+            params.iter().any(ty_may_carry_loans) || ty_may_carry_loans(ret)
+        }
         _ => false,
     }
 }
@@ -1932,6 +2009,44 @@ impl SummaryTracer<'_> {
             | HirExprKind::Old(inner) => self.origins(inner),
             HirExprKind::Field { base, .. } => self.origins(base),
             HirExprKind::Call { target, args } => {
+                if let CallTarget::FnValue(callee) | CallTarget::ClosureValue(callee) = target {
+                    if let Ty::Fn {
+                        binders,
+                        params,
+                        ret,
+                    } = &callee.ty
+                    {
+                        if !binders.is_empty() {
+                            let binder_names = binders
+                                .iter()
+                                .filter_map(|binder| binder.name().map(str::to_string))
+                                .collect::<BTreeSet<_>>();
+                            let required = required_return_lifetimes(ret)
+                                .into_iter()
+                                .filter(|lifetime| binder_names.contains(lifetime))
+                                .collect::<BTreeSet<_>>();
+                            if required.is_empty() {
+                                return BTreeSet::new();
+                            }
+                            let mut mapped = BTreeSet::new();
+                            let mut matched = false;
+                            for (index, parameter) in params.iter().enumerate() {
+                                if required
+                                    .iter()
+                                    .any(|lifetime| ty_contains_lifetime(parameter, lifetime))
+                                {
+                                    if let Some(arg) = args.get(index) {
+                                        mapped.extend(self.origins(arg));
+                                        matched = true;
+                                    }
+                                }
+                            }
+                            if matched {
+                                return mapped;
+                            }
+                        }
+                    }
+                }
                 let mut result = BTreeSet::new();
                 for arg in args {
                     result.extend(self.origins(arg));

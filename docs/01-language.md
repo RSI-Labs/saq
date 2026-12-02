@@ -204,7 +204,20 @@ match status {
   Lifetime arguments on named types are preserved (`Borrowed<'a>`), substitute
   into struct field types, and a bounded parameter lifetime may satisfy a
   shorter return lifetime. Type-parameter bounds such as `T: 'a` are checked
-  at generic function calls and named-type instantiations. HRTB is not yet
+  at generic function calls and named-type instantiations.
+- Higher-ranked function types bind lifetimes locally:
+  ```saq
+  fn apply(callback: for<'a> fn(&'a i64) -> &'a i64, value: &i64) -> &i64 {
+      return callback(value);
+  }
+  ```
+  Function items with lifetime parameters are usable as higher-ranked function
+  values. Generic parameters may also carry a higher-ranked trait-bound binder:
+  ```saq
+  fn call<T: for<'a> Borrow>(value: T) -> i64 { ... }
+  ```
+  The binder is preserved in HIR/ABI and the underlying trait bound is checked.
+  Traits with lifetime arguments in the bound (`for<'a> Trait<'a>`) are not yet
   implemented.
 - Rules enforced:
   - use after move;

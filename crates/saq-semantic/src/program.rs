@@ -460,6 +460,7 @@ impl ProgramContext {
                 name: "Self".into(),
                 kind: GenericKind::Type,
                 bounds: Vec::new(),
+                higher_ranked_bounds: Vec::new(),
                 lifetime_bounds: Vec::new(),
                 span: decl.span,
             });
@@ -1178,10 +1179,28 @@ impl ProgramContext {
                     Err(diagnostic) => self.diagnostics.push(diagnostic),
                 }
             }
+            let mut higher_ranked_bounds = Vec::new();
+            for bound in &param.higher_ranked_bounds {
+                match self.resolve_trait_id(module, &bound.path) {
+                    Ok(Some(id)) => {
+                        if !bounds.contains(&id) {
+                            bounds.push(id.clone());
+                        }
+                        higher_ranked_bounds.push((bound.binders.clone(), id));
+                    }
+                    Ok(None) => self.error(
+                        "S019",
+                        format!("trait bound `{}` was not found", bound.path.display()),
+                        bound.span,
+                    ),
+                    Err(diagnostic) => self.diagnostics.push(diagnostic),
+                }
+            }
             result.push(GenericInfo {
                 name: param.name.clone(),
                 kind,
                 bounds,
+                higher_ranked_bounds,
                 lifetime_bounds: param.lifetime_bounds.clone(),
                 span: param.span,
             });
@@ -1264,13 +1283,31 @@ impl ProgramContext {
                 self_ty,
                 depth + 1,
             )?))),
-            TypeKind::Fn { params, ret } => {
+            TypeKind::Fn {
+                binders,
+                params,
+                ret,
+            } => {
+                for (index, binder) in binders.iter().enumerate() {
+                    if binders[..index].contains(binder) {
+                        return Err(Diagnostic::error(
+                            "S053",
+                            format!("duplicate higher-ranked lifetime `'{binder}`"),
+                        )
+                        .at(ty.span));
+                    }
+                }
+                let mut inner_generics = generics.to_vec();
+                inner_generics.extend(binders.iter().cloned());
                 let params = params
                     .iter()
-                    .map(|param| self.resolve_type(module, param, generics, self_ty, depth + 1))
+                    .map(|param| {
+                        self.resolve_type(module, param, &inner_generics, self_ty, depth + 1)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
-                let ret = self.resolve_type(module, ret, generics, self_ty, depth + 1)?;
+                let ret = self.resolve_type(module, ret, &inner_generics, self_ty, depth + 1)?;
                 Ok(Ty::Fn {
+                    binders: binders.iter().map(crate::ty::Lifetime::named).collect(),
                     params,
                     ret: Box::new(ret),
                 })

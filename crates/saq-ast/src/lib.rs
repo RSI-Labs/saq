@@ -289,8 +289,17 @@ pub struct GenericParam {
     pub name: String,
     pub kind: GenericParamKind,
     pub bounds: Vec<Path>,
+    /// Bounds introduced with `for<'a> Trait`.
+    pub higher_ranked_bounds: Vec<HigherRankedBound>,
     /// Lifetime bounds such as `'a: 'b` (names stored without the apostrophe).
     pub lifetime_bounds: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HigherRankedBound {
+    pub binders: Vec<String>,
+    pub path: Path,
     pub span: Span,
 }
 
@@ -780,6 +789,7 @@ pub enum TypeKind {
     },
     Ptr(Box<Type>),
     Fn {
+        binders: Vec<String>,
         params: Vec<Type>,
         ret: Box<Type>,
     },
@@ -847,7 +857,21 @@ impl fmt::Display for Type {
                 write!(f, "{inner}")
             }
             TypeKind::Ptr(inner) => write!(f, "*{inner}"),
-            TypeKind::Fn { params, ret } => {
+            TypeKind::Fn {
+                binders,
+                params,
+                ret,
+            } => {
+                if !binders.is_empty() {
+                    write!(f, "for<")?;
+                    for (index, binder) in binders.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "'{binder}")?;
+                    }
+                    write!(f, "> ")?;
+                }
                 write!(f, "fn(")?;
                 for (i, param) in params.iter().enumerate() {
                     if i > 0 {

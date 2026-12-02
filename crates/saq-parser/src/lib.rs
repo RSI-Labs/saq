@@ -1034,6 +1034,7 @@ impl Parser {
                     name,
                     kind: GenericParamKind::Lifetime,
                     bounds: Vec::new(),
+                    higher_ranked_bounds: Vec::new(),
                     lifetime_bounds,
                     span: self.span_since(start),
                 });
@@ -1045,16 +1046,28 @@ impl Parser {
                     name,
                     kind: GenericParamKind::Const(ty),
                     bounds: Vec::new(),
+                    higher_ranked_bounds: Vec::new(),
                     lifetime_bounds: Vec::new(),
                     span: self.span_since(start),
                 });
             } else {
                 let (name, _) = self.parse_ident("generic parameter name")?;
                 let mut bounds = Vec::new();
+                let mut higher_ranked_bounds = Vec::new();
                 let mut lifetime_bounds = Vec::new();
                 if self.eat(&TokenKind::Colon) {
                     loop {
-                        if matches!(self.peek().kind, TokenKind::Lifetime(_)) {
+                        if self.at(&TokenKind::For) {
+                            let bound_start = self.pos;
+                            self.bump();
+                            let binders = self.parse_for_binders()?;
+                            let path = self.parse_path()?;
+                            higher_ranked_bounds.push(HigherRankedBound {
+                                binders,
+                                path,
+                                span: self.span_since(bound_start),
+                            });
+                        } else if matches!(self.peek().kind, TokenKind::Lifetime(_)) {
                             lifetime_bounds.push(self.parse_lifetime_name("lifetime bound")?);
                         } else {
                             bounds.push(self.parse_path()?);
@@ -1068,6 +1081,7 @@ impl Parser {
                     name,
                     kind: GenericParamKind::Type,
                     bounds,
+                    higher_ranked_bounds,
                     lifetime_bounds,
                     span: self.span_since(start),
                 });
@@ -1404,8 +1418,58 @@ impl Parser {
     // ---------------------------------------------------------------------
     // types
 
+    fn parse_for_binders(&mut self) -> PResult<Vec<String>> {
+        self.expect(&TokenKind::Lt, "`<` after `for`")?;
+        let mut binders = Vec::new();
+        while !self.at_gt() && !self.at(&TokenKind::Eof) {
+            binders.push(self.parse_lifetime_name("higher-ranked lifetime")?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_gt("`>` after higher-ranked lifetimes")?;
+        Ok(binders)
+    }
+
+    fn parse_fn_type(&mut self, binders: Vec<String>, start: usize) -> PResult<Type> {
+        self.bump();
+        self.expect(&TokenKind::LParen, "`(` in function type")?;
+        let mut params = Vec::new();
+        while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+            params.push(self.parse_type()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)` in function type")?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            self.parse_type()?
+        } else {
+            Type::primitive(PrimitiveType::Void, self.span_since(start))
+        };
+        Ok(Type::new(
+            TypeKind::Fn {
+                binders,
+                params,
+                ret: Box::new(ret),
+            },
+            self.span_since(start),
+        ))
+    }
+
     fn parse_type(&mut self) -> PResult<Type> {
         let start = self.pos;
+        if self.at(&TokenKind::For) {
+            self.bump();
+            let binders = self.parse_for_binders()?;
+            if !self.at(&TokenKind::Fn) {
+                return self.error(
+                    "P025",
+                    "higher-ranked `for<'a>` is only supported on function types",
+                );
+            }
+            return self.parse_fn_type(binders, start);
+        }
         if self.eat(&TokenKind::Amp) {
             let lifetime = if let TokenKind::Lifetime(name) = self.peek().kind.clone() {
                 self.bump();
@@ -1460,28 +1524,7 @@ impl Parser {
             ));
         }
         if self.at(&TokenKind::Fn) {
-            self.bump();
-            self.expect(&TokenKind::LParen, "`(` in function type")?;
-            let mut params = Vec::new();
-            while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                params.push(self.parse_type()?);
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "`)` in function type")?;
-            let ret = if self.eat(&TokenKind::Arrow) {
-                self.parse_type()?
-            } else {
-                Type::primitive(PrimitiveType::Void, self.span_since(start))
-            };
-            return Ok(Type::new(
-                TypeKind::Fn {
-                    params,
-                    ret: Box::new(ret),
-                },
-                self.span_since(start),
-            ));
+            return self.parse_fn_type(Vec::new(), start);
         }
         if self.at(&TokenKind::Dyn) {
             self.bump();
@@ -2573,6 +2616,14 @@ mod tests {
             output.errors
         );
         output.module.expect("module")
+    }
+
+    #[test]
+    fn parses_higher_ranked_function_type() {
+        let module = parse_ok(
+            "module m; fn f(callback: for<'a> fn(&'a i64) -> &'a i64) -> i64 { return 0; }",
+        );
+        assert_eq!(module.items.len(), 1);
     }
 
     #[test]

@@ -1,0 +1,38 @@
+// expect: 42
+// expect: 7
+module test.hrtb;
+
+trait Borrow {
+    fn borrow(self: &Self) -> &i64;
+}
+
+struct Sample { value: i64; }
+
+impl Borrow for Sample {
+    fn borrow(self: &Sample) -> &i64 effect pure {
+        return &self.value;
+    }
+}
+
+fn borrow_value<T: for<'a> Borrow>(value: T) -> i64 effect pure {
+    let reference = value.borrow();
+    return *reference;
+}
+
+fn identity<'a>(value: &'a i64) -> &'a i64 effect pure {
+    return value;
+}
+
+fn apply(callback: for<'a> fn(&'a i64) -> &'a i64, value: &i64) -> &i64 effect pure {
+    return callback(value);
+}
+
+fn main() -> i64 {
+    let x: i64 = 42;
+    print(*apply(identity, &x));
+    print("\n");
+    let sample = Sample { value: 7 };
+    print(borrow_value(sample));
+    print("\n");
+    return 0;
+}

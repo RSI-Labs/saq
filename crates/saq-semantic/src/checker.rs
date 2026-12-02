@@ -1172,7 +1172,12 @@ impl<'a> FunctionChecker<'a> {
                 span,
             );
         }
-        if !function.generics.is_empty() && explicit.is_empty() {
+        if function
+            .generics
+            .iter()
+            .any(|generic| matches!(generic.kind, GenericKind::Type | GenericKind::Const(_)))
+            && explicit.is_empty()
+        {
             self.error(
                 "T028",
                 format!(
@@ -1206,7 +1211,23 @@ impl<'a> FunctionChecker<'a> {
         } else {
             ret
         };
+        let mut binders = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+            .map(|generic| Lifetime::named(&generic.name))
+            .collect::<Vec<_>>();
+        if binders.is_empty() {
+            if let Some(Ty::Fn {
+                binders: expected_binders,
+                ..
+            }) = expected.map(|ty| self.resolve_ty(ty))
+            {
+                binders = expected_binders;
+            }
+        }
         let ty = Ty::Fn {
+            binders,
             params,
             ret: Box::new(ret),
         };
@@ -2654,6 +2675,7 @@ impl<'a> FunctionChecker<'a> {
             if let Ty::Fn {
                 params: expected_params,
                 ret: _expected_ret,
+                ..
             }
             | Ty::Closure {
                 params: expected_params,
@@ -3001,7 +3023,7 @@ impl<'a> FunctionChecker<'a> {
     ) -> HirExpr {
         let callee_ty = self.resolve_ty(&callee.ty);
         let (params, ret, is_closure) = match callee_ty {
-            Ty::Fn { params, ret } => (params, *ret, false),
+            Ty::Fn { params, ret, .. } => (params, *ret, false),
             Ty::Closure { params, ret } => (params, *ret, true),
             Ty::Error => return HirExpr::new(HirExprKind::Unit, Ty::Error, span),
             other => {
@@ -4207,15 +4229,22 @@ impl<'a> FunctionChecker<'a> {
             ) if a_mut == b_mut => self.unify_template(a_inner, b_inner, consts, span),
             (
                 Ty::Fn {
+                    binders: a_binders,
                     params: a_params,
                     ret: a_ret,
                 },
                 Ty::Fn {
+                    binders: b_binders,
                     params: b_params,
                     ret: b_ret,
                 },
-            )
-            | (
+            ) if a_binders.len() == b_binders.len() && a_params.len() == b_params.len() => {
+                for (a, b) in a_params.iter().zip(b_params) {
+                    self.unify_template(a, b, consts, span);
+                }
+                self.unify_template(a_ret, b_ret, consts, span);
+            }
+            (
                 Ty::Closure {
                     params: a_params,
                     ret: a_ret,
@@ -4350,7 +4379,7 @@ impl<'a> FunctionChecker<'a> {
             Ty::Ref { inner, .. } => {
                 self.validate_type_lifetime_bounds_with(inner, span, relations)
             }
-            Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
                 for parameter in params {
                     self.validate_type_lifetime_bounds_with(parameter, span, relations);
                 }
@@ -5520,7 +5549,7 @@ fn type_lifetimes_outlive(
                 .iter()
                 .all(|argument| type_lifetimes_outlive(argument, required, relations))
         }
-        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
             params
                 .iter()
                 .all(|parameter| type_lifetimes_outlive(parameter, required, relations))

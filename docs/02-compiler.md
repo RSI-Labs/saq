@@ -122,8 +122,15 @@ argument lifetimes and check type-parameter bounds such as `T: 'a` (`B015`);
 named-type instantiations use the same relation against their declared generic
 lifetime arguments.
 Named-type lifetime arguments are substituted into struct field/enum payload
-types through `Subst::lifetimes`. Type compatibility intentionally ignores
-lifetime names because actual regions are inferred by the NLL pass. Branch joins merge moved/ref states; loops
+types through `Subst::lifetimes`. `Ty::Fn` carries `binders: Vec<Lifetime>` for
+`for<'a> fn(...)` types; function items with explicit lifetime generics derive
+matching binders. `GenericInfo::higher_ranked_bounds` preserves
+`for<'a> Trait` binders on generic parameters while also inserting the trait into
+the ordinary bound set for impl checking. Repeat/arity mismatches are rejected
+during unification and at ABI metadata boundaries. The borrow checker uses the binder names to map a
+higher-ranked call's returned reference to the correct argument loan, rather than
+conservatively retaining every argument loan. Type compatibility intentionally
+ignores lifetime names because actual regions are inferred by the NLL pass. Branch joins merge moved/ref states; loops
 merge the pre-state with the body state.
 
 Checked errors include use-after-move, move/borrow conflicts, reading while

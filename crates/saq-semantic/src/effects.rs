@@ -263,8 +263,15 @@ fn candidate_effects(program: &HirProgram, ty: &Ty, closures: bool) -> Vec<(Stri
         if function.is_closure != closures {
             continue;
         }
+        let binders = function
+            .generics
+            .iter()
+            .filter(|generic| matches!(generic.kind, GenericKind::Lifetime))
+            .map(|generic| crate::ty::Lifetime::named(&generic.name))
+            .collect::<Vec<_>>();
         let signature = if function.is_async {
             Ty::Fn {
+                binders: binders.clone(),
                 params: function
                     .params
                     .iter()
@@ -283,6 +290,7 @@ fn candidate_effects(program: &HirProgram, ty: &Ty, closures: bool) -> Vec<(Stri
             }
         } else {
             Ty::Fn {
+                binders,
                 params: function
                     .params
                     .iter()

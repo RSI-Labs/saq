@@ -7,6 +7,8 @@
 // expect: 41
 // expect: 41
 // expect: 43
+// expect: 40
+// expect: 2
 module test.lifetimes;
 
 fn identity<'a>(value: &'a i64) -> &'a i64 effect pure {
@@ -51,6 +53,18 @@ fn nested_bound<'a, 'b: 'a>(x: &'a i64, y: &'b i64) -> i64 effect pure {
     return **kept + *x;
 }
 
+fn second_ref<'a, 'b>(first: &'a i64, second: &'b i64) -> &'b i64 effect pure {
+    return second;
+}
+
+fn take_second(
+    callback: for<'a, 'b> fn(&'a i64, &'b i64) -> &'b i64,
+    first: &i64,
+    second: &i64,
+) -> &i64 effect pure {
+    return callback(first, second);
+}
+
 fn elided(value: &i64) -> &i64 effect pure {
     return value;
 }
@@ -87,6 +101,15 @@ fn main() -> i64 {
     print("\n");
     let other: i64 = 2;
     print(nested_bound(&x, &other));
+    print("\n");
+
+    let mut first: i64 = 1;
+    let second: i64 = 40;
+    let selected = take_second(second_ref, &first, &second);
+    first = 2;
+    print(*selected);
+    print("\n");
+    print(first);
     print("\n");
     return 0;
 }

@@ -226,10 +226,12 @@ fn match_type_into(pattern: &Ty, concrete: &Ty, subst: &mut Subst) -> bool {
             Ty::Fn {
                 params: a_params,
                 ret: a_ret,
+                ..
             },
             Ty::Fn {
                 params: b_params,
                 ret: b_ret,
+                ..
             },
         )
         | (
@@ -265,6 +267,8 @@ pub struct GenericInfo {
     pub name: String,
     pub kind: GenericKind,
     pub bounds: Vec<TraitId>,
+    /// Bounds introduced with `for<'a> Trait`.
+    pub higher_ranked_bounds: Vec<(Vec<String>, TraitId)>,
     /// Outlives bounds such as `'a: 'b` on a lifetime parameter.
     pub lifetime_bounds: Vec<String>,
     pub span: Span,
@@ -1008,7 +1012,7 @@ fn ty_has_associated_projection(ty: &Ty) -> bool {
         | Ty::Ptr(element)
         | Ty::Task(element)
         | Ty::Range(element) => ty_has_associated_projection(element),
-        Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
             params.iter().any(ty_has_associated_projection) || ty_has_associated_projection(ret)
         }
         _ => false,

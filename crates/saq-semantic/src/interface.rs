@@ -35,6 +35,8 @@ pub struct InterfaceFunction {
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_bounds: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
     pub contract: bool,
 }
 
@@ -45,6 +47,8 @@ pub struct InterfaceStruct {
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_bounds: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
     pub invariants: usize,
 }
 
@@ -55,6 +59,8 @@ pub struct InterfaceEnum {
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_bounds: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -71,6 +77,32 @@ pub struct InterfaceTrait {
 pub struct InterfaceConst {
     pub name: String,
     pub ty: String,
+}
+
+fn higher_ranked_bounds(
+    program: &HirProgram,
+    generics: &[GenericInfo],
+) -> Vec<(String, Vec<String>, String)> {
+    generics
+        .iter()
+        .flat_map(|generic| {
+            generic
+                .higher_ranked_bounds
+                .iter()
+                .map(|(binders, trait_id)| {
+                    let trait_name = program
+                        .traits
+                        .get(trait_id)
+                        .map(|definition| definition.name.clone())
+                        .unwrap_or_else(|| trait_id.clone());
+                    (
+                        generic.name.clone(),
+                        binders.iter().map(|binder| format!("'{binder}")).collect(),
+                        trait_name,
+                    )
+                })
+        })
+        .collect()
 }
 
 fn lifetime_bounds(generics: &[GenericInfo]) -> Vec<(String, String)> {
@@ -159,6 +191,7 @@ impl ModuleInterface {
                     })
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&function.generics),
+                higher_ranked_bounds: higher_ranked_bounds(program, &function.generics),
                 contract: !function.contract.is_empty(),
             });
         }
@@ -185,6 +218,7 @@ impl ModuleInterface {
                     })
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&structure.generics),
+                higher_ranked_bounds: higher_ranked_bounds(program, &structure.generics),
                 invariants: structure.invariants.len(),
             });
         }
@@ -220,6 +254,7 @@ impl ModuleInterface {
                     })
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&enumeration.generics),
+                higher_ranked_bounds: higher_ranked_bounds(program, &enumeration.generics),
             });
         }
         enums.sort_by(|a, b| a.name.cmp(&b.name));

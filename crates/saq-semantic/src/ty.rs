@@ -147,6 +147,7 @@ pub enum Ty {
     },
     Ptr(Box<Ty>),
     Fn {
+        binders: Vec<Lifetime>,
         params: Vec<Ty>,
         ret: Box<Ty>,
     },
@@ -268,7 +269,7 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_infer(),
             Self::Ref { inner, .. } => inner.contains_infer(),
-            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+            Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 params.iter().any(Self::contains_infer) || ret.contains_infer()
             }
             _ => false,
@@ -287,7 +288,7 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.contains_param(),
             Self::Ref { inner, .. } => inner.contains_param(),
-            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+            Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 params.iter().any(Self::contains_param) || ret.contains_param()
             }
             _ => false,
@@ -331,7 +332,12 @@ impl Ty {
                 inner: Box::new(inner.substitute(subst)),
             },
             Self::Ptr(element) => Self::Ptr(Box::new(element.substitute(subst))),
-            Self::Fn { params, ret } => Self::Fn {
+            Self::Fn {
+                binders,
+                params,
+                ret,
+            } => Self::Fn {
+                binders: binders.clone(),
                 params: params.iter().map(|p| p.substitute(subst)).collect(),
                 ret: Box::new(ret.substitute(subst)),
             },
@@ -372,7 +378,7 @@ impl Ty {
             | Self::Task(element)
             | Self::Range(element) => element.collect_params(out),
             Self::Ref { inner, .. } => inner.collect_params(out),
-            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+            Self::Fn { params, ret, .. } | Self::Closure { params, ret } => {
                 for param in params {
                     param.collect_params(out);
                 }
@@ -384,7 +390,7 @@ impl Ty {
 
     pub fn fn_params(&self) -> Option<(&[Ty], &Ty)> {
         match self {
-            Self::Fn { params, ret } | Self::Closure { params, ret } => Some((params, ret)),
+            Self::Fn { params, ret, .. } | Self::Closure { params, ret } => Some((params, ret)),
             _ => None,
         }
     }
@@ -429,7 +435,31 @@ impl fmt::Display for Ty {
                 write!(f, "{inner}")
             }
             Self::Ptr(inner) => write!(f, "*{inner}"),
-            Self::Fn { params, ret } | Self::Closure { params, ret } => {
+            Self::Fn {
+                binders,
+                params,
+                ret,
+            } => {
+                if !binders.is_empty() {
+                    write!(f, "for<")?;
+                    for (index, binder) in binders.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{binder}")?;
+                    }
+                    write!(f, "> ")?;
+                }
+                write!(f, "fn(")?;
+                for (i, param) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{param}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
+            Self::Closure { params, ret } => {
                 write!(f, "fn(")?;
                 for (i, param) in params.iter().enumerate() {
                     if i > 0 {
@@ -525,7 +555,12 @@ impl Inference {
                 inner: Box::new(self.resolve(inner)),
             },
             Ty::Ptr(element) => Ty::Ptr(Box::new(self.resolve(element))),
-            Ty::Fn { params, ret } => Ty::Fn {
+            Ty::Fn {
+                binders,
+                params,
+                ret,
+            } => Ty::Fn {
+                binders: binders.clone(),
                 params: params.iter().map(|p| self.resolve(p)).collect(),
                 ret: Box::new(self.resolve(ret)),
             },
@@ -584,15 +619,24 @@ impl Inference {
             (Ty::Ptr(a_inner), Ty::Ptr(b_inner)) => self.unify(a_inner, b_inner),
             (
                 Ty::Fn {
+                    binders: a_binders,
                     params: a_params,
                     ret: a_ret,
                 },
                 Ty::Fn {
+                    binders: b_binders,
                     params: b_params,
                     ret: b_ret,
                 },
-            )
-            | (
+            ) if a_binders.len() == b_binders.len() && a_params.len() == b_params.len() => {
+                for (a, b) in a_params.iter().zip(b_params) {
+                    if let UnifyResult::Error(message) = self.unify(a, b) {
+                        return UnifyResult::Error(message);
+                    }
+                }
+                self.unify(a_ret, b_ret)
+            }
+            (
                 Ty::Closure {
                     params: a_params,
                     ret: a_ret,
@@ -641,7 +685,7 @@ impl Inference {
             | Ty::Task(element)
             | Ty::Range(element) => self.occurs(id, element),
             Ty::Ref { inner, .. } => self.occurs(id, inner),
-            Ty::Fn { params, ret } | Ty::Closure { params, ret } => {
+            Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
                 params.iter().any(|p| self.occurs(id, p)) || self.occurs(id, ret)
             }
             _ => false,

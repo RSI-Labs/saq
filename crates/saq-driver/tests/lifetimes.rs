@@ -9,6 +9,17 @@ fn explicit_lifetimes_survive_hir_and_interface() {
     let source = r#"module test.lifetimeapi;
 export struct Borrowed<'a> { value: &'a i64; }
 export struct Holder<'a> { value: &'a i64; }
+export trait Borrow {
+    fn borrow(self: &Self) -> &i64;
+}
+export struct Sample { value: i64; }
+impl Borrow for Sample {
+    fn borrow(self: &Sample) -> &i64 effect pure { return &self.value; }
+}
+export fn borrow_value<T: for<'a> Borrow>(value: T) -> i64 effect pure {
+    let reference = value.borrow();
+    return *reference;
+}
 export fn identity<'a>(value: &'a mut i64) -> &'a mut i64 effect pure {
     return value;
 }
@@ -20,6 +31,9 @@ export fn make<'a>(value: &'a i64) -> Borrowed<'a> effect pure {
 }
 export fn bounded<'a, T: 'a>(value: &'a T) -> &'a T effect pure {
     return value;
+}
+export fn apply_hr(callback: for<'a> fn(&'a i64) -> &'a i64, value: &i64) -> &i64 effect pure {
+    return callback(value);
 }
 fn field_get<'b>(holder: Holder<'b>) -> &'b i64 effect pure {
     return holder.value;
@@ -91,6 +105,19 @@ fn main() -> i64 { return 0; }
         .expect("T generic");
     assert_eq!(type_bound.lifetime_bounds, vec!["a"]);
 
+    let borrow_value = program
+        .functions
+        .values()
+        .find(|function| function.name == "borrow_value")
+        .expect("borrow_value function");
+    let higher_ranked = borrow_value
+        .generics
+        .iter()
+        .find(|generic| generic.name == "T")
+        .expect("T generic");
+    assert_eq!(higher_ranked.higher_ranked_bounds.len(), 1);
+    assert_eq!(higher_ranked.higher_ranked_bounds[0].0, vec!["a"]);
+
     let field_get = program
         .functions
         .values()
@@ -144,6 +171,51 @@ fn main() -> i64 { return 0; }
     assert_eq!(
         bounded_interface.lifetime_bounds,
         vec![("T".to_string(), "'a".to_string())]
+    );
+    let apply_hr = program
+        .functions
+        .values()
+        .find(|function| function.name == "apply_hr")
+        .expect("apply_hr function");
+    match &apply_hr.params[0].ty {
+        Ty::Fn {
+            binders,
+            params,
+            ret,
+        } => {
+            assert_eq!(binders[0].name(), Some("a"));
+            match &params[0] {
+                Ty::Ref { lifetime, .. } => assert_eq!(lifetime.name(), Some("a")),
+                other => panic!("expected higher-ranked parameter ref, got {other:?}"),
+            }
+            match ret.as_ref() {
+                Ty::Ref { lifetime, .. } => assert_eq!(lifetime.name(), Some("a")),
+                other => panic!("expected higher-ranked return ref, got {other:?}"),
+            }
+        }
+        other => panic!("expected higher-ranked function type, got {other:?}"),
+    }
+    let apply_hr_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "apply_hr")
+        .expect("apply_hr interface");
+    assert_eq!(
+        apply_hr_interface.params[0],
+        "for<'a> fn(&'a i64) -> &'a i64"
+    );
+    let borrow_value_interface = interface
+        .functions
+        .iter()
+        .find(|function| function.name == "borrow_value")
+        .expect("borrow_value interface");
+    assert_eq!(
+        borrow_value_interface.higher_ranked_bounds,
+        vec![(
+            "T".to_string(),
+            vec!["'a".to_string()],
+            "Borrow".to_string()
+        )]
     );
     let holder_interface = interface
         .structs
