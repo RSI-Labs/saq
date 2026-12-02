@@ -1258,7 +1258,6 @@ impl ModuleInterface {
                 method_predicates: trait_def
                     .methods
                     .iter()
-                    .filter(|method| method.ret == Ty::Bool)
                     .filter_map(|method| {
                         let mut predicate: Option<crate::borrow::InferredPredicate> = None;
                         let mut valid = true;

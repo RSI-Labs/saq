@@ -1278,6 +1278,137 @@ export fn main() -> i64 {
 }
 
 #[test]
+fn cross_module_associated_predicate_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "assocpred"
+entry = "src/main.saq"
+"#,
+    );
+    write(
+        &root.join("src/lib.saq"),
+        r#"module lib.assocpred;
+export trait Judge {
+    type Input;
+    fn positive(self: &Self, value: Self.Input) -> bool;
+}
+export struct JudgeI64 {}
+impl Judge for JudgeI64 {
+    type Input = i64;
+    fn positive(self: &JudgeI64, value: i64) -> bool effect pure {
+        return value > 0;
+    }
+}
+export fn judge<T: Judge>(value: &T, input: T.Input) -> bool effect pure {
+    return value.positive(input);
+}
+export trait Flagged {
+    type Output;
+    fn ready(self: &Self, flag: bool) -> Self.Output;
+}
+export struct Widget {}
+impl Flagged for Widget {
+    type Output = bool;
+    fn ready(self: &Widget, flag: bool) -> bool effect pure {
+        return flag;
+    }
+}
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.assocpred;
+fn use_judge(input: i64) -> i64 {
+    let judge = lib.assocpred.JudgeI64 {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if lib.assocpred.judge<lib.assocpred.JudgeI64>(&judge, input) {
+        let selected = lib.assocpred.choose(input > 0, &mut first, &mut second);
+        *selected = 80;
+        second = 81;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn use_flagged(flag: bool) -> i64 {
+    let widget = lib.assocpred.Widget {};
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if widget.ready(flag) {
+        let selected = lib.assocpred.choose(flag, &mut first, &mut second);
+        *selected = 82;
+        second = 83;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+export fn main() -> i64 {
+    print(use_judge(1));
+    print("\n");
+    print(use_flagged(true));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("assocpred");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "81\n80\n0\n83\n82\n0\n");
+
+    let interface =
+        std::fs::read_to_string(root.join(".saq/interfaces/lib_assocpred.json")).unwrap();
+    let interface: serde_json::Value = serde_json::from_str(&interface).unwrap();
+    let judge_trait = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Judge")
+        .expect("Judge interface");
+    assert_eq!(
+        judge_trait["method_predicates"],
+        serde_json::json!([["positive", {"kind": "compare", "index": 1, "op": "gt", "value": 0}]])
+    );
+    let flagged = interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trait_def| trait_def["name"] == "Flagged")
+        .expect("Flagged interface");
+    assert_eq!(
+        flagged["method_predicates"],
+        serde_json::json!([["ready", {"kind": "bool_param", "index": 1}]])
+    );
+    let judge_fn = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "judge")
+        .expect("judge interface");
+    assert_eq!(
+        judge_fn["return_predicate"],
+        serde_json::json!({"kind": "compare", "index": 1, "op": "gt", "value": 0})
+    );
+}
+
+#[test]
 fn cross_module_relational_loop_facts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

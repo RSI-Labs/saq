@@ -281,6 +281,14 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   the bound is a runtime parameter or the loop executes zero times. Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
+
+  Predicate summaries cross associated-type projections too:
+  `fn positive(self, value: Self.Input) -> bool` publishes the predicate over
+  the projected parameter, and a trait method returning `Self.Output` publishes
+  a predicate when all impls resolve `Output` to `bool` (for example
+  `type Output = bool`). Generic wrappers such as
+  `fn judge<T: Judge>(value: &T, input: T.Input) -> bool` reuse the trait
+  predicate.
 - Supertraits:
   ```saq
   trait Base { fn base(self: &Self) -> i64; }

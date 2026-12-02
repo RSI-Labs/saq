@@ -130,8 +130,11 @@ union-find-style table with occurs check.
   facts between locals (`i < bound`, `i >= bound`) are also tracked on
   assumption/exit edges, so unbounded loops publish `i >= bound` at the exit
   even when the loop can execute zero times. Relational helper predicates use
-  `compare_params` summaries across modules. Loops whose bounds remain symbolic
-  preserve the conservative entry/body intersection. Dynamic indices and
+  `compare_params` summaries across modules. Trait predicate collection follows
+  associated-type parameters (`Self.Input`) and associated-type bool returns
+  (`Self.Output = bool`); all implementations must agree before a trait-level
+  predicate is published. Loops whose bounds remain symbolic preserve the
+  conservative entry/body intersection. Dynamic indices and
   assignments through dereferences fall back to conservative root-origin
   unions.
 

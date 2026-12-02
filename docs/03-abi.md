@@ -158,7 +158,9 @@ callers use that summary together with symbolic path facts to refine branch
 aliases through helper calls. Trait interfaces publish `method_predicates`
 entries such as `[["ready", {"kind": "bool_param", "index": 1}]]` when all
 implementations agree; static calls use the concrete impl summary and dynamic
-calls use this trait-level summary. Multiple distinct return
+calls use this trait-level summary. Trait methods whose parameter or return
+type is an associated projection still publish a predicate when every impl
+resolves that projection to the same boolean behavior. Multiple distinct return
 lifetimes keep the type-directed map. Structs expose
 `field_lifetimes`; enums expose `variant_lifetimes`. These fields form the
 stable lifetime/outlives ABI used by cross-module build-time validation of

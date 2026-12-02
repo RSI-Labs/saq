@@ -2932,9 +2932,6 @@ impl RefSummaries {
         }
         for (trait_id, trait_def) in &program.traits {
             for (method_index, method) in trait_def.methods.iter().enumerate() {
-                if method.ret != Ty::Bool {
-                    continue;
-                }
                 let mut predicate: Option<InferredPredicate> = None;
                 let mut valid = true;
                 for implementation in &program.impls {
@@ -3729,15 +3726,56 @@ fn predicate_from_expr_with_calls(
             | BinaryOp::Ge => predicate_compare(lhs, rhs, *op, params),
             _ => None,
         },
-        HirExprKind::Call {
-            target: CallTarget::Function { id, .. },
-            args,
-        } => {
-            let callee = program.functions.get(id)?;
-            let predicate = predicate_summary_rec(program, callee, visiting)?;
-            predicate_with_args(program, &predicate, args, params, visiting)
-        }
+        HirExprKind::Call { target, args } => match target {
+            CallTarget::Function { id, .. } => {
+                let callee = program.functions.get(id)?;
+                let predicate = predicate_summary_rec(program, callee, visiting)?;
+                predicate_with_args(program, &predicate, args, params, visiting)
+            }
+            CallTarget::TraitMethod {
+                trait_id, method, ..
+            }
+            | CallTarget::Dynamic { trait_id, method } => {
+                let predicate =
+                    inferred_trait_method_predicate(program, trait_id, *method, visiting)?;
+                predicate_with_args(program, &predicate, args, params, visiting)
+            }
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+fn inferred_trait_method_predicate(
+    program: &HirProgram,
+    trait_id: &str,
+    method_index: usize,
+    visiting: &mut BTreeSet<FunctionId>,
+) -> Option<InferredPredicate> {
+    let trait_def = program.traits.get(trait_id)?;
+    let method = trait_def.methods.get(method_index)?;
+    let mut predicate: Option<InferredPredicate> = None;
+    let mut saw_impl = false;
+    for implementation in &program.impls {
+        if implementation.trait_id.as_deref() != Some(trait_id) {
+            continue;
+        }
+        let Some(function_id) = implementation.methods.get(&method.name) else {
+            continue;
+        };
+        saw_impl = true;
+        let function = program.functions.get(function_id)?;
+        let candidate = predicate_summary_rec(program, function, visiting)?;
+        match &predicate {
+            Some(existing) if existing != &candidate => return None,
+            Some(_) => {}
+            None => predicate = Some(candidate),
+        }
+    }
+    if saw_impl {
+        predicate
+    } else {
+        None
     }
 }
 
