@@ -272,8 +272,9 @@ match status {
   ```
   `Rc<T>` is reference-counted and releases its payload when the last handle
   drops. `Gc<T>` allocates from a mark-sweep heap; `gc_collect()` returns the
-  number of collected objects and conservative roots keep live payloads and
-  nested `Gc` fields alive.
+  number of collected objects. The compiler registers direct and aggregate
+  `Gc` fields, and async wrappers register frame-relative root maps for the
+  lifetime of the task, so suspended async frames keep their `Gc` values alive.
 - `alloc<T>()`/`free(ptr)` remain explicit raw memory APIs
   or smart-pointer layer yet.
 

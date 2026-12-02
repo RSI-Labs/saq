@@ -1,0 +1,36 @@
+// expect: 2
+// expect: 1
+// expect: 0
+// expect: 1
+// expect: 1
+// expect: 0
+module test.gc_async_roots;
+
+struct Holder { child: Gc<string>; value: i64; }
+
+async fn hold() -> i64 effect [alloc] {
+    let holder = Holder { child: gc_new("async-aggregate"), value: 1 };
+    await yield_now();
+    return gc_live();
+}
+
+async fn main() -> i64 {
+    let baseline = alloc_balance();
+    {
+        let task = hold();
+        print(task_poll(&task));
+        print("\n");
+        print(gc_live());
+        print("\n");
+        print(gc_collect());
+        print("\n");
+        let value = await task;
+        print(value);
+        print("\n");
+    }
+    print(gc_collect());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

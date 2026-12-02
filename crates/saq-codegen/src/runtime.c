@@ -9,6 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
+void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count);
+void saq_gc_unregister_frame(void *frame);
+
 void saq_print_i64(long long value) { printf("%lld", value); }
 void saq_print_u64(unsigned long long value) { printf("%llu", value); }
 void saq_print_f64(double value) { printf("%.17g", value); }
@@ -196,6 +199,42 @@ static unsigned long long saq_gc_object_count = 0;
 static void **saq_gc_roots[SAQ_GC_MAX_ROOTS];
 static unsigned long long saq_gc_root_count = 0;
 
+typedef struct SaqGcFrameRoots {
+    void *frame;
+    unsigned long long count;
+    unsigned long long *offsets;
+    struct SaqGcFrameRoots *next;
+} SaqGcFrameRoots;
+
+static SaqGcFrameRoots *saq_gc_frames = NULL;
+
+void saq_gc_register_frame(void *frame, const unsigned long long *offsets, unsigned long long count) {
+    if (frame == NULL || count == 0) {
+        return;
+    }
+    SaqGcFrameRoots *entry = (SaqGcFrameRoots *)saq_alloc(sizeof(SaqGcFrameRoots));
+    entry->frame = frame;
+    entry->count = count;
+    entry->offsets = (unsigned long long *)saq_alloc(sizeof(unsigned long long) * count);
+    memcpy(entry->offsets, offsets, sizeof(unsigned long long) * count);
+    entry->next = saq_gc_frames;
+    saq_gc_frames = entry;
+}
+
+void saq_gc_unregister_frame(void *frame) {
+    SaqGcFrameRoots **cursor = &saq_gc_frames;
+    while (*cursor != NULL) {
+        SaqGcFrameRoots *entry = *cursor;
+        if (entry->frame == frame) {
+            *cursor = entry->next;
+            saq_free(entry->offsets);
+            saq_free(entry);
+            return;
+        }
+        cursor = &entry->next;
+    }
+}
+
 void *saq_gc_new(unsigned long long size, void *drop, const void *value) {
     if (size == 0) {
         size = 1;
@@ -264,6 +303,16 @@ unsigned long long saq_gc_collect(void) {
         void **slot = saq_gc_roots[index];
         if (slot != NULL && *slot != NULL) {
             saq_gc_mark_pointer(*slot);
+        }
+    }
+    for (SaqGcFrameRoots *entry = saq_gc_frames; entry != NULL; entry = entry->next) {
+        for (unsigned long long index = 0; index < entry->count; index++) {
+            void *slot = (char *)entry->frame + entry->offsets[index];
+            void *payload = NULL;
+            memcpy(&payload, slot, sizeof(payload));
+            if (payload != NULL) {
+                saq_gc_mark_pointer(payload);
+            }
         }
     }
     unsigned long long collected = 0;
@@ -417,6 +466,7 @@ void saq_task_destroy(SaqTask *task) {
     }
     task->waiting = NULL;
     if (task->frame != NULL) {
+        saq_gc_unregister_frame(task->frame);
         if (task->drop_frame != NULL) {
             task->drop_frame(task->frame);
         }
@@ -443,6 +493,7 @@ void saq_task_cancel(SaqTask *task) {
         saq_task_destroy(child);
     }
     if (task->frame != NULL) {
+        saq_gc_unregister_frame(task->frame);
         if (task->drop_frame != NULL) {
             task->drop_frame(task->frame);
         }

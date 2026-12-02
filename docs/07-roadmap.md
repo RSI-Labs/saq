@@ -65,7 +65,7 @@ distribution, not the local resolution/download/vendor path.
 
 ## Explicitly deferred
 
-- Cross-module drop specialization, moving/compacting GC, async-frame GC roots and precise aggregate root maps.
+- Cross-module drop specialization, moving/compacting and concurrent GC, and precise dynamic root maps for erased generic layouts.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - General specialization coherence/negative reasoning, non-contiguous trait-set

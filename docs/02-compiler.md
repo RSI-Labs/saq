@@ -173,10 +173,17 @@ lifetimes that are not tied to a matching parameter (`B014`).
 - `gc_new` stores a payload after an `SaqGcHeader { next, size, drop_fn, marked }`.
   `gc_collect()` marks objects reachable from registered root slots, scans payload
   words conservatively for nested `Gc` pointers, then drops/frees unmarked objects.
-- In synchronous functions the backend emits `saq_gc_mark()` on entry,
-  `saq_gc_root(&local_slot)` for direct `Gc<T>` parameters/locals, and
-  `saq_gc_unroot_to(mark)` at the single exit block. Async frames and deeply
-  nested aggregate roots remain a conservative limitation.
+- The backend computes byte offsets of `Gc<T>` fields recursively through
+  structs/enums/arrays. In synchronous functions it emits `saq_gc_mark()` on
+  entry, `saq_gc_root(&field_slot)` for every discovered field, and
+  `saq_gc_unroot_to(mark)` at the single exit block.
+- Async wrappers compute frame-relative root offsets and call
+  `saq_gc_register_frame(frame, offsets, count)`. The runtime copies the map;
+  polls update the frame in place, so no root refresh is needed. Task
+  destroy/cancel call `saq_gc_unregister_frame(frame)` before freeing the
+  frame. GC marks both stack slots and registered frame maps.
+- The collector is non-moving and scans payload words conservatively for nested
+  `Gc` pointers; moving/compacting and concurrent collection remain future work.
 - `rc_count`, `rc_get`, `gc_get`, `gc_live` expose counts/borrowed payloads;
   `rc_new`/`gc_new` transfer ownership of the value into the runtime container.
 

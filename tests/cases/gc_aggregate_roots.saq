@@ -1,0 +1,28 @@
+// expect: 1
+// expect: 0
+// expect: 1
+// expect: 1
+// expect: 0
+module test.gc_aggregate_roots;
+
+struct Holder { child: Gc<string>; value: i64; }
+
+fn aggregate() -> i64 effect [alloc, io] {
+    let holder = Holder { child: gc_new("aggregate"), value: 1 };
+    print(gc_live());
+    print("\n");
+    print(gc_collect());
+    print("\n");
+    return gc_live();
+}
+
+fn main() -> i64 {
+    let baseline = alloc_balance();
+    print(aggregate());
+    print("\n");
+    print(gc_collect());
+    print("\n");
+    print(alloc_balance() - baseline);
+    print("\n");
+    return 0;
+}

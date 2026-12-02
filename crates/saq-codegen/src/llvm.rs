@@ -225,6 +225,14 @@ impl<'a> Backend<'a> {
             ("saq_gc_collect", "declare i64 @saq_gc_collect()"),
             ("saq_gc_live", "declare i64 @saq_gc_live()"),
             (
+                "saq_gc_register_frame",
+                "declare void @saq_gc_register_frame(ptr, ptr, i64)",
+            ),
+            (
+                "saq_gc_unregister_frame",
+                "declare void @saq_gc_unregister_frame(ptr)",
+            ),
+            (
                 "llvm.memcpy",
                 "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
             ),
@@ -494,6 +502,7 @@ impl<'a> Backend<'a> {
     ) -> Result<(), String> {
         let subst = Subst::default();
         let frame = build_async_frame(self.program, function, &subst)?;
+        let frame_gc_offsets = async_frame_gc_offsets(self.program, &frame, &subst)?;
         self.drop_counter += 1;
         let frame_drop_symbol = format!("{symbol}.drop_frame");
         let mut frame_drop = DropGen::new(
@@ -594,6 +603,26 @@ impl<'a> Backend<'a> {
                 wrapper,
                 "  store {llvm_ty} %a{}, ptr %p{}",
                 param.slot, param.slot
+            );
+        }
+        if !frame_gc_offsets.is_empty() {
+            let _ = writeln!(
+                wrapper,
+                "  %gc_offsets = alloca [{} x i64]",
+                frame_gc_offsets.len()
+            );
+            for (index, offset) in frame_gc_offsets.iter().enumerate() {
+                let _ = writeln!(
+                    wrapper,
+                    "  %gc_offset_{index} = getelementptr inbounds [{} x i64], ptr %gc_offsets, i64 0, i64 {index}",
+                    frame_gc_offsets.len()
+                );
+                let _ = writeln!(wrapper, "  store i64 {offset}, ptr %gc_offset_{index}");
+            }
+            let _ = writeln!(
+                wrapper,
+                "  call void @saq_gc_register_frame(ptr %frame, ptr %gc_offsets, i64 {})",
+                frame_gc_offsets.len()
             );
         }
         let result_drop = result_drop_symbol
@@ -1074,8 +1103,120 @@ fn ty_needs_drop(program: &HirProgram, ty: &Ty, subst: &Subst) -> bool {
     }
 }
 
-fn ty_contains_gc(ty: &Ty, subst: &Subst) -> bool {
-    matches!(ty.substitute(subst), Ty::Gc(_))
+fn gc_root_offsets(
+    program: &HirProgram,
+    ty: &Ty,
+    subst: &Subst,
+    base: u64,
+    out: &mut Vec<u64>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Ok(());
+    }
+    match ty {
+        Ty::Gc(_) => out.push(base),
+        Ty::Param(name) => {
+            if let Some(ty) = subst.types.get(name) {
+                gc_root_offsets(program, ty, subst, base, out, depth + 1)?;
+            }
+        }
+        Ty::Struct(path) => {
+            let Some(structure) = program
+                .structs
+                .get(&format!("{}::{}", path.module, path.name))
+            else {
+                return Ok(());
+            };
+            let (_, offsets) = layout::struct_layout(program, structure, &path.args, 0)?;
+            let inner = layout::type_subst(&structure.generics, &path.args);
+            for (index, field) in structure.fields.iter().enumerate() {
+                if let Some(offset) = offsets.get(&index) {
+                    gc_root_offsets(
+                        program,
+                        &field.ty.substitute(&inner),
+                        &Subst::default(),
+                        base + offset,
+                        out,
+                        depth + 1,
+                    )?;
+                }
+            }
+        }
+        Ty::Enum(path) => {
+            let Some(enumeration) = program
+                .enums
+                .get(&format!("{}::{}", path.module, path.name))
+            else {
+                return Ok(());
+            };
+            let (enum_layout, _) = layout::enum_layout(program, enumeration, &path.args, 0)?;
+            let inner = layout::type_subst(&enumeration.generics, &path.args);
+            for variant in &enumeration.variants {
+                let mut offset = 0u64;
+                for field in &variant.fields {
+                    let field_ty = field.ty.substitute(&inner);
+                    let field_layout = layout::layout(program, &field_ty, &Subst::default(), 0)?;
+                    offset = layout::align_up(offset, field_layout.align);
+                    gc_root_offsets(
+                        program,
+                        &field_ty,
+                        &Subst::default(),
+                        base + enum_layout.payload_offset + offset,
+                        out,
+                        depth + 1,
+                    )?;
+                    offset += field_layout.size;
+                }
+            }
+        }
+        Ty::Array(element, ArraySize::Const(length)) => {
+            let element_layout = layout::layout(program, element, &Subst::default(), 0)?;
+            for index in 0..*length {
+                gc_root_offsets(
+                    program,
+                    element,
+                    &Subst::default(),
+                    base + element_layout.size * index,
+                    out,
+                    depth + 1,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn gc_roots_for_type(program: &HirProgram, ty: &Ty, subst: &Subst) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    let _ = gc_root_offsets(program, ty, subst, 0, &mut offsets, 0);
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+fn async_frame_gc_offsets(
+    program: &HirProgram,
+    frame: &AsyncFrameInfo,
+    subst: &Subst,
+) -> Result<Vec<u64>, String> {
+    let mut offset = 0u64;
+    // `{ i32, ptr, locals... }`
+    offset = layout::align_up(offset, 4) + 4;
+    offset = layout::align_up(offset, 8) + 8;
+    let mut roots = Vec::new();
+    for ty in frame.local_types.values() {
+        let field_layout = layout::layout(program, ty, subst, 0)?;
+        offset = layout::align_up(offset, field_layout.align);
+        let mut local_roots = Vec::new();
+        gc_root_offsets(program, ty, subst, offset, &mut local_roots, 0)?;
+        roots.extend(local_roots);
+        offset += field_layout.size;
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(roots)
 }
 
 struct DropGen<'a> {
@@ -1929,10 +2070,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     "  store {llvm_ty} %ec{index}, ptr {slot}"
                 );
                 self.locals.insert(capture.slot, slot.clone());
-                if ty_contains_gc(&capture.ty, &subst) {
-                    self.gc_rooted_slots.insert(capture.slot);
-                    let _ = writeln!(self.entry_allocas, "  call void @saq_gc_root(ptr {slot})");
-                }
+                self.root_gc_local(capture.slot, &capture.ty, &slot, true)?;
             }
         }
         for param in self.function.params.clone() {
@@ -1944,10 +2082,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 param.slot
             );
             self.locals.insert(param.slot, slot.clone());
-            if ty_contains_gc(&param.ty, &subst) {
-                self.gc_rooted_slots.insert(param.slot);
-                let _ = writeln!(self.entry_allocas, "  call void @saq_gc_root(ptr {slot})");
-            }
+            self.root_gc_local(param.slot, &param.ty, &slot, true)?;
         }
         if !matches!(self.function.ret, Ty::Void) {
             let slot = self.alloca(&ret_ty);
@@ -2334,6 +2469,34 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         name
     }
 
+    fn root_gc_local(
+        &mut self,
+        slot: LocalId,
+        ty: &Ty,
+        addr: &str,
+        entry: bool,
+    ) -> Result<(), String> {
+        if self.async_frame.is_some() {
+            return Ok(());
+        }
+        let offsets = gc_roots_for_type(self.backend.program, ty, &self.subst);
+        if offsets.is_empty() || !self.gc_rooted_slots.insert(slot) {
+            return Ok(());
+        }
+        for offset in offsets {
+            let field = self.temp();
+            let line = format!("{field} = getelementptr inbounds i8, ptr {addr}, i64 {offset}");
+            if entry {
+                let _ = writeln!(self.entry_allocas, "  {line}");
+                let _ = writeln!(self.entry_allocas, "  call void @saq_gc_root(ptr {field})");
+            } else {
+                self.emit(&line);
+                self.emit(&format!("call void @saq_gc_root(ptr {field})"));
+            }
+        }
+        Ok(())
+    }
+
     fn local_ptr(&mut self, slot: LocalId, ty: &Ty) -> Result<String, String> {
         if let Some(frame) = &self.async_frame {
             let index = *frame
@@ -2602,9 +2765,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     let value = self.gen_expr(init)?;
                     self.emit(&format!("store {llvm_ty} {}, ptr {addr}", value.repr));
                 }
-                if ty_contains_gc(ty, &self.subst) && self.gc_rooted_slots.insert(*slot) {
-                    self.emit(&format!("call void @saq_gc_root(ptr {addr})"));
-                }
+                self.root_gc_local(*slot, ty, &addr, false)?;
                 Ok(())
             }
             HirStmtKind::Expr(expr) => {
