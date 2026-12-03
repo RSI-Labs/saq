@@ -250,8 +250,9 @@ non-generic trait declarations with associated types and supertraits,
 non-generic enums, exported consts with a serialized value, `@abi(frozen)`
 structs, and explicit `@abi(resilient)` structs with ownership-aware
 getter/setter accessors. Generic functions must expose the erased ABI;
-associated-type constructors, generic enums, non-erased generics, consts
-without a serialized value and unknown field types are rejected with `B131`. Public structs default to `resilient` in the
+generic enums, non-erased generics, consts without a serialized value and
+unknown field types are rejected with `B131`; zero-arity associated-type
+constructor metadata is also rejected. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency

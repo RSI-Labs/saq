@@ -5659,6 +5659,7 @@ export trait Base {
 }
 export trait Container<T>: Base {
     type Item;
+    type Apply<F<_>>;
     fn value(self: &Self) -> T;
 }
 export fn add(a: i64, b: i64) -> i64 effect pure {
@@ -5755,6 +5756,7 @@ impl lib.math.Base for Number {
 }
 impl lib.math.Container<i64> for Number {
     type Item = i64;
+    type Apply<F<_>> = F<i64>;
     fn value(self: &Number) -> i64 effect pure { return self.value; }
 }
 export fn main() -> i64 {
@@ -5845,11 +5847,16 @@ export fn main() -> i64 {
         .unwrap()
         .iter()
         .any(|value| value["name"] == "Scale"));
-    assert!(interface["traits"]
+    let container = interface["traits"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|value| value["name"] == "Container"));
+        .find(|value| value["name"] == "Container")
+        .unwrap();
+    assert_eq!(
+        container["associated_type_constructors"],
+        serde_json::json!([["Apply", [["F", 1]]]])
+    );
     let apply = interface["functions"]
         .as_array()
         .unwrap()
@@ -5973,11 +5980,16 @@ export fn main() -> i64 {
         "{error:?}"
     );
 
-    interface["traits"][0]["associated_type_constructors"] =
-        serde_json::json!([["Item", [["F", 1]]]]);
+    let container = interface["traits"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|value| value["name"] == "Container")
+        .unwrap();
+    container["associated_type_constructors"] = serde_json::json!([["Apply", [["F", 0]]]]);
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
-        Ok(_) => panic!("binary associated-type constructors must be rejected"),
+        Ok(_) => panic!("zero-arity binary associated-type constructor must be rejected"),
         Err(error) => error,
     };
     assert!(

@@ -56,9 +56,9 @@ precompiled objects. Consumers generate declaration-only stubs from the stable
 interface, validate ABI version and target, and link the object without reading
 the library source. The symbol hash is derived from the same module/function ID
 as the defining build. This covers non-generic functions, erased-ABI generic functions, generic and
-non-generic trait declarations with associated types and supertraits, structs,
-enums and exported consts (with serialized values); associated-type
-constructors and non-erased generic bodies remain unsupported.
+non-generic trait declarations with associated types, associated-type
+constructors and supertraits, structs, enums and exported consts (with
+serialized values); non-erased generic bodies remain unsupported.
 
 ### Struct ABI policy
 

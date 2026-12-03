@@ -118,16 +118,6 @@ pub fn load(root: &Path) -> Result<Option<(BinaryManifest, Vec<BinaryModule>)>, 
 pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     let mut source = format!("module {};\n", interface.module);
     for trait_def in &interface.traits {
-        if trait_def
-            .associated_type_constructors
-            .iter()
-            .any(|(_, constructors)| !constructors.is_empty())
-        {
-            return Err(format!(
-                "binary trait `{}` uses associated-type constructors, which are not supported yet",
-                trait_def.name
-            ));
-        }
         let generics = if trait_def.generics.is_empty() {
             String::new()
         } else {
@@ -161,10 +151,25 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 .find(|(associated, _)| associated == name)
                 .map(|(_, consts)| consts.clone())
                 .unwrap_or_default();
+            let constructors = trait_def
+                .associated_type_constructors
+                .iter()
+                .find(|(associated, _)| associated == name)
+                .map(|(_, constructors)| constructors.clone())
+                .unwrap_or_default();
             let mut parameters = Vec::new();
             parameters.extend(lifetimes.iter().map(|lifetime| format!("'{lifetime}")));
             parameters.extend(params.iter().cloned());
             parameters.extend(consts.iter().map(|name| format!("const {name}: usize")));
+            for (constructor, arity) in &constructors {
+                if *arity == 0 {
+                    return Err(format!(
+                        "binary trait `{}` associated type `{name}` has zero-arity constructor `{constructor}`",
+                        trait_def.name
+                    ));
+                }
+                parameters.push(format!("{constructor}<{}>", vec!["_"; *arity].join(", ")));
+            }
             let parameters = if parameters.is_empty() {
                 String::new()
             } else {
