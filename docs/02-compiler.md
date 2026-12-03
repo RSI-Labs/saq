@@ -322,6 +322,10 @@ lifetimes that are not tied to a matching parameter (`B014`).
   caller's affine arguments, avoiding `LocalId` capture. The procedure returns
   `unknown` on nonlinear terms, disequalities, overflow, or an oversized
   constraint set; static mode then rejects the contract instead of assuming it.
+- Custom `Drop` impls for concrete structs are called by the generated
+  `type_drop_symbol` glue before field drops; user `Drop::drop` methods are
+  link-normal functions, so cross-module drops resolve through their stable
+  function symbols.
 - Heap predicates are lowered to symbolic heap cells for reference parameters:
   `*value` and `old(*value)` become tracked locals, and a `&mut` cell is related
   to its entry snapshot. This proves contracts such as

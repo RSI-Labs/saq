@@ -518,6 +518,9 @@ impl ProgramContext {
                     span: method.span,
                 });
             }
+            if decl.name == "Drop" {
+                validate_drop_trait(&mut self.diagnostics, &decl, &methods);
+            }
             let mut supertraits = Vec::new();
             for path in &decl.supertraits {
                 match self.resolve_trait_id(&module, path) {
@@ -2970,4 +2973,43 @@ fn struct_abi_policy(attrs: &[saq_ast::Attribute]) -> Result<StructAbi, String> 
         };
     }
     Ok(policy)
+}
+
+fn validate_drop_trait(
+    diagnostics: &mut Vec<Diagnostic>,
+    decl: &TraitDecl,
+    methods: &[HirTraitMethod],
+) {
+    let error = |diagnostics: &mut Vec<Diagnostic>, message: &str| {
+        diagnostics.push(Diagnostic::error("S060", message).at(decl.span));
+    };
+    if !decl.generics.is_empty() || !decl.associated_types.is_empty() {
+        error(
+            diagnostics,
+            "the Drop interface may not declare generics or associated types",
+        );
+        return;
+    }
+    if methods.len() != 1 || methods[0].name != "drop" {
+        error(
+            diagnostics,
+            "the Drop interface must declare exactly `fn drop(self: &mut Self) -> void`",
+        );
+        return;
+    }
+    let method = &methods[0];
+    let valid_receiver = matches!(
+        method.params.as_slice(),
+        [Ty::Ref {
+            mutable: true,
+            inner,
+            ..
+        }] if **inner == Ty::Param("Self".into())
+    );
+    if !valid_receiver || method.ret != Ty::Void {
+        error(
+            diagnostics,
+            "the Drop interface method must be `fn drop(self: &mut Self) -> void`",
+        );
+    }
 }

@@ -68,6 +68,15 @@ that boundary and are rejected until an accessor ABI is defined; internal
 source builds still use the native declaration-order layout. Unknown policies
 are rejected with `S059`.
 
+### Custom Drop
+
+A restricted `Drop` trait is supported for concrete structs. Generated drop
+glue runs the user method before field destruction, then drops fields in
+declaration order; locals drop in reverse declaration order. Generic and enum
+Drop impls are rejected (`S061`), as is a non-`&mut Self`/non-void interface
+(`S060`). Drop effects are currently local to the user method and not
+propagated through implicit scope-exit drops.
+
 ### Standard library I/O and synchronization
 
 `std.io` provides file existence/read/write. `std.thread` provides

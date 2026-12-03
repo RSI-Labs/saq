@@ -1573,6 +1573,10 @@ impl<'a> DropGen<'a> {
                 };
                 let inner = layout::type_subst(&structure.generics, &path.args);
                 let struct_ty = layout::struct_llvm_ty(self.program, structure, &path.args)?;
+                if let Some(id) = custom_drop_function(self.program, &ty) {
+                    let symbol = format!("saq_f_{}", &saq_common::hash_bytes(id.as_bytes())[..16]);
+                    self.line(&format!("call void @{symbol}(ptr {addr})"));
+                }
                 for (index, field) in structure.fields.iter().enumerate() {
                     let field_ty = field.ty.substitute(&inner);
                     if !ty_needs_drop(self.program, &field_ty, &Subst::default()) {

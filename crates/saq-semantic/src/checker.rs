@@ -5592,6 +5592,35 @@ fn check_impl_signatures(ctx: &mut ProgramContext) {
         let Some(trait_def) = ctx.hir.traits.get(trait_id).cloned() else {
             continue;
         };
+        if trait_def.name == "Drop" {
+            if !implementation.generics.is_empty() {
+                ctx.diagnostics.push(
+                    Diagnostic::error(
+                        "S061",
+                        "generic Drop impls are not supported; use a concrete struct",
+                    )
+                    .at(implementation.span),
+                );
+            }
+            if !matches!(implementation.self_ty, Ty::Struct(_)) {
+                ctx.diagnostics.push(
+                    Diagnostic::error("S061", "Drop may only be implemented for structs")
+                        .at(implementation.span),
+                );
+            }
+            if !implementation.methods.contains_key("drop") {
+                ctx.diagnostics.push(
+                    Diagnostic::error(
+                        "S061",
+                        format!(
+                            "impl of Drop for `{}` is missing `fn drop(self: &mut Self)`",
+                            implementation.self_ty
+                        ),
+                    )
+                    .at(implementation.span),
+                );
+            }
+        }
         for method in &trait_def.methods {
             let Some(function_id) = implementation.methods.get(&method.name) else {
                 continue;

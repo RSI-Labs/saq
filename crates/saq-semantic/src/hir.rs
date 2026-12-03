@@ -1423,6 +1423,28 @@ pub fn erased_symbol(id: &str) -> String {
     )
 }
 
+/// Return the user-defined `Drop::drop` method for a concrete struct, if any.
+///
+/// Only non-generic impls are recognized; generic Drop impls are rejected by
+/// the checker rather than silently miscompiled.
+pub fn custom_drop_function(program: &HirProgram, ty: &Ty) -> Option<FunctionId> {
+    if !matches!(ty, Ty::Struct(_)) {
+        return None;
+    }
+    for implementation in &program.impls {
+        let Some(trait_id) = &implementation.trait_id else {
+            continue;
+        };
+        let Some(trait_def) = program.traits.get(trait_id) else {
+            continue;
+        };
+        if trait_def.name == "Drop" && &implementation.self_ty == ty {
+            return implementation.methods.get("drop").cloned();
+        }
+    }
+    None
+}
+
 /// Deterministic, link-once drop specialization symbol for a fully concrete
 /// type (including generic instantiations such as `lib.box::Box<i64>`).
 pub fn type_drop_symbol(ty: &Ty) -> String {
@@ -1528,21 +1550,26 @@ fn type_needs_drop_inner(program: &HirProgram, ty: &Ty, subst: &Subst, depth: us
     match ty.substitute(subst) {
         Ty::String | Ty::Task(_) | Ty::Closure { .. } | Ty::Rc(_) | Ty::Gc(_) => true,
         Ty::Param(_) => true,
-        Ty::Struct(path) => program
-            .structs
-            .get(&format!("{}::{}", path.module, path.name))
-            .map(|structure| {
-                let inner = struct_type_subst(&structure.generics, &path.args);
-                structure.fields.iter().any(|field| {
-                    type_needs_drop_inner(
-                        program,
-                        &field.ty.substitute(&inner),
-                        &Subst::default(),
-                        depth + 1,
-                    )
+        Ty::Struct(path) => {
+            if custom_drop_function(program, &Ty::Struct(path.clone())).is_some() {
+                return true;
+            }
+            program
+                .structs
+                .get(&format!("{}::{}", path.module, path.name))
+                .map(|structure| {
+                    let inner = struct_type_subst(&structure.generics, &path.args);
+                    structure.fields.iter().any(|field| {
+                        type_needs_drop_inner(
+                            program,
+                            &field.ty.substitute(&inner),
+                            &Subst::default(),
+                            depth + 1,
+                        )
+                    })
                 })
-            })
-            .unwrap_or(false),
+                .unwrap_or(false)
+        }
         Ty::Enum(path) => program
             .enums
             .get(&format!("{}::{}", path.module, path.name))

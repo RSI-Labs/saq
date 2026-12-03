@@ -504,6 +504,30 @@ Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
 - Contracts and effect policy are included in interface metadata.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
 
+### Custom Drop
+
+A struct may opt into custom destruction through a restricted `Drop` interface:
+
+```saq
+trait Drop {
+    fn drop(self: &mut Self) -> void effect [io];
+}
+
+struct Resource { value: i64; }
+impl Drop for Resource {
+    fn drop(self: &mut Resource) -> void effect [io] {
+        print("releasing\n");
+    }
+}
+```
+
+The generated drop glue calls the user method before dropping the struct's
+fields; locals are dropped in reverse declaration order. Only concrete struct
+impls are accepted (`S061` otherwise); the trait method must be
+`fn drop(self: &mut Self) -> void` (`S060`). Effects declared on `Drop::drop`
+currently describe the explicit method body only; they are not propagated to
+implicit scope-exit drops.
+
 ### Standard library I/O, threads and synchronization
 
 ```saq
