@@ -791,6 +791,18 @@ impl ProgramContext {
             },
             attrs,
             erased_generic: entry.decl.attrs.iter().any(|attr| attr.name == "erased"),
+            monomorphizations: entry
+                .decl
+                .attrs
+                .iter()
+                .filter(|attr| attr.name == "monomorphization")
+                .flat_map(|attr| attr.args.iter().cloned())
+                .collect(),
+            monomorphization_abi: entry
+                .decl
+                .attrs
+                .iter()
+                .any(|attr| attr.name == "monomorphization_abi"),
             value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self
@@ -1397,6 +1409,18 @@ impl ProgramContext {
             },
             attrs,
             erased_generic: entry.decl.attrs.iter().any(|attr| attr.name == "erased"),
+            monomorphizations: entry
+                .decl
+                .attrs
+                .iter()
+                .filter(|attr| attr.name == "monomorphization")
+                .flat_map(|attr| attr.args.iter().cloned())
+                .collect(),
+            monomorphization_abi: entry
+                .decl
+                .attrs
+                .iter()
+                .any(|attr| attr.name == "monomorphization_abi"),
             value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self

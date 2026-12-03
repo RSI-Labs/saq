@@ -141,7 +141,7 @@ impl<'a> Backend<'a> {
                 if function.erased_generic {
                     let erased = erased_symbol(&function.id);
                     self.emit_erased_declaration(&function, &erased);
-                } else {
+                } else if !function.monomorphization_abi && !has_runtime_generics(&function) {
                     self.emit_symbol_declaration(&function, &symbol);
                 }
                 continue;
@@ -767,6 +767,22 @@ impl<'a> Backend<'a> {
         add_associated_type_subst(self.program, &function, &mut subst);
         let instantiated = substitute_function(&function, &subst);
         let symbol = format!("saq_f_{}", &saq_common::hash_bytes(key.as_bytes())[..16]);
+        if function.monomorphization_abi && !function.erased_generic {
+            let suffix = instantiation_suffix(type_args, const_args);
+            if !function
+                .monomorphizations
+                .iter()
+                .any(|available| available == &suffix)
+            {
+                return Err(format!(
+                    "binary generic function `{}` does not export monomorphization `{suffix}`",
+                    function.name
+                ));
+            }
+            self.emit_symbol_declaration(&instantiated, &symbol);
+            self.symbols.insert(key, symbol.clone());
+            return Ok(symbol);
+        }
         self.symbols.insert(key, symbol.clone());
         let linkonce = self
             .local_module
@@ -1513,18 +1529,7 @@ fn has_runtime_generics(function: &HirFunction) -> bool {
 }
 
 fn instantiation_key(id: &str, type_args: &[Ty], const_args: &[u64]) -> String {
-    let mut key = String::from(id);
-    key.push('|');
-    for ty in type_args {
-        key.push_str(&ty.to_string());
-        key.push(',');
-    }
-    key.push('|');
-    for value in const_args {
-        key.push_str(&value.to_string());
-        key.push(',');
-    }
-    key
+    format!("{id}|{}", instantiation_suffix(type_args, const_args))
 }
 
 fn sanitize_symbol(symbol: &str) -> String {

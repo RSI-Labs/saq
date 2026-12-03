@@ -87,6 +87,9 @@ pub struct InterfaceFunction {
     pub erased_symbol: Option<String>,
     #[serde(default)]
     pub erased_compatible: bool,
+    /// Concrete instantiations exported by a source-less binary module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monomorphizations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dictionary_layout: Vec<String>,
     pub params: Vec<String>,
@@ -1007,6 +1010,11 @@ impl ModuleInterface {
                 erased_symbol: (erased && !function.generics.is_empty())
                     .then(|| erased_symbol(&function.id)),
                 erased_compatible: erased,
+                monomorphizations: if erased {
+                    Vec::new()
+                } else {
+                    concrete_monomorphizations(program, module, &function.id)
+                },
                 dictionary_layout,
                 params: function
                     .params
@@ -1980,4 +1988,193 @@ fn const_value_spelling(value: &ConstValue) -> Option<String> {
                 .join(", ")
         ),
     })
+}
+
+fn concrete_monomorphizations(program: &HirProgram, module: &str, target: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for function in program.functions.values() {
+        if function.module != module {
+            continue;
+        }
+        if let Some(body) = &function.body {
+            collect_concrete_calls_block(body, target, &mut found);
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn collect_concrete_calls_block(block: &HirBlock, target: &str, found: &mut BTreeSet<String>) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { init, .. } => {
+                if let Some(init) = init {
+                    collect_concrete_calls_expr(init, target, found);
+                }
+            }
+            HirStmtKind::Expr(expr) => collect_concrete_calls_expr(expr, target, found),
+            HirStmtKind::Return(value) => {
+                if let Some(value) = value {
+                    collect_concrete_calls_expr(value, target, found);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_concrete_calls_expr(condition, target, found);
+                collect_concrete_calls_block(body, target, found);
+            }
+            HirStmtKind::For { iter, body, .. } => {
+                collect_concrete_calls_expr(iter, target, found);
+                collect_concrete_calls_block(body, target, found);
+            }
+            HirStmtKind::Loop { body } => collect_concrete_calls_block(body, target, found),
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_concrete_calls_expr(tail, target, found);
+    }
+}
+
+fn collect_concrete_calls_place(place: &HirPlace, target: &str, found: &mut BTreeSet<String>) {
+    match place {
+        HirPlace::Local(_) => {}
+        HirPlace::Field { base, .. } => collect_concrete_calls_place(base, target, found),
+        HirPlace::Index { base, index } => {
+            collect_concrete_calls_place(base, target, found);
+            collect_concrete_calls_expr(index, target, found);
+        }
+        HirPlace::Deref(expr) => collect_concrete_calls_expr(expr, target, found),
+    }
+}
+
+fn collect_concrete_calls_expr(expr: &HirExpr, target: &str, found: &mut BTreeSet<String>) {
+    match &expr.kind {
+        HirExprKind::Call {
+            target:
+                CallTarget::Function {
+                    id,
+                    type_args,
+                    const_args,
+                },
+            args,
+        } => {
+            if id == target
+                && (!type_args.is_empty() || !const_args.is_empty())
+                && type_args.iter().all(concrete_instantiation_ty)
+            {
+                found.insert(crate::hir::instantiation_suffix(type_args, const_args));
+            }
+            for arg in args {
+                collect_concrete_calls_expr(arg, target, found);
+            }
+        }
+        HirExprKind::Call { args, .. } => {
+            for arg in args {
+                collect_concrete_calls_expr(arg, target, found);
+            }
+        }
+        HirExprKind::Array(items)
+        | HirExprKind::StructLit { fields: items, .. }
+        | HirExprKind::EnumCtor { fields: items, .. } => {
+            for item in items {
+                collect_concrete_calls_expr(item, target, found);
+            }
+        }
+        HirExprKind::Field { base, .. } => collect_concrete_calls_expr(base, target, found),
+        HirExprKind::Index { base, index } => {
+            collect_concrete_calls_expr(base, target, found);
+            collect_concrete_calls_expr(index, target, found);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr)
+        | HirExprKind::Old(expr) => collect_concrete_calls_expr(expr, target, found),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_concrete_calls_expr(lhs, target, found);
+            collect_concrete_calls_expr(rhs, target, found);
+        }
+        HirExprKind::Assign {
+            target: place,
+            value,
+            ..
+        } => {
+            collect_concrete_calls_place(place, target, found);
+            collect_concrete_calls_expr(value, target, found);
+        }
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_concrete_calls_expr(condition, target, found);
+            collect_concrete_calls_block(then_block, target, found);
+            if let Some(branch) = else_branch {
+                collect_concrete_calls_expr(branch, target, found);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_concrete_calls_expr(scrutinee, target, found);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_concrete_calls_expr(guard, target, found);
+                }
+                collect_concrete_calls_expr(&arm.body, target, found);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_concrete_calls_block(block, target, found)
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                collect_concrete_calls_expr(&capture.source, target, found);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_concrete_calls_expr(start, target, found);
+            }
+            if let Some(end) = end {
+                collect_concrete_calls_expr(end, target, found);
+            }
+        }
+        HirExprKind::Int { .. }
+        | HirExprKind::Float { .. }
+        | HirExprKind::Bool(_)
+        | HirExprKind::Char(_)
+        | HirExprKind::Str(_)
+        | HirExprKind::Unit
+        | HirExprKind::SizeOf(_)
+        | HirExprKind::Local(_)
+        | HirExprKind::Const(_)
+        | HirExprKind::FnRef { .. } => {}
+    }
+}
+
+fn concrete_instantiation_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_)
+        | Ty::Ctor { .. }
+        | Ty::Assoc { .. }
+        | Ty::Infer(_)
+        | Ty::Error
+        | Ty::Never => false,
+        Ty::Struct(path) | Ty::Enum(path) => path.args.iter().all(concrete_instantiation_ty),
+        Ty::Array(inner, _)
+        | Ty::Slice(inner)
+        | Ty::Ref { inner, .. }
+        | Ty::Ptr(inner)
+        | Ty::Rc(inner)
+        | Ty::Gc(inner)
+        | Ty::Task(inner)
+        | Ty::Range(inner) => concrete_instantiation_ty(inner),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            params.iter().all(concrete_instantiation_ty) && concrete_instantiation_ty(ret)
+        }
+        Ty::Apply { constructor, args } => {
+            concrete_instantiation_ty(constructor) && args.iter().all(concrete_instantiation_ty)
+        }
+        Ty::Dyn(_) => true,
+        _ => true,
+    }
 }

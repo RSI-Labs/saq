@@ -287,13 +287,23 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         source.push_str("}\n");
     }
     for function in &interface.functions {
-        if !function.generics.is_empty()
-            && (!function.erased_compatible || function.erased_symbol.is_none())
-        {
+        let runtime_generic = function
+            .generics
+            .iter()
+            .any(|generic| !generic.starts_with('\''));
+        if runtime_generic && (function.erased_compatible && function.erased_symbol.is_none()) {
             return Err(format!(
-                "binary generic function `{}` does not expose the erased ABI",
+                "binary generic function `{}` claims the erased ABI without an erased symbol",
                 function.name
             ));
+        }
+        for instantiation in &function.monomorphizations {
+            if instantiation.contains('"') || instantiation.contains('\n') {
+                return Err(format!(
+                    "binary generic function `{}` has an invalid monomorphization spelling",
+                    function.name
+                ));
+            }
         }
         if function.is_async {
             return Err(format!(
@@ -341,8 +351,15 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 .join(", ");
             format!("<{rendered}>")
         };
-        if !function.generics.is_empty() {
-            source.push_str("@erased\n");
+        if runtime_generic {
+            if function.erased_compatible && function.erased_symbol.is_some() {
+                source.push_str("@erased\n");
+            } else {
+                source.push_str("@monomorphization_abi\n");
+                for instantiation in &function.monomorphizations {
+                    source.push_str(&format!("@monomorphization(\"{instantiation}\")\n"));
+                }
+            }
         }
         source.push_str(&format!(
             "export {unsafe_prefix}fn {}{generics}({params}) -> {} effect {effects};\n",

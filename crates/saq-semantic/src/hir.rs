@@ -732,6 +732,10 @@ pub struct HirFunction {
     pub attrs: Vec<String>,
     /// Declaration-only erased generic imported from a binary module.
     pub erased_generic: bool,
+    /// Concrete instantiations exported by a source-less binary module.
+    pub monomorphizations: Vec<String>,
+    /// Declaration-only non-erased generic imported from a binary module.
+    pub monomorphization_abi: bool,
     /// Compile-time `where` constraints such as `where N > 0`.
     pub value_constraints: Vec<saq_ast::Expr>,
     pub span: Span,
@@ -1510,6 +1514,22 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
             }
         }
     }
+}
+
+/// Stable suffix used by both codegen and binary-module interfaces for a
+/// concrete generic instantiation: `type1,type2,|const1,const2,`.
+pub fn instantiation_suffix(type_args: &[Ty], const_args: &[u64]) -> String {
+    let mut suffix = String::new();
+    for ty in type_args {
+        suffix.push_str(&ty.to_string());
+        suffix.push(',');
+    }
+    suffix.push('|');
+    for value in const_args {
+        suffix.push_str(&value.to_string());
+        suffix.push(',');
+    }
+    suffix
 }
 
 pub fn erased_symbol(id: &str) -> String {

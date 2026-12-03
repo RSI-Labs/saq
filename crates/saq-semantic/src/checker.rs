@@ -2854,6 +2854,8 @@ impl<'a> FunctionChecker<'a> {
             },
             attrs: Vec::new(),
             erased_generic: false,
+            monomorphizations: Vec::new(),
+            monomorphization_abi: false,
             value_constraints: Vec::new(),
             span,
             path: self
@@ -5577,6 +5579,27 @@ impl<'a> FunctionChecker<'a> {
             .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
             .filter_map(|generic| subst.consts.get(&generic.name).copied())
             .collect::<Vec<_>>();
+        if function.monomorphization_abi
+            && !function.erased_generic
+            && function.abi.is_none()
+            && (!type_args.is_empty() || !const_args.is_empty())
+        {
+            let suffix = crate::hir::instantiation_suffix(&type_args, &const_args);
+            if !function
+                .monomorphizations
+                .iter()
+                .any(|available| available == &suffix)
+            {
+                self.error(
+                    "B131",
+                    format!(
+                        "binary generic function `{}` does not export monomorphization `{suffix}`",
+                        function.name
+                    ),
+                    span,
+                );
+            }
+        }
         if function.is_unsafe && self.unsafe_depth == 0 {
             self.error(
                 "T106",
@@ -6464,6 +6487,8 @@ fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
                 },
                 attrs: Vec::new(),
                 erased_generic: false,
+                monomorphizations: Vec::new(),
+                monomorphization_abi: false,
                 value_constraints: Vec::new(),
                 span: definition.span,
                 path: ctx

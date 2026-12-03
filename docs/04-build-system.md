@@ -249,10 +249,12 @@ supports non-generic functions, erased-ABI generic functions, generic and
 non-generic trait declarations with associated types and supertraits,
 non-generic enums, exported consts with a serialized value, `@abi(frozen)`
 structs, and explicit `@abi(resilient)` structs with ownership-aware
-getter/setter accessors. Generic functions must expose the erased ABI;
-generic enums, non-erased generics, consts without a serialized value and
-unknown field types are rejected with `B131`; zero-arity associated-type
-constructor metadata is also rejected. Public structs default to `resilient` in the
+getter/setter accessors. Generic functions expose either the erased dictionary
+ABI or a set of concrete monomorphizations recorded in the interface; consumers
+may only call exported instantiations. Generic enums, consts without a
+serialized value and unknown field types are rejected with `B131`; a missing
+monomorphization and zero-arity associated-type constructor metadata are also
+rejected with `B131`. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency

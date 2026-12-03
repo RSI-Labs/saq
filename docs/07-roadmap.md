@@ -58,7 +58,10 @@ the library source. The symbol hash is derived from the same module/function ID
 as the defining build. This covers non-generic functions, erased-ABI generic functions, generic and
 non-generic trait declarations with associated types, associated-type
 constructors and supertraits, structs, enums and exported consts (with
-serialized values); non-erased generic bodies remain unsupported.
+serialized values). Non-erased generic functions are supported through an
+exported-monomorphization ABI: the defining object contains concrete
+instantiations reachable from its own module, the interface lists their stable
+spellings, and consumers may only call those exported instances.
 
 ### Struct ABI policy
 

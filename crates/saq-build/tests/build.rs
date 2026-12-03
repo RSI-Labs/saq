@@ -6069,3 +6069,127 @@ export fn holder(value: string) -> Holder effect pure {
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(run(&executable), "41\n2\n7\nnew\n");
 }
+
+#[test]
+fn consumes_binary_module_with_exported_generic_monomorphizations() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep_root = dir.path().join("dep");
+    write(
+        &dep_root.join("saq.toml"),
+        r#"[package]
+name = "monolib"
+version = "0.1.0"
+entry = "src/mono.saq"
+
+[build]
+optimization = "O2"
+"#,
+    );
+    write(
+        &dep_root.join("src/mono.saq"),
+        r#"module lib.mono;
+export fn clamp<T>(value: T) -> T effect pure
+    contract { requires true; ensures true; }
+{
+    return value;
+}
+export fn use_i64() -> i64 effect pure { return clamp<i64>(7); }
+export fn use_bool() -> bool effect pure { return clamp<bool>(true); }
+"#,
+    );
+    let dep_project = Project::load(&dep_root).unwrap();
+    let dep_options = dep_project.options();
+    let compiled = saq_driver::compile_units(dep_project.units(), &dep_options);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let program = compiled.program.expect("library program");
+    let interface = saq_semantic::interface::ModuleInterface::from_program(&program, "lib.mono");
+    let json: serde_json::Value = serde_json::from_str(&interface.to_json()).unwrap();
+    let clamp = json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "clamp")
+        .expect("clamp interface");
+    let available = clamp["monomorphizations"].as_array().unwrap();
+    assert!(available.iter().any(|value| value == "i64,|"), "{json}");
+    assert!(available.iter().any(|value| value == "bool,|"), "{json}");
+    let codegen = saq_codegen::generate_module(&program, &dep_options, Some("lib.mono"));
+    assert!(!codegen.has_errors(), "{:?}", codegen.diagnostics);
+    let bin_dir = dep_root.join(".saq/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("lib.mono.json"), interface.to_json()).unwrap();
+    saq_codegen::compile_object(
+        &codegen.ir,
+        &bin_dir.join("lib.mono.o"),
+        dep_options.optimization,
+        &[],
+    )
+    .unwrap();
+    write(
+        &bin_dir.join("manifest.json"),
+        &serde_json::json!({
+            "abi_version": saq_common::ABI_VERSION,
+            "compiler_version": saq_common::compiler_version(),
+            "target": saq_common::Target::host().triple,
+            "optimization": "O2",
+            "modules": [{
+                "module": "lib.mono",
+                "interface": "lib.mono.json",
+                "object": "lib.mono.o"
+            }]
+        })
+        .to_string(),
+    );
+    fs::remove_file(dep_root.join("src/mono.saq")).unwrap();
+
+    let app_root = dir.path().join("app");
+    write(
+        &app_root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+monolib = { path = "../dep" }
+"#,
+    );
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.mono;
+export fn main() -> i64 {
+    print(lib.mono.clamp<i64>(7));
+    print("\n");
+    print(lib.mono.clamp<bool>(false));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut app_project = Project::load(&app_root).unwrap();
+    let executable = app_root.join("app");
+    let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "7\nfalse\n");
+
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.mono;
+export fn main() -> i64 {
+    return lib.mono.clamp<string>("missing");
+}
+"#,
+    );
+    let mut app_project = Project::load(&app_root).unwrap();
+    let result = app_project.build(Some(executable), &local_options(&app_root));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B131"),
+        "missing monomorphization was accepted: {:?}",
+        result.diagnostics
+    );
+}

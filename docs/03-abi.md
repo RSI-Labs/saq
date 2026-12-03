@@ -121,10 +121,19 @@ The stable boundary records types by structural spelling. Current native layout:
 Exported constants carry their type and serialized literal value in the module
 interface so source-less consumers can inline them. Enums are exposed by
 variant name/order and payload field types; generic enums are not yet part of
-the binary-module ABI. Generic functions must use the erased dictionary ABI;
-the interface records `erased_symbol` and `dictionary_layout`, allowing
-source-less consumers to call them. Generic trait declarations with associated types,
-associated-type constructors and supertraits are emitted into stubs.
+the binary-module ABI. Generic functions use one of two stable paths:
+
+- erased dictionary ABI: the interface records `erased_symbol` and
+  `dictionary_layout`, and the stub carries `@erased`;
+- exported monomorphizations: the interface lists `monomorphizations` spellings
+  such as `["i64,|", "bool,|"]`, and the stub emits one
+  `@monomorphization("...")` attribute per concrete instantiation. Consumers
+  emit a declaration for the deterministic `saq_f_<hash>` symbol and link the
+  defining object's precompiled instance. A call to an instantiation that the
+  binary package did not export is rejected with `B131`.
+
+Generic trait declarations with associated types, associated-type
+constructors and supertraits are emitted into stubs.
 
 Public structs record an `abi` policy in the module interface. The default is
 `resilient`; `@abi(frozen)` marks a struct whose field order/layout is stable
@@ -153,6 +162,19 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
   "dictionary_layout": ["size:T", "align:T", "drop_arg:0", "roots_arg:0", "root_count_arg:0", "method:T:Scale::scale"],
   "params": ["T", "i64"],
   "ret": "i64",
+  "generics": ["T"]
+}
+```
+
+A non-erased generic function carries concrete instantiations instead:
+
+```json
+{
+  "name": "clamp",
+  "erased_compatible": false,
+  "monomorphizations": ["i64,|", "bool,|"],
+  "params": ["T"],
+  "ret": "T",
   "generics": ["T"]
 }
 ```
