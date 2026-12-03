@@ -9,7 +9,13 @@ pub fn store(cache_dir: &Path, source: &Path) -> Result<PathBuf, String> {
     let hash = hash_bytes(&bytes);
     let directory = cache_dir.join("cas").join(&hash[..2]);
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let object = directory.join(&hash);
+    // Keep the source extension so MSVC's link.exe can identify object files
+    // stored in the content-addressed cache.
+    let extension = source.extension().and_then(|extension| extension.to_str());
+    let object = match extension {
+        Some(extension) if !extension.is_empty() => directory.join(format!("{hash}.{extension}")),
+        _ => directory.join(&hash),
+    };
     if !object.is_file() {
         let temporary = directory.join(format!("{hash}.tmp.{}", std::process::id()));
         fs::write(&temporary, &bytes).map_err(|error| error.to_string())?;
@@ -22,8 +28,23 @@ pub fn get(cache_dir: &Path, hash: &str) -> Option<PathBuf> {
     if hash.len() < 2 {
         return None;
     }
-    let path = cache_dir.join("cas").join(&hash[..2]).join(hash);
-    path.is_file().then_some(path)
+    let directory = cache_dir.join("cas").join(&hash[..2]);
+    let exact = directory.join(hash);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == hash)
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
