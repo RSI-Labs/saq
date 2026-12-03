@@ -1,0 +1,528 @@
+   Compiling saq-doc v0.1.0 (D:\a\saq\saq\crates\saq-doc)
+   Compiling saq-fmt v0.1.0 (D:\a\saq\saq\crates\saq-fmt)
+   Compiling saq-cli v0.1.0 (D:\a\saq\saq\crates\saq-cli)
+   Compiling saq-lsp v0.1.0 (D:\a\saq\saq\crates\saq-lsp)
+   Compiling saq-server v0.1.0 (D:\a\saq\saq\crates\saq-server)
+   Compiling saq-build v0.1.0 (D:\a\saq\saq\crates\saq-build)
+   Compiling saq-driver v0.1.0 (D:\a\saq\saq\crates\saq-driver)
+warning: variable does not need to be mutable
+  --> crates\saq-driver\tests\conformance.rs:50:21
+   |
+50 |                 let mut exit = status.code();
+   |                     ----^^^^
+   |                     |
+   |                     help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling saq-semantic v0.1.0 (D:\a\saq\saq\crates\saq-semantic)
+   Compiling saq-codegen v0.1.0 (D:\a\saq\saq\crates\saq-codegen)
+   Compiling saq-parser v0.1.0 (D:\a\saq\saq\crates\saq-parser)
+warning: `saq-driver` (test "conformance") generated 1 warning (run `cargo fix --test "conformance" -p saq-driver` to apply 1 suggestion)
+   Compiling saq-lexer v0.1.0 (D:\a\saq\saq\crates\saq-lexer)
+   Compiling saq-ast v0.1.0 (D:\a\saq\saq\crates\saq-ast)
+   Compiling saq-common v0.1.0 (D:\a\saq\saq\crates\saq-common)
+    Finished `release` profile [optimized] target(s) in 5m 17s
+     Running unittests src\lib.rs (target\release\build\saq-ast/9a85b1a8188212ed\out\saq_ast-9a85b1a8188212ed.exe)
+
+running 2 tests
+test tests::effect_names ... ok
+test tests::type_display ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\saq-build/a2782c354dfe90fe\out\saq_build-a2782c354dfe90fe.exe)
+
+running 4 tests
+test cas::tests::stores_and_deduplicates ... ok
+test unit_tests::action_key_changes_with_optimization ... ok
+test unit_tests::action_key_changes_with_source ... ok
+test unit_tests::shared_abi_uses_stable_compiler_fingerprint ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\build.rs (target\release\build\saq-build/b95da0babd8bfa0f\out\build-b95da0babd8bfa0f.exe)
+
+running 55 tests
+test concurrent_builds_share_one_action_cache ... ok
+test cross_module_affine_loop_invariants ... ok
+test cross_module_associated_predicate_summaries ... ok
+test cross_module_associated_type_constructors ... ok
+test cross_module_async_state_machine_links_and_runs ... ok
+test cross_module_compound_predicate_return_sources ... ok
+test cross_module_const_gat_parameters ... ok
+test cross_module_difference_bound_invariants ... ok
+test cross_module_drop_specialization_metadata_and_leak_balance ... ok
+test cross_module_elided_and_higher_ranked_lifetimes ... ok
+test cross_module_field_and_condition_sensitive_return_sources ... ok
+test cross_module_flow_sensitive_return_sources ... ok
+test cross_module_generic_dictionary_abi_links_and_runs ... ok
+test cross_module_generic_trait_and_iteration_predicates ... ok
+test cross_module_helper_and_loop_predicate_reasoning ... ok
+test cross_module_higher_kinded_type_constructors ... ok
+test cross_module_higher_rank_hkt_projections ... ok
+test cross_module_lifetime_propagation_and_interface_metadata ... ok
+test cross_module_multihelper_and_break_loop_predicates ... ok
+test cross_module_nested_aggregate_lifetimes ... ok
+test cross_module_non_affine_step_fixed_point ... ok
+test cross_module_numeric_loop_fixed_point ... ok
+test cross_module_parameterized_offset_five_local_matrix ... ok
+test cross_module_partial_constructor_parameters ... ok
+test cross_module_partial_hkt_and_supertrait_kinds ... ok
+test cross_module_path_sensitive_return_sources ... ok
+test cross_module_predicate_sensitive_return_sources ... ok
+test cross_module_projected_bool_predicates ... ok
+test cross_module_relational_fixed_point ... ok
+test cross_module_relational_loop_facts ... ok
+test cross_module_six_local_diff2_matrix ... ok
+test cross_module_symbolic_offset_difference_matrix ... ok
+test cross_module_symbolic_predicate_reasoning ... ok
+test cross_module_symbolic_step_bounds ... ok
+test cross_module_three_local_difference_matrix ... ok
+test cross_module_trait_and_invariant_predicates ... ok
+test cross_module_trait_coherence_and_specialization ... ok
+test cross_module_trait_method_lifetimes ... ok
+test erased_generic_root_maps_keep_gc_values_alive ... ok
+test generic_associated_types_cross_modules_and_interface_metadata ... ok
+test hosted_registry_discovery_and_health_failover ... ok
+test hosted_registry_key_rotation_revocation_and_transparency ... ok
+test incremental_build_hits_and_invalidation ... ok
+test many_module_chain_builds_and_runs ... ok
+test missing_import_and_effect_policy_are_reported ... ok
+test multi_region_registry_key_distribution_and_failover ... ok
+test non_contiguous_trait_upcast_remaps_vtable ... ok
+test parallel_gc_markers_and_concurrent_mutator_stress ... ok
+test path_dependency_is_resolved_and_linked ... ok
+test registry_reports_missing_versions_and_bad_signatures ... ok
+test remote_worker_executes_actions_and_updates_reference_graph ... ok
+test semver_registry_resolution_lockfile_and_vendor_are_reproducible ... ok
+test server_backed_cache_hit_after_local_cache_is_cleared ... ok
+test tls_authenticated_multi_worker_remote_build ... ok
+test tls_registry_publish_mirror_failover_and_lockfile_checksum ... ok
+
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 45.94s
+
+     Running tests\cross_version.rs (target\release\build\saq-build/6a579209777a4756\out\cross_version-6a579209777a4756.exe)
+
+running 1 test
+test shared_abi_remote_action_accepts_older_compiler_version ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\main.rs (target\release\build\saq-cli/c4371ac26afa3870\out\saq-c4371ac26afa3870.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\doc.rs (target\release\build\saq-cli/ad4b76e0d8270845\out\doc-ad4b76e0d8270845.exe)
+
+running 1 test
+test doc_command_generates_markdown_files ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\fmt.rs (target\release\build\saq-cli/fff0a9b915ba0889\out\fmt-fff0a9b915ba0889.exe)
+
+running 2 tests
+test fmt_command_formats_and_checks ... ok
+test fmt_options_and_validation ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\lsp.rs (target\release\build\saq-cli/5c8b7c35acac0fac\out\lsp-5c8b7c35acac0fac.exe)
+
+running 1 test
+test lsp_command_serves_initialize_and_shutdown ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\target.rs (target\release\build\saq-cli/a5f7b4776cb0411a\out\target-a5f7b4776cb0411a.exe)
+
+running 1 test
+test build_emit_ir_accepts_windows_target ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\lib.rs (target\release\build\saq-codegen/5ed30d82cd35c9f8\out\saq_codegen-5ed30d82cd35c9f8.exe)
+
+running 3 tests
+test layout::tests::alignment_rounds_up ... ok
+test layout::tests::primitive_layouts ... ok
+test link::tests::runtime_contains_expected_symbols ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\saq-common/c4cdb8b1efd3f22f\out\saq_common-c4cdb8b1efd3f22f.exe)
+
+running 7 tests
+test tests::diagnostic_render_contains_location ... ok
+test tests::hash_is_deterministic_and_order_sensitive ... ok
+test tests::line_cols ... ok
+test tests::optimization_roundtrip ... ok
+test tests::span_merge ... ok
+test tests::target_host_is_nonempty ... ok
+test tests::target_parses_windows_msvc_os ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\saq-doc/0e85a38d277ff890\out\saq_doc-0e85a38d277ff890.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\doc.rs (target\release\build\saq-doc/6ff1181efe9911d9\out\doc-6ff1181efe9911d9.exe)
+
+running 3 tests
+test all_conformance_cases_render ... ok
+test empty_and_malformed_input ... ok
+test renders_items_grouped_with_doc_comments ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\saq-driver/072c1def05c711d1\out\saq_driver-072c1def05c711d1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\async_codegen.rs (target\release\build\saq-driver/7e47563916ae5f2f\out\async_codegen-7e47563916ae5f2f.exe)
+
+running 2 tests
+test async_for_loops_keep_loop_state_in_the_poll_frame ... ok
+test nested_await_lowering_produces_multiple_state_machine_resume_labels ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\conformance.rs (target\release\build\saq-driver/726c702c91c1b534\out\conformance-726c702c91c1b534.exe)
+
+running 2 tests
+test conformance_programs_compile_and_produce_expected_output ... ignored, native conformance programs are executed by `saq test .` / scripts/check.sh
+test every_example_file_parses ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\contract_static.rs (target\release\build\saq-driver/82588a6a0f7f6e4b\out\contract_static-82588a6a0f7f6e4b.exe)
+
+running 3 tests
+test static_loop_invariant_contract_verification ... ok
+test static_postcondition_verification ... ok
+test static_precondition_verification ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests\drop_specialization.rs (target\release\build\saq-driver/93b5121e0ccef08a\out\drop_specialization-93b5121e0ccef08a.exe)
+
+running 1 test
+test drop_symbols_are_module_qualified_and_generic_metadata_is_explicit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\errors.rs (target\release\build\saq-driver/78ce14ad0d8ef215\out\errors-78ce14ad0d8ef215.exe)
+
+running 2 tests
+test diagnostics_are_stable ... ok
+test static_contract_mode_rejects_false_preconditions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\lifetime_interface.rs (target\release\build\saq-driver/608da1efabaaad6d\out\lifetime_interface-608da1efabaaad6d.exe)
+
+running 30 tests
+test associated_type_constructor_projection ... ok
+test associated_type_predicate_summaries ... ok
+test compound_and_non_boolean_predicate_return_sources ... ok
+test cross_module_lifetime_contracts_are_consumed_and_checked ... ok
+test cross_module_trait_method_lifetime_summaries_are_checked ... ok
+test field_and_constant_condition_return_sources ... ok
+test general_affine_loop_invariant_reasoning ... ok
+test generic_trait_and_iteration_predicate_reasoning ... ok
+test helper_and_loop_carried_predicate_reasoning ... ok
+test higher_rank_and_bound_resolved_hkt_projection ... ok
+test multi_local_difference_bound_reasoning ... ok
+test multihelper_and_break_continue_predicate_reasoning ... ok
+test nested_elided_lifetime_sources_are_tracked_and_enforced ... ok
+test non_affine_step_loop_fixed_point_reasoning ... ok
+test numeric_loop_fixed_point_reasoning ... ok
+test parameterized_offset_five_local_matrix_reasoning ... ok
+test partial_constructor_parameter_application ... ok
+test partial_hkt_application_and_supertrait_closure ... ok
+test path_sensitive_return_sources_merge_branches_and_loops ... ok
+test projected_bool_predicate_return ... ok
+test relational_loop_fixed_point_reasoning ... ok
+test relational_unbounded_loop_and_predicate_reasoning ... ok
+test return_sources_are_body_inferred_for_elided_and_unified_lifetimes ... ok
+test runtime_predicate_sensitive_return_sources ... ok
+test six_local_difference_of_differences_reasoning ... ok
+test symbolic_offset_four_local_difference_matrix ... ok
+test symbolic_predicate_reasoning_for_non_constant_arguments ... ok
+test symbolic_step_bound_reasoning ... ok
+test three_local_difference_matrix_reasoning ... ok
+test trait_and_fixed_point_predicate_reasoning ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests\lifetimes.rs (target\release\build\saq-driver/8b008f84ccd396e8\out\lifetimes-8b008f84ccd396e8.exe)
+
+running 1 test
+test explicit_lifetimes_survive_hir_and_interface ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\runtime_exit.rs (target\release\build\saq-driver/3b1d97e14561a910\out\runtime_exit-3b1d97e14561a910.exe)
+
+running 1 test
+test process_exit_intrinsic_terminates_with_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running tests\smart_pointers.rs (target\release\build\saq-driver/804c32bb620217ef\out\smart_pointers-804c32bb620217ef.exe)
+
+running 1 test
+test smart_pointer_types_survive_hir_and_interface ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\stress.rs (target\release\build\saq-driver/0fd06b59e5379913\out\stress-0fd06b59e5379913.exe)
+
+running 3 tests
+test deeply_nested_expressions_and_blocks ... ok
+test large_generated_program_compiles_and_runs ... ok
+test many_generic_instantiations_are_monomorphized ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
+
+     Running tests\windows_abi.rs (target\release\build\saq-driver/015dd1c53cffd177\out\windows_abi-015dd1c53cffd177.exe)
+
+running 4 tests
+test host_target_uses_host_abi ... ok
+test windows_msvc_complex_ir_compiles ... ok
+test windows_msvc_x64_ir_uses_coff_abi ... ok
+test windows_runtime_cross_links_pe_executable ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src\lib.rs (target\release\build\saq-fmt/dc7f920048853bdd\out\saq_fmt-dc7f920048853bdd.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\format.rs (target\release\build\saq-fmt/7769c039382acf5b\out\format-7769c039382acf5b.exe)
+
+running 4 tests
+test all_conformance_cases_round_trip_and_idempotent ... ok
+test formats_and_is_idempotent ... ok
+test formatter_options_are_idempotent ... ok
+test preserves_doc_comments ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\release\build\saq-lexer/e4f5fe731705dcb1\out\saq_lexer-e4f5fe731705dcb1.exe)
+
+running 12 tests
+test tests::char_and_lifetime ... ok
+test tests::comments_are_skipped_and_docs_kept ... ok
+test tests::empty_file_has_eof ... ok
+test tests::floats ... ok
+test tests::integer_forms ... ok
+test tests::malformed_input_reports_errors_without_panic ... ok
+test tests::module_and_import ... ok
+test tests::operators ... ok
+test tests::range_is_not_float ... ok
+test tests::spans_are_byte_accurate ... ok
+test tests::string_escapes ... ok
+test tests::unknown_character_is_reported ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\fuzz.rs (target\release\build\saq-lexer/f863642bd362855a\out\fuzz-f863642bd362855a.exe)
+
+running 2 tests
+test random_bytes_never_panic ... ok
+test token_corpus_never_panics ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\release\build\saq-lsp/0a799fabd890e19c\out\saq_lsp-0a799fabd890e19c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\lsp.rs (target\release\build\saq-lsp/f7baa32ce983ad8f\out\lsp-f7baa32ce983ad8f.exe)
+
+running 9 tests
+test cross_module_diagnostics_are_published ... ok
+test definition_and_hover_for_local_and_cross_module_symbols ... ok
+test definition_over_json_rpc_framing ... ok
+test diagnostics_completion_and_did_change ... ok
+test document_symbols_list_file_items ... ok
+test document_symbols_unknown_uri_is_null ... ok
+test json_rpc_framing_round_trip ... ok
+test rename_local_and_cross_module_symbols ... ok
+test workspace_symbols_include_local_and_cross_module_items ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src\lib.rs (target\release\build\saq-parser/22934a862d6dda09\out\saq_parser-22934a862d6dda09.exe)
+
+running 29 tests
+test tests::parse_is_stable_on_garbage ... ok
+test tests::parses_arrays_and_slices ... ok
+test tests::parses_attributes ... ok
+test tests::parses_borrow_and_deref ... ok
+test tests::parses_closure_with_capture ... ok
+test tests::parses_control_flow_and_match ... ok
+test tests::parses_dyn_and_lifetimes ... ok
+test tests::parses_effects_and_async ... ok
+test tests::parses_enum_struct_variant_literal ... ok
+test tests::parses_extern_and_unsafe_fn ... ok
+test tests::parses_extern_block ... ok
+test tests::parses_function ... ok
+test tests::parses_generic_call_and_cast ... ok
+test tests::parses_generics_constraints_and_contracts ... ok
+test tests::parses_higher_ranked_function_type ... ok
+test tests::parses_imports_and_alias ... ok
+test tests::parses_invariant ... ok
+test tests::parses_minimal_module ... ok
+test tests::parses_nested_generic_arguments_with_split_closing ... ok
+test tests::parses_or_patterns_and_guards ... ok
+test tests::parses_struct_enum_trait_impl ... ok
+test tests::parses_struct_literal_and_field_access ... ok
+test tests::parses_struct_literal_type_arguments ... ok
+test tests::parses_where_value_constraints ... ok
+test tests::recovers_after_bad_item ... ok
+test tests::recovers_from_keyword_after_import ... ok
+test tests::rejects_missing_module ... ok
+test tests::rejects_missing_semicolon ... ok
+test tests::rejects_tuple_expression ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\fuzz.rs (target\release\build\saq-parser/e14ad874b4fac0db\out\fuzz-e14ad874b4fac0db.exe)
+
+running 2 tests
+test parser_handles_mutated_valid_sources ... ok
+test parser_is_total_on_random_tokens ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\release\build\saq-semantic/b2b406e38a646edf\out\saq_semantic-b2b406e38a646edf.exe)
+
+running 5 tests
+test ty::tests::copy_classification ... ok
+test ty::tests::inference_binds_and_resolves ... ok
+test ty::tests::occurs_check_rejects_infinite_types ... ok
+test ty::tests::struct_unification ... ok
+test ty::tests::substitution_is_recursive ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\inference.rs (target\release\build\saq-semantic/c967346b23e05d08\out\inference-c967346b23e05d08.exe)
+
+running 4 tests
+test copy_classification_is_conservative ... ok
+test inference_handles_nested_structures ... ok
+test subst_applies_types_and_consts ... ok
+test type_display_is_stable ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\saq-server/90551cf58e9301be\out\saq_server-90551cf58e9301be.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\server.rs (target\release\build\saq-server/7b91f6232a528260\out\server-7b91f6232a528260.exe)
+
+running 12 tests
+test action_claims_are_deduplicated_across_concurrent_clients ... ok
+test artifact_dependencies_are_reachable_from_client_roots ... ok
+test cache_limit_causes_cost_aware_eviction ... ok
+test dashboard_metrics_logs_and_config_are_reachable ... ok
+test deleting_client_moves_unreferenced_artifacts_to_trash_and_restore_works ... ok
+test expired_worker_lease_requeues_remote_action ... ok
+test lease_expiry_releases_client ... ok
+test pin_protects_from_gc_and_unpin_releases ... ok
+test register_put_lookup_and_fetch ... ok
+test removing_one_dependency_does_not_remove_a_still_referenced_artifact ... ok
+test state_survives_server_restart ... ok
+test worker_scheduler_matches_capabilities_and_capacity ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.13s
+
+   Doc-tests saq_ast
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_build
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_codegen
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_common
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_doc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_driver
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_fmt
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_lexer
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_lsp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_parser
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_semantic
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests saq_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

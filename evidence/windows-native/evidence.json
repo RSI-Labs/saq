@@ -1,0 +1,70 @@
+{
+  "platform": "Microsoft Windows 10.0.26100",
+  "powershell": "7.6.10",
+  "saq": "D:\\a\\saq\\saq\\target\\release\\saq.exe",
+  "started_at": "2026-12-03T01:39:07.5393187Z",
+  "steps": [
+    {
+      "name": "saq-test-all",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-all.log"
+    },
+    {
+      "name": "saq-test-ffi",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-ffi.log"
+    },
+    {
+      "name": "saq-test-async_chain",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-async_chain.log"
+    },
+    {
+      "name": "saq-test-gc_tracing",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-gc_tracing.log"
+    },
+    {
+      "name": "saq-test-gc_parallel",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-gc_parallel.log"
+    },
+    {
+      "name": "saq-test-drop_glue",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-drop_glue.log"
+    },
+    {
+      "name": "saq-test-async_drop",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-test-async_drop.log"
+    },
+    {
+      "name": "saq-build-hello",
+      "exit": 0,
+      "log": "D:\\a\\saq\\saq\\artifacts\\windows\\saq-build-hello.log"
+    },
+    {
+      "name": "run-hello",
+      "exit": 0,
+      "output": "hello, saq"
+    }
+  ],
+  "clang": {
+    "path": "C:\\Program Files\\LLVM\\bin\\clang.exe",
+    "version": "clang version 20.1.8"
+  },
+  "clang-cl": {
+    "path": "C:\\Program Files\\LLVM\\bin\\clang-cl.exe",
+    "version": "clang version 20.1.8"
+  },
+  "rustc": {
+    "path": "C:\\Users\\runneradmin\\.cargo\\bin\\rustc.exe",
+    "version": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "cargo": {
+    "path": "C:\\Users\\runneradmin\\.cargo\\bin\\cargo.exe",
+    "version": "cargo 1.100.1 (3acc79c0c 2026-11-05)"
+  },
+  "finished_at": "2026-12-03T01:39:42.0554072Z"
+}

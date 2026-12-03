@@ -18,11 +18,15 @@ Zig's MinGW CRT, and links a PE32+ executable. It proves the runtime/port and
 ABI link path, but cannot replace native Windows execution; the GitHub workflow
 is the native execution path.
 
-Expected native evidence:
+Verified run: https://github.com/RSI-Labs/saq/actions/runs/47012146514
+(`windows-latest`, clang 20.1.8 with MSVC CRT).
 
 ```text
-windows native smoke: all green
+cargo test --workspace --release -- --test-threads=1  -> passed
+saq test .                                             -> 62 passed, 0 failed
+runtime smoke filters                                  -> all passed
+examples/hello.saq                                     -> hello, saq
 ```
 
-with `evidence.json` recording tool versions, `saq test .` output, the targeted
-smoke case logs, and the `hello.exe` output.
+The run uploaded `windows-native-evidence`; a copy of the evidence JSON and
+logs is kept in [`evidence/windows-native/`](../evidence/windows-native/README.md).

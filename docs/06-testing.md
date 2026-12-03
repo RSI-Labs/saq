@@ -473,7 +473,10 @@ developer environment and LLVM/clang. It executes `cargo test --workspace
 (`ffi`, `async_chain`, `gc_tracing`, `gc_parallel`, `drop_glue`, `async_drop`),
 and builds/runs `examples/hello.saq`. `scripts/windows-native-smoke.ps1` writes
 logs plus `evidence.json` under `artifacts/windows`; the workflow uploads the
-`windows-native-evidence` artifact even on failure. See `docs/windows-ci.md`.
+`windows-native-evidence` artifact even on failure. The first successful run
+(47012146514) is summarized in `evidence/windows-native/`; it reports
+`saq test . -> 62 passed, 0 failed` and a successful `hello.exe`. See
+`docs/windows-ci.md`.
 
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.
