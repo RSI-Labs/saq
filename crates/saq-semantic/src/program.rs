@@ -790,6 +790,7 @@ impl ProgramContext {
                 span: None,
             },
             attrs,
+            erased_generic: entry.decl.attrs.iter().any(|attr| attr.name == "erased"),
             value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self
@@ -1395,6 +1396,7 @@ impl ProgramContext {
                 span: None,
             },
             attrs,
+            erased_generic: entry.decl.attrs.iter().any(|attr| attr.name == "erased"),
             value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self

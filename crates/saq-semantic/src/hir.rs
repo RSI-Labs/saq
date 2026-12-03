@@ -730,6 +730,8 @@ pub struct HirFunction {
     pub body: Option<HirBlock>,
     pub contract: HirContract,
     pub attrs: Vec<String>,
+    /// Declaration-only erased generic imported from a binary module.
+    pub erased_generic: bool,
     /// Compile-time `where` constraints such as `where N > 0`.
     pub value_constraints: Vec<saq_ast::Expr>,
     pub span: Span,

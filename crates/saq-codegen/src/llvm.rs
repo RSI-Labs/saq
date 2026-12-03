@@ -138,7 +138,12 @@ impl<'a> Backend<'a> {
                 continue;
             }
             if function.body.is_none() {
-                self.emit_symbol_declaration(&function, &symbol);
+                if function.erased_generic {
+                    let erased = erased_symbol(&function.id);
+                    self.emit_erased_declaration(&function, &erased);
+                } else {
+                    self.emit_symbol_declaration(&function, &symbol);
+                }
                 continue;
             }
             let is_local = self
@@ -5723,7 +5728,8 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                         && type_args
                             .iter()
                             .all(|ty| !ty.contains_param() && !ty.contains_infer())
-                        && erased_compatible(self.backend.program, &function)
+                        && (erased_compatible(self.backend.program, &function)
+                            || function.erased_generic)
                     {
                         return self
                             .gen_erased_function_call(&function, id, type_args, args, result_ty);

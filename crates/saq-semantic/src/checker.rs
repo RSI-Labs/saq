@@ -2809,6 +2809,7 @@ impl<'a> FunctionChecker<'a> {
                 span: None,
             },
             attrs: Vec::new(),
+            erased_generic: false,
             value_constraints: Vec::new(),
             span,
             path: self
@@ -6145,6 +6146,7 @@ fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
                     span: None,
                 },
                 attrs: Vec::new(),
+                erased_generic: false,
                 value_constraints: Vec::new(),
                 span: definition.span,
                 path: ctx

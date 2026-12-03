@@ -116,10 +116,36 @@ pub fn load(root: &Path) -> Result<Option<(BinaryManifest, Vec<BinaryModule>)>, 
 /// therefore `saq_f_<hash>` symbols match the defining module, so calls resolve
 /// to the precompiled object's symbols without source.
 pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
-    if !interface.traits.is_empty() {
-        return Err("binary modules with traits are not supported yet".into());
-    }
     let mut source = format!("module {};\n", interface.module);
+    for trait_def in &interface.traits {
+        if !trait_def.generics.is_empty()
+            || !trait_def.associated_types.is_empty()
+            || !trait_def.supertraits.is_empty()
+        {
+            return Err(format!(
+                "binary trait `{}` uses generics, associated types or supertraits, which are not supported yet",
+                trait_def.name
+            ));
+        }
+        source.push_str(&format!("export trait {} {{\n", trait_def.name));
+        for (method, params, ret, effects) in &trait_def.methods {
+            let params = params
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| format!("p{index}: {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let effects = if effects.is_empty() {
+                "pure".to_string()
+            } else {
+                format!("[{}]", effects.join(", "))
+            };
+            source.push_str(&format!(
+                "    fn {method}({params}) -> {ret} effect {effects};\n"
+            ));
+        }
+        source.push_str("}\n");
+    }
     for constant in &interface.consts {
         if constant.value.is_empty() {
             return Err(format!(
@@ -207,9 +233,11 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         source.push_str("}\n");
     }
     for function in &interface.functions {
-        if !function.generics.is_empty() {
+        if !function.generics.is_empty()
+            && (!function.erased_compatible || function.erased_symbol.is_none())
+        {
             return Err(format!(
-                "binary function `{}` uses generics, which are not supported yet",
+                "binary generic function `{}` does not expose the erased ABI",
                 function.name
             ));
         }
@@ -238,8 +266,32 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
             format!("[{}]", function.effects.join(", "))
         };
         let unsafe_prefix = if function.is_unsafe { "unsafe " } else { "" };
+        let generics = if function.generics.is_empty() {
+            String::new()
+        } else {
+            let mut bounds: std::collections::BTreeMap<&str, Vec<&str>> =
+                std::collections::BTreeMap::new();
+            for (param, _, trait_name) in &function.trait_bounds {
+                bounds.entry(param.as_str()).or_default().push(trait_name);
+            }
+            let rendered = function
+                .generics
+                .iter()
+                .map(|name| match bounds.get(name.as_str()) {
+                    Some(traits) if !traits.is_empty() => {
+                        format!("{name}: {}", traits.join(" + "))
+                    }
+                    _ => name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("<{rendered}>")
+        };
+        if !function.generics.is_empty() {
+            source.push_str("@erased\n");
+        }
         source.push_str(&format!(
-            "export {unsafe_prefix}fn {}({params}) -> {} effect {effects};\n",
+            "export {unsafe_prefix}fn {}{generics}({params}) -> {} effect {effects};\n",
             function.name, function.ret
         ));
     }

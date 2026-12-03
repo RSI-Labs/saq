@@ -5651,6 +5651,9 @@ export struct Pair { values: [i64; 2]; }
 export struct Holder { label: string; }
 export enum Status { Idle, Value(i64), Failed(string) }
 export const ANSWER: i64 = 42;
+export trait Scale {
+    fn scale(self: &Self, factor: i64) -> i64;
+}
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5674,6 +5677,12 @@ export fn status(value: i64) -> Status effect pure {
         return Status.Value(value);
     }
     return Status.Idle;
+}
+export fn identity<T>(value: T) -> T effect pure {
+    return value;
+}
+export fn apply<T: Scale>(value: T, factor: i64) -> i64 effect pure {
+    return value.scale(factor);
 }
 "#,
     );
@@ -5728,6 +5737,12 @@ mathlib = { path = "../dep" }
         &app_root.join("src/main.saq"),
         r#"module app.main;
 import lib.math;
+struct Number { value: i64; }
+impl lib.math.Scale for Number {
+    fn scale(self: &Number, factor: i64) -> i64 effect pure {
+        return self.value * factor;
+    }
+}
 export fn main() -> i64 {
     let point = lib.math.make(20, 22);
     print(lib.math.sum(&point));
@@ -5753,6 +5768,10 @@ export fn main() -> i64 {
         lib.math.Status.Failed(message) => { print(message); },
     }
     print("\n");
+    print(lib.math.identity<i64>(7));
+    print("\n");
+    print(lib.math.apply<Number>(Number { value: 3 }, 4));
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5762,7 +5781,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n42\n7\n");
+    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n42\n7\n7\n12\n");
     assert!(result
         .modules
         .iter()
@@ -5794,6 +5813,26 @@ export fn main() -> i64 {
         .unwrap()
         .iter()
         .any(|value| value["name"] == "Status"));
+    let identity = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "identity")
+        .unwrap();
+    assert_eq!(identity["erased_compatible"], true, "{interface}");
+    assert!(identity["erased_symbol"].is_string(), "{interface}");
+    assert!(interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["name"] == "Scale"));
+    let apply = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["name"] == "apply")
+        .unwrap();
+    assert_eq!(apply["erased_compatible"], true, "{interface}");
 
     let manifest_path = bin_dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -5884,6 +5923,36 @@ export fn main() -> i64 {
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
         Ok(_) => panic!("const without serialized value must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
+    );
+
+    interface["consts"][0]["value"] = serde_json::json!("42");
+    let identity = interface["functions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|function| function["name"] == "identity")
+        .unwrap();
+    identity["erased_compatible"] = serde_json::json!(false);
+    identity["erased_symbol"] = serde_json::Value::Null;
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("non-erased binary generic must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
+    );
+
+    interface["traits"][0]["generics"] = serde_json::json!(["T"]);
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("generic binary trait must be rejected"),
         Err(error) => error,
     };
     assert!(

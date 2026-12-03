@@ -107,7 +107,7 @@ local = { path = "../local", version = "0.1.0" }
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
 - 支持显式 `@abi(resilient)` 的 ownership-aware getter/setter ABI：跨模块字段读取/赋值通过 `saq_resilient_get_*` / `saq_resilient_set_*`，支持 scalar、Copy 非标量和 non-Copy 字段（如 `string`）；getter 对 non-Copy 字段执行 move 并清零源字段，setter 先 drop 旧值再写入；source-less binary module 可直接消费；未显式标注或未知字段类型以 B131 拒绝；
-- 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；支持 non-generic functions、struct、enum 和带序列化值的 exported const；struct 需显式 `@abi(frozen)` 或 `@abi(resilient)`；
+- 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；支持 non-generic functions、ERASED generic functions、trait declarations/bounds、struct、enum 和带序列化值的 exported const；struct 需显式 `@abi(frozen)` 或 `@abi(resilient)`；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
 - registry 依赖按 semver 选择最高兼容版本，解析结果写入 `saq.lock`，包含版本、BLAKE3 checksum、签名和依赖闭包；后续构建优先复用 lockfile 与 bundle cache；
