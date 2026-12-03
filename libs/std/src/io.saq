@@ -25,3 +25,15 @@ export fn print_bool(value: bool) -> void effect [io] {
 export fn newline() -> void effect [io] {
     print("\n");
 }
+
+export fn read_file(path: string) -> string effect [io] {
+    return __file_read(path);
+}
+
+export fn write_file(path: string, contents: string) -> bool effect [io] {
+    return __file_write(path, contents);
+}
+
+export fn file_exists(path: string) -> bool effect [io] {
+    return __file_exists(path);
+}

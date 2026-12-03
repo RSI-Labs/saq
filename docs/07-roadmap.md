@@ -68,6 +68,14 @@ that boundary and are rejected until an accessor ABI is defined; internal
 source builds still use the native declaration-order layout. Unknown policies
 are rejected with `S059`.
 
+### Standard library I/O and synchronization
+
+`std.io` provides file existence/read/write. `std.thread` provides
+`spawn(fn() -> i64)`/`join`; `std.sync` provides unbounded channels and POSIX
+mutexes. File operations return empty strings/bools on failure. These APIs use
+the macOS/POSIX runtime and expose `[io]`, `[thread]` and `[sync]` effects.
+Atomic/shared-memory/process APIs and network access remain future work.
+
 ### Registry, lockfile, signatures and vendor
 
 Registry dependencies use semver resolution, a deterministic JSON bundle

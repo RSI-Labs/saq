@@ -1118,12 +1118,31 @@ pub enum Intrinsic {
     GcMarkers,
     GcParallelCollections,
     GcStress,
+    FileRead,
+    FileWrite,
+    FileExists,
+    ThreadSpawn,
+    ThreadJoin,
+    MutexNew,
+    MutexLock,
+    MutexUnlock,
+    ChannelNew,
+    ChannelSend,
+    ChannelRecv,
 }
 
 impl Intrinsic {
     pub fn effects(self) -> &'static [&'static str] {
         match self {
             Intrinsic::Print | Intrinsic::Println => &["io"],
+            Intrinsic::FileRead | Intrinsic::FileWrite | Intrinsic::FileExists => &["io"],
+            Intrinsic::ThreadSpawn | Intrinsic::ThreadJoin => &["thread"],
+            Intrinsic::MutexNew
+            | Intrinsic::MutexLock
+            | Intrinsic::MutexUnlock
+            | Intrinsic::ChannelNew
+            | Intrinsic::ChannelSend
+            | Intrinsic::ChannelRecv => &["sync"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

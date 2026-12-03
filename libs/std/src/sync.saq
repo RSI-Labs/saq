@@ -1,0 +1,33 @@
+module std.sync;
+
+export struct Mutex {
+    raw: *u8;
+}
+
+export struct Channel {
+    raw: *u8;
+}
+
+export fn mutex() -> Mutex effect [sync] {
+    return Mutex { raw: __mutex_new() };
+}
+
+export fn lock(mutex: &Mutex) -> void effect [sync] {
+    __mutex_lock(mutex.raw);
+}
+
+export fn unlock(mutex: &Mutex) -> void effect [sync] {
+    __mutex_unlock(mutex.raw);
+}
+
+export fn channel() -> Channel effect [sync] {
+    return Channel { raw: __channel_new() };
+}
+
+export fn send(channel: &Channel, value: i64) -> void effect [sync] {
+    __channel_send(channel.raw, value);
+}
+
+export fn recv(channel: &Channel) -> i64 effect [sync] {
+    return __channel_recv(channel.raw);
+}

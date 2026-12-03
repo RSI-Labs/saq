@@ -3146,6 +3146,17 @@ impl<'a> FunctionChecker<'a> {
         let intrinsic = match name {
             "print" => Intrinsic::Print,
             "println" => Intrinsic::Println,
+            "__file_read" => Intrinsic::FileRead,
+            "__file_write" => Intrinsic::FileWrite,
+            "__file_exists" => Intrinsic::FileExists,
+            "__thread_spawn" => Intrinsic::ThreadSpawn,
+            "__thread_join" => Intrinsic::ThreadJoin,
+            "__mutex_new" => Intrinsic::MutexNew,
+            "__mutex_lock" => Intrinsic::MutexLock,
+            "__mutex_unlock" => Intrinsic::MutexUnlock,
+            "__channel_new" => Intrinsic::ChannelNew,
+            "__channel_send" => Intrinsic::ChannelSend,
+            "__channel_recv" => Intrinsic::ChannelRecv,
             "panic" => Intrinsic::Panic,
             "exit" => Intrinsic::Exit,
             "assert" => Intrinsic::Assert,
@@ -3226,6 +3237,175 @@ impl<'a> FunctionChecker<'a> {
                         args: vec![value],
                     },
                     Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::FileRead => {
+                if args.len() != 1 {
+                    self.error("T131", "`read_file` expects one path argument", span);
+                }
+                let path = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FileRead),
+                        args: vec![path],
+                    },
+                    Ty::String,
+                    span,
+                ));
+            }
+            Intrinsic::FileWrite => {
+                if args.len() != 2 {
+                    self.error("T132", "`write_file` expects path and contents", span);
+                }
+                let path = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let contents = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FileWrite),
+                        args: vec![path, contents],
+                    },
+                    Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::FileExists => {
+                if args.len() != 1 {
+                    self.error("T133", "`file_exists` expects one path argument", span);
+                }
+                let path = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FileExists),
+                        args: vec![path],
+                    },
+                    Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::ThreadSpawn => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&value.ty);
+                let valid = matches!(
+                    ty,
+                    Ty::Fn { ref params, ref ret, .. }
+                        if params.is_empty() && **ret == Ty::I64
+                );
+                if !valid && !ty.is_error() {
+                    self.error("T134", "`thread.spawn` expects `fn() -> i64`", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ThreadSpawn),
+                        args: vec![value],
+                    },
+                    Ty::Ptr(Box::new(Ty::U8)),
+                    span,
+                ));
+            }
+            Intrinsic::ThreadJoin => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let ty = self.resolve_ty(&value.ty);
+                if !matches!(ty, Ty::Ptr(_)) && !ty.is_error() {
+                    self.error("T135", "`thread.join` expects a thread handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ThreadJoin),
+                        args: vec![value],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::MutexNew | Intrinsic::ChannelNew => {
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: Vec::new(),
+                    },
+                    Ty::Ptr(Box::new(Ty::U8)),
+                    span,
+                ));
+            }
+            Intrinsic::MutexLock | Intrinsic::MutexUnlock => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                if !matches!(self.resolve_ty(&value.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T136", "`mutex` operation expects a pointer handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![value],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::ChannelSend => {
+                let channel = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let value = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                if !matches!(self.resolve_ty(&channel.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T137", "`channel.send` expects a channel handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ChannelSend),
+                        args: vec![channel, value],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::ChannelRecv => {
+                let channel = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                if !matches!(self.resolve_ty(&channel.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T138", "`channel.recv` expects a channel handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ChannelRecv),
+                        args: vec![channel],
+                    },
+                    Ty::I64,
                     span,
                 ));
             }

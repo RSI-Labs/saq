@@ -946,6 +946,7 @@ impl fmt::Display for Type {
 /// Well-known effect names from the specification.
 pub const BUILTIN_EFFECTS: &[&str] = &[
     "pure", "io", "network", "state", "alloc", "process", "unsafe", "time", "random", "ffi",
+    "thread", "sync",
 ];
 
 pub fn is_builtin_effect(name: &str) -> bool {

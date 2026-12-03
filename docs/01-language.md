@@ -494,7 +494,7 @@ fn add(a: i64, b: i64) -> i64 effect pure { return a + b; }
 ```
 
 Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
-`time`, `random`, `ffi`.
+`time`, `random`, `ffi`, `thread`, `sync`.
 
 - Private functions may omit effects and are inferred from the call graph.
 - Public module-level functions with effectful behavior must declare them. `main`
@@ -503,6 +503,37 @@ Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
 - `pure` means no effects.
 - Contracts and effect policy are included in interface metadata.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
+
+### Standard library I/O, threads and synchronization
+
+```saq
+import std.io;
+import std.thread;
+import std.sync;
+
+print(std.io.file_exists("/tmp/data.txt"));
+print(std.io.write_file("/tmp/data.txt", "hello"));
+print(std.io.read_file("/tmp/data.txt"));
+
+fn worker() -> i64 effect pure { return 42; }
+let task = std.thread.spawn(worker);
+print(std.thread.join(task));
+
+let channel = std.sync.channel();
+std.sync.send(&channel, 7);
+print(std.sync.recv(&channel));
+
+let mutex = std.sync.mutex();
+std.sync.lock(&mutex);
+std.sync.unlock(&mutex);
+```
+
+`std.io.read_file` returns an empty string on failure; `write_file` and
+`file_exists` return `bool`. Threads use the macOS/POSIX runtime
+(`pthread_create`/`pthread_join`); channels are unbounded and block on receive;
+mutexes are recursive-free POSIX mutexes. These APIs report `[io]`, `[thread]`
+and `[sync]` effects. The current runtime is macOS/POSIX-first; Windows symbols
+are link stubs only.
 
 ## Contracts
 

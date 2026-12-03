@@ -117,6 +117,17 @@ static void saq_os_yield(void) {
 static void saq_os_sleep_ms(unsigned milliseconds) {
     Sleep((DWORD)milliseconds);
 }
+/* The std.thread/std.sync runtime is currently macOS/POSIX-only. These
+   symbols keep cross-target objects linkable; using them on Windows aborts. */
+void *saq_std_thread_spawn(void *function) { (void)function; return NULL; }
+long long saq_std_thread_join(void *handle) { (void)handle; return 0; }
+void *saq_std_mutex_new(void) { return NULL; }
+void saq_std_mutex_lock(void *mutex) { (void)mutex; }
+void saq_std_mutex_unlock(void *mutex) { (void)mutex; }
+void *saq_std_channel_new(void) { return NULL; }
+void saq_std_channel_send(void *channel, long long value) { (void)channel; (void)value; }
+long long saq_std_channel_recv(void *channel) { (void)channel; return 0; }
+
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {
     pthread_mutex_lock(mutex);
@@ -1244,6 +1255,208 @@ int saq_read_line(char *buffer, unsigned long long capacity) {
     }
     return (int)length;
 }
+
+
+static char *saq_path_copy(const char *path, unsigned long long length) {
+    char *copy = (char *)malloc((size_t)length + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    if (length > 0) {
+        memcpy(copy, path, (size_t)length);
+    }
+    copy[length] = '\0';
+    return copy;
+}
+
+char *saq_file_read(const char *path, unsigned long long path_len, unsigned long long *out_len) {
+    *out_len = 0;
+    char *name = saq_path_copy(path, path_len);
+    if (name == NULL) {
+        return NULL;
+    }
+    FILE *file = fopen(name, "rb");
+    free(name);
+    if (file == NULL) {
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    long size = ftell(file);
+    if (size < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    char *data = (char *)saq_alloc((unsigned long long)size > 0 ? (unsigned long long)size : 1);
+    size_t read = fread(data, 1, (size_t)size, file);
+    fclose(file);
+    if (read != (size_t)size) {
+        saq_free(data);
+        return NULL;
+    }
+    *out_len = (unsigned long long)size;
+    return data;
+}
+
+int saq_file_write(const char *path, unsigned long long path_len, const char *data, unsigned long long data_len) {
+    char *name = saq_path_copy(path, path_len);
+    if (name == NULL) {
+        return 0;
+    }
+    FILE *file = fopen(name, "wb");
+    free(name);
+    if (file == NULL) {
+        return 0;
+    }
+    size_t written = fwrite(data, 1, (size_t)data_len, file);
+    int ok = fclose(file) == 0 && written == (size_t)data_len;
+    return ok;
+}
+
+int saq_file_exists(const char *path, unsigned long long path_len) {
+    char *name = saq_path_copy(path, path_len);
+    if (name == NULL) {
+        return 0;
+    }
+    FILE *file = fopen(name, "rb");
+    free(name);
+    if (file == NULL) {
+        return 0;
+    }
+    fclose(file);
+    return 1;
+}
+
+#if !defined(_WIN32)
+typedef struct SaqThreadHandle {
+    pthread_t thread;
+    long long (*function)(void);
+    long long result;
+} SaqThreadHandle;
+
+static void *saq_thread_entry(void *argument) {
+    SaqThreadHandle *handle = (SaqThreadHandle *)argument;
+    handle->result = handle->function();
+    return NULL;
+}
+
+void *saq_std_thread_spawn(void *function) {
+    if (function == NULL) {
+        return NULL;
+    }
+    SaqThreadHandle *handle = (SaqThreadHandle *)calloc(1, sizeof(SaqThreadHandle));
+    if (handle == NULL) {
+        return NULL;
+    }
+    handle->function = (long long (*)(void))function;
+    if (pthread_create(&handle->thread, NULL, saq_thread_entry, handle) != 0) {
+        free(handle);
+        return NULL;
+    }
+    return handle;
+}
+
+long long saq_std_thread_join(void *raw) {
+    if (raw == NULL) {
+        return 0;
+    }
+    SaqThreadHandle *handle = (SaqThreadHandle *)raw;
+    pthread_join(handle->thread, NULL);
+    long long result = handle->result;
+    free(handle);
+    return result;
+}
+
+void *saq_std_mutex_new(void) {
+    pthread_mutex_t *mutex = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+    if (mutex == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(mutex, NULL) != 0) {
+        free(mutex);
+        return NULL;
+    }
+    return mutex;
+}
+
+void saq_std_mutex_lock(void *raw) {
+    if (raw != NULL) {
+        pthread_mutex_lock((pthread_mutex_t *)raw);
+    }
+}
+
+void saq_std_mutex_unlock(void *raw) {
+    if (raw != NULL) {
+        pthread_mutex_unlock((pthread_mutex_t *)raw);
+    }
+}
+
+typedef struct SaqChannelNode {
+    long long value;
+    struct SaqChannelNode *next;
+} SaqChannelNode;
+
+typedef struct SaqChannel {
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    SaqChannelNode *head;
+    SaqChannelNode *tail;
+} SaqChannel;
+
+void *saq_std_channel_new(void) {
+    SaqChannel *channel = (SaqChannel *)calloc(1, sizeof(SaqChannel));
+    if (channel == NULL) {
+        return NULL;
+    }
+    pthread_mutex_init(&channel->mutex, NULL);
+    pthread_cond_init(&channel->condition, NULL);
+    return channel;
+}
+
+void saq_std_channel_send(void *raw, long long value) {
+    if (raw == NULL) {
+        return;
+    }
+    SaqChannel *channel = (SaqChannel *)raw;
+    SaqChannelNode *node = (SaqChannelNode *)calloc(1, sizeof(SaqChannelNode));
+    if (node == NULL) {
+        saq_process_abort();
+    }
+    node->value = value;
+    pthread_mutex_lock(&channel->mutex);
+    if (channel->tail == NULL) {
+        channel->head = node;
+        channel->tail = node;
+    } else {
+        channel->tail->next = node;
+        channel->tail = node;
+    }
+    pthread_cond_signal(&channel->condition);
+    pthread_mutex_unlock(&channel->mutex);
+}
+
+long long saq_std_channel_recv(void *raw) {
+    if (raw == NULL) {
+        return 0;
+    }
+    SaqChannel *channel = (SaqChannel *)raw;
+    pthread_mutex_lock(&channel->mutex);
+    while (channel->head == NULL) {
+        pthread_cond_wait(&channel->condition, &channel->mutex);
+    }
+    SaqChannelNode *node = channel->head;
+    channel->head = node->next;
+    if (channel->head == NULL) {
+        channel->tail = NULL;
+    }
+    pthread_mutex_unlock(&channel->mutex);
+    long long value = node->value;
+    free(node);
+    return value;
+}
+#endif
 
 double saq_sqrt_f64(double value) { return __builtin_sqrt(value); }
 float saq_sqrt_f32(float value) { return __builtin_sqrtf(value); }

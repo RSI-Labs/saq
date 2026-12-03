@@ -180,6 +180,38 @@ impl<'a> Backend<'a> {
     fn predeclare_runtime(&mut self) {
         for (name, signature) in [
             ("saq_print_i64", "declare void @saq_print_i64(i64)"),
+            ("saq_file_read", "declare ptr @saq_file_read(ptr, i64, ptr)"),
+            (
+                "saq_file_write",
+                "declare i32 @saq_file_write(ptr, i64, ptr, i64)",
+            ),
+            ("saq_file_exists", "declare i32 @saq_file_exists(ptr, i64)"),
+            (
+                "saq_std_thread_spawn",
+                "declare ptr @saq_std_thread_spawn(ptr)",
+            ),
+            (
+                "saq_std_thread_join",
+                "declare i64 @saq_std_thread_join(ptr)",
+            ),
+            ("saq_std_mutex_new", "declare ptr @saq_std_mutex_new()"),
+            (
+                "saq_std_mutex_lock",
+                "declare void @saq_std_mutex_lock(ptr)",
+            ),
+            (
+                "saq_std_mutex_unlock",
+                "declare void @saq_std_mutex_unlock(ptr)",
+            ),
+            ("saq_std_channel_new", "declare ptr @saq_std_channel_new()"),
+            (
+                "saq_std_channel_send",
+                "declare void @saq_std_channel_send(ptr, i64)",
+            ),
+            (
+                "saq_std_channel_recv",
+                "declare i64 @saq_std_channel_recv(ptr)",
+            ),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -5656,6 +5688,136 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     self.emit("call void @saq_print_newline()");
                 }
                 Ok(Value::void())
+            }
+            Intrinsic::FileRead => {
+                let path = self.gen_expr(&args[0])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_file_read(ptr {path_ptr}, i64 {path_len}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                self.drop_string_value(&path)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::FileWrite => {
+                let path = self.gen_expr(&args[0])?;
+                let contents = self.gen_expr(&args[1])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let (data_ptr, data_len) = self.string_parts(&contents)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_file_write(ptr {path_ptr}, i64 {path_len}, ptr {data_ptr}, i64 {data_len})"
+                ));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp ne i32 {status}, 0"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = zext i1 {ok} to i8"));
+                self.drop_string_value(&path)?;
+                self.drop_string_value(&contents)?;
+                Ok(Value {
+                    repr: byte,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::FileExists => {
+                let path = self.gen_expr(&args[0])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_file_exists(ptr {path_ptr}, i64 {path_len})"
+                ));
+                let exists = self.temp();
+                self.emit(&format!("{exists} = icmp ne i32 {status}, 0"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = zext i1 {exists} to i8"));
+                self.drop_string_value(&path)?;
+                Ok(Value {
+                    repr: byte,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::ThreadSpawn => {
+                let worker = self.gen_expr(&args[0])?;
+                let handle = self.temp();
+                self.emit(&format!(
+                    "{handle} = call ptr @saq_std_thread_spawn(ptr {})",
+                    worker.repr
+                ));
+                Ok(Value {
+                    repr: handle,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::ThreadJoin => {
+                let handle = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_thread_join(ptr {})",
+                    handle.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::MutexNew | Intrinsic::ChannelNew => {
+                let result = self.temp();
+                let symbol = if intrinsic == Intrinsic::MutexNew {
+                    "saq_std_mutex_new"
+                } else {
+                    "saq_std_channel_new"
+                };
+                self.emit(&format!("{result} = call ptr @{symbol}()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::MutexLock | Intrinsic::MutexUnlock => {
+                let handle = self.gen_expr(&args[0])?;
+                let symbol = if intrinsic == Intrinsic::MutexLock {
+                    "saq_std_mutex_lock"
+                } else {
+                    "saq_std_mutex_unlock"
+                };
+                self.emit(&format!("call void @{symbol}(ptr {})", handle.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::ChannelSend => {
+                let channel = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let value = self.coerce_to_i64(&value)?;
+                self.emit(&format!(
+                    "call void @saq_std_channel_send(ptr {}, i64 {value})",
+                    channel.repr
+                ));
+                Ok(Value::void())
+            }
+            Intrinsic::ChannelRecv => {
+                let channel = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_channel_recv(ptr {})",
+                    channel.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
             }
             Intrinsic::Panic => {
                 let value = self.gen_expr(&args[0])?;

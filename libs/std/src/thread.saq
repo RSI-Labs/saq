@@ -1,0 +1,13 @@
+module std.thread;
+
+export struct Thread {
+    raw: *u8;
+}
+
+export fn spawn(worker: fn() -> i64) -> Thread effect [thread] {
+    return Thread { raw: __thread_spawn(worker) };
+}
+
+export fn join(handle: Thread) -> i64 effect [thread] {
+    return __thread_join(handle.raw);
+}
