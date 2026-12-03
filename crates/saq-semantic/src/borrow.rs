@@ -6468,6 +6468,35 @@ mod linear_solver_tests {
     }
 
     #[test]
+    fn proves_chain_with_seven_plus_locals() {
+        let mut assumptions = Vec::new();
+        for slot in 0..8u32 {
+            assumptions.push(fact(&[(slot, 1), (slot + 1, -1)], InferredCompareOp::Le, 0));
+        }
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(0, 1), (8, -1)], InferredCompareOp::Le, 0)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(8, 1), (0, -1)], InferredCompareOp::Ge, 0)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(0, 1), (8, -1)], InferredCompareOp::Lt, 0)
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn leaves_satisfiable_queries_unknown() {
         assert_eq!(
             affine_implies(&[], &fact(&[(1, 1)], InferredCompareOp::Le, 5)),

@@ -263,7 +263,9 @@ exported library function, and rejects the incorrect `+ 2` postcondition with
 against `old(*a)`/`old(*b)` and rejects the wrong snapshot postcondition.
 `static_linear_implication_contract_verification` exercises the
 Fourier-Motzkin linear solver through a cross-module `requires a + 1 <= c`
-check guarded by `a <= b && b + 1 <= c`, plus a negative unguarded call.
+check guarded by `a <= b && b + 1 <= c`, plus a negative unguarded call. The
+solver unit tests include a nine-local chain
+(`proves_chain_with_seven_plus_locals`).
 Static-contract coverage (`static_precondition_verification`,
 `static_postcondition_verification`, `static_loop_invariant_contract_verification`)
 verifies non-constant cross-module preconditions at call sites (guarded dynamic
@@ -402,7 +404,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 215 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 216 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -437,7 +439,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | lsp | 9 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 5 (fmt, fmt options, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 216 Rust test functions (215 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 217 Rust test functions (216 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
@@ -482,7 +484,7 @@ developer environment and LLVM/clang. It executes `cargo test --workspace
 and builds/runs `examples/hello.saq`. `scripts/windows-native-smoke.ps1` writes
 logs plus `evidence.json` under `artifacts/windows`; the workflow uploads the
 `windows-native-evidence` artifact even on failure. The first successful run
-(47016995640) is summarized in `evidence/windows-native/`; it reports
+(47022372361) is summarized in `evidence/windows-native/`; it reports
 `saq test . -> 62 passed, 0 failed` and a successful `hello.exe`. See
 `docs/windows-ci.md`.
 

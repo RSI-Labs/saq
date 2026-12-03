@@ -310,7 +310,8 @@ lifetimes that are not tied to a matching parameter (`B014`).
   interval bounds, local-local relations, and linear inequalities. A small
   Fourier-Motzkin decision procedure proves implications that need several
   facts to combine (for example `a <= b` and `b + 1 <= c` imply
-  `a + 1 <= c`), including equalities derived from opposite inequalities.
+  `a + 1 <= c`), including equalities derived from opposite inequalities and
+  chains over nine or more locals.
   Call-site queries rename callee parameters to fresh slots and substitute the
   caller's affine arguments, avoiding `LocalId` capture. The procedure returns
   `unknown` on nonlinear terms, disequalities, overflow, or an oversized

@@ -18,7 +18,7 @@ Zig's MinGW CRT, and links a PE32+ executable. It proves the runtime/port and
 ABI link path, but cannot replace native Windows execution; the GitHub workflow
 is the native execution path.
 
-Verified run: https://github.com/RSI-Labs/saq/actions/runs/47016995640
+Verified run: https://github.com/RSI-Labs/saq/actions/runs/47022372361
 (`windows-latest`, clang 20.1.8 with MSVC CRT).
 
 ```text
