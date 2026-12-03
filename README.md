@@ -101,6 +101,7 @@ local = { path = "../local", version = "0.1.0" }
 - 只改动 main 时，未变模块 object 直接复用；
 - 支持 source-level `effect_policy { allow [...] ; deny [...] ; }`，按 module 静态检查 effects（allow 违例 `E007`、deny 违例 `E006`、未知 effect `S033`），并与 manifest 的 `allowed_effects`/`denied_effects` 独立叠加；
 - 支持受限的自定义 `Drop` 接口：`trait Drop { fn drop(self: &mut Self) -> void; }` + concrete struct impl，custom drop 在字段析构前执行，locals 按声明逆序析构；generic/enum Drop impl 和错误签名分别报告 `S061`/`S060`；
+- static contract verifier 支持 bounded `forall i in 0..N: <heap predicate>`（N 必须为编译期常量，展开上限 64），可跨模块证明 `*ref` heap cell 谓词；非静态边界报 T141，false 后置条件报 T125；
 - 支持 `std.fs.FileSystem` capability：`std.fs.open(root)` 创建受限 capability，`read_file/write_file/is_allowed` 强制路径在 root 下，`../` 和 root 外绝对路径被拒绝；api 必须传入 `&FileSystem`，配合 source-level effect policy；
 - stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）、process（`std.process.id/run/exit`）、shared memory（`std.shared.create/open/read/write/close/unlink`）和 network（`std.net.connect/send/recv/close/listen/accept/udp_socket/udp_bind/udp_send/udp_recv/udp_close`）API，使用 C11 atomics / POSIX shm / getaddrinfo+socket，effects 为 `[sync]`/`[process]`/`[network]`；
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
@@ -204,7 +205,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 252 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 256 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

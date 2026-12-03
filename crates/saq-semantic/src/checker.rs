@@ -762,6 +762,50 @@ impl<'a> FunctionChecker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, expected, span)
             }
+            ExprKind::Forall {
+                variable,
+                start,
+                end,
+                body,
+            } => {
+                let module = self.module().to_string();
+                let lower = eval_const_int(self.ctx, &module, start);
+                let upper = eval_const_int(self.ctx, &module, end);
+                let (Some(lower), Some(upper)) = (lower, upper) else {
+                    self.error(
+                        "T141",
+                        "quantifier bounds must be compile-time integers",
+                        start.span,
+                    );
+                    return HirExpr::new(HirExprKind::Bool(true), Ty::Bool, span);
+                };
+                if upper <= lower {
+                    return HirExpr::new(HirExprKind::Bool(true), Ty::Bool, span);
+                }
+                if upper - lower > 64 {
+                    self.error("T141", "quantifier range is limited to 64 elements", span);
+                    return HirExpr::new(HirExprKind::Bool(true), Ty::Bool, span);
+                }
+                let mut result = None;
+                for value in lower..upper {
+                    let substituted = substitute_quantified_expr(body, variable, value as u128);
+                    let hir = self.check_expr(&substituted, Some(&Ty::Bool));
+                    let hir = self.expect_bool(hir, substituted.span);
+                    result = Some(match result {
+                        None => hir,
+                        Some(previous) => HirExpr::new(
+                            HirExprKind::Binary {
+                                op: BinaryOp::And,
+                                lhs: Box::new(previous),
+                                rhs: Box::new(hir),
+                            },
+                            Ty::Bool,
+                            span,
+                        ),
+                    });
+                }
+                result.unwrap_or_else(|| HirExpr::new(HirExprKind::Bool(true), Ty::Bool, span))
+            }
             ExprKind::Block(block) => {
                 let hir = self.check_block(block, expected);
                 let ty = if hir.tail.is_none() && block_always_returns(&hir) {
@@ -7116,5 +7160,247 @@ fn eval_where_expr(expr: &Expr, consts: &BTreeMap<String, u64>) -> Option<i128> 
         }
         ExprKind::Cast { expr, .. } => eval_where_expr(expr, consts),
         _ => None,
+    }
+}
+
+fn substitute_quantified_expr(expr: &Expr, variable: &str, value: u128) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Name {
+            path,
+            type_args,
+            const_args,
+        } if path.segments.len() == 1 && path.last() == variable => ExprKind::Int {
+            value,
+            suffix: Some("i64".into()),
+        },
+        ExprKind::Int { value, suffix } => ExprKind::Int {
+            value: *value,
+            suffix: suffix.clone(),
+        },
+        ExprKind::Float { value, suffix } => ExprKind::Float {
+            value: *value,
+            suffix: suffix.clone(),
+        },
+        ExprKind::Bool(value) => ExprKind::Bool(*value),
+        ExprKind::Str(value) => ExprKind::Str(value.clone()),
+        ExprKind::Char(value) => ExprKind::Char(*value),
+        ExprKind::Name {
+            path,
+            type_args,
+            const_args,
+        } => ExprKind::Name {
+            path: path.clone(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
+        },
+        ExprKind::StructLit {
+            path,
+            type_args,
+            const_args,
+            fields,
+        } => ExprKind::StructLit {
+            path: path.clone(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
+            fields: fields
+                .iter()
+                .map(|field| FieldInit {
+                    name: field.name.clone(),
+                    value: substitute_quantified_expr(&field.value, variable, value),
+                    span: field.span,
+                })
+                .collect(),
+        },
+        ExprKind::Array(items) => ExprKind::Array(
+            items
+                .iter()
+                .map(|item| substitute_quantified_expr(item, variable, value))
+                .collect(),
+        ),
+        ExprKind::RepeatArray { value: item, count } => ExprKind::RepeatArray {
+            value: Box::new(substitute_quantified_expr(item, variable, value)),
+            count: Box::new(substitute_quantified_expr(count, variable, value)),
+        },
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(substitute_quantified_expr(expr, variable, value)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(substitute_quantified_expr(lhs, variable, value)),
+            rhs: Box::new(substitute_quantified_expr(rhs, variable, value)),
+        },
+        ExprKind::Assign {
+            op,
+            target,
+            value: rhs,
+        } => ExprKind::Assign {
+            op: *op,
+            target: Box::new(substitute_quantified_expr(target, variable, value)),
+            value: Box::new(substitute_quantified_expr(rhs, variable, value)),
+        },
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+            const_args,
+        } => ExprKind::Call {
+            callee: Box::new(substitute_quantified_expr(callee, variable, value)),
+            args: args
+                .iter()
+                .map(|arg| substitute_quantified_expr(arg, variable, value))
+                .collect(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
+        },
+        ExprKind::Field { base, name } => ExprKind::Field {
+            base: Box::new(substitute_quantified_expr(base, variable, value)),
+            name: name.clone(),
+        },
+        ExprKind::Index { base, index } => ExprKind::Index {
+            base: Box::new(substitute_quantified_expr(base, variable, value)),
+            index: Box::new(substitute_quantified_expr(index, variable, value)),
+        },
+        ExprKind::Cast { ty, expr } => ExprKind::Cast {
+            ty: ty.clone(),
+            expr: Box::new(substitute_quantified_expr(expr, variable, value)),
+        },
+        ExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => ExprKind::If {
+            condition: Box::new(substitute_quantified_expr(condition, variable, value)),
+            then_block: substitute_quantified_block(then_block, variable, value),
+            else_branch: else_branch
+                .as_ref()
+                .map(|branch| Box::new(substitute_quantified_expr(branch, variable, value))),
+        },
+        ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+            scrutinee: Box::new(substitute_quantified_expr(scrutinee, variable, value)),
+            arms: arms
+                .iter()
+                .map(|arm| MatchArm {
+                    pattern: arm.pattern.clone(),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|guard| substitute_quantified_expr(guard, variable, value)),
+                    body: substitute_quantified_expr(&arm.body, variable, value),
+                    span: arm.span,
+                })
+                .collect(),
+        },
+        ExprKind::Block(block) => {
+            ExprKind::Block(substitute_quantified_block(block, variable, value))
+        }
+        ExprKind::FnLit {
+            params,
+            ret,
+            captures,
+            body,
+            is_async,
+        } => ExprKind::FnLit {
+            params: params.clone(),
+            ret: ret.clone(),
+            captures: captures.clone(),
+            body: substitute_quantified_block(body, variable, value),
+            is_async: *is_async,
+        },
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => ExprKind::Range {
+            start: start
+                .as_ref()
+                .map(|start| Box::new(substitute_quantified_expr(start, variable, value))),
+            end: end
+                .as_ref()
+                .map(|end| Box::new(substitute_quantified_expr(end, variable, value))),
+            inclusive: *inclusive,
+        },
+        ExprKind::Unsafe(block) => {
+            ExprKind::Unsafe(substitute_quantified_block(block, variable, value))
+        }
+        ExprKind::Await(inner) => {
+            ExprKind::Await(Box::new(substitute_quantified_expr(inner, variable, value)))
+        }
+        ExprKind::Old(inner) => {
+            ExprKind::Old(Box::new(substitute_quantified_expr(inner, variable, value)))
+        }
+        ExprKind::Forall {
+            variable: nested,
+            start,
+            end,
+            body,
+        } => ExprKind::Forall {
+            variable: nested.clone(),
+            start: Box::new(substitute_quantified_expr(start, variable, value)),
+            end: Box::new(substitute_quantified_expr(end, variable, value)),
+            body: Box::new(substitute_quantified_expr(body, variable, value)),
+        },
+        ExprKind::ResultRef => ExprKind::ResultRef,
+        ExprKind::Unit => ExprKind::Unit,
+    };
+    Expr::new(kind, expr.span)
+}
+
+fn substitute_quantified_block(block: &Block, variable: &str, value: u128) -> Block {
+    Block {
+        statements: block
+            .statements
+            .iter()
+            .map(|statement| Stmt {
+                kind: match &statement.kind {
+                    StmtKind::Let {
+                        name,
+                        mutable,
+                        ty,
+                        init,
+                    } => StmtKind::Let {
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: ty.clone(),
+                        init: init
+                            .as_ref()
+                            .map(|init| substitute_quantified_expr(init, variable, value)),
+                    },
+                    StmtKind::Const {
+                        name,
+                        ty,
+                        value: init,
+                    } => StmtKind::Const {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        value: substitute_quantified_expr(init, variable, value),
+                    },
+                    StmtKind::Expr(expr) => {
+                        StmtKind::Expr(substitute_quantified_expr(expr, variable, value))
+                    }
+                    StmtKind::Return(returned) => StmtKind::Return(
+                        returned
+                            .as_ref()
+                            .map(|returned| substitute_quantified_expr(returned, variable, value)),
+                    ),
+                    StmtKind::Break => StmtKind::Break,
+                    StmtKind::Continue => StmtKind::Continue,
+                    StmtKind::While { condition, body } => StmtKind::While {
+                        condition: substitute_quantified_expr(condition, variable, value),
+                        body: substitute_quantified_block(body, variable, value),
+                    },
+                    StmtKind::For { .. } => statement.kind.clone(),
+                    StmtKind::Loop { body } => StmtKind::Loop {
+                        body: substitute_quantified_block(body, variable, value),
+                    },
+                },
+                span: statement.span,
+            })
+            .collect(),
+        tail: block
+            .tail
+            .as_ref()
+            .map(|tail| Box::new(substitute_quantified_expr(tail, variable, value))),
+        span: block.span,
     }
 }

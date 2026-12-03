@@ -580,6 +580,12 @@ pub enum ExprKind {
     Await(Box<Expr>),
     Old(Box<Expr>),
     ResultRef,
+    Forall {
+        variable: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
     Unit,
 }
 

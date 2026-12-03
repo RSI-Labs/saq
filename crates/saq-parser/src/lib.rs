@@ -1330,6 +1330,49 @@ impl Parser {
     }
 
     fn parse_contract_expr(&mut self) -> PResult<Expr> {
+        let start = self.pos;
+        if self.ident_text() == Some("forall") {
+            self.bump();
+            let (variable, _) = self.parse_ident("quantifier variable")?;
+            self.expect(&TokenKind::In, "`in` after quantifier variable")?;
+            let lower = self.parse_unary()?;
+            let inclusive = if self.eat(&TokenKind::DotDotEq) {
+                true
+            } else {
+                self.expect(&TokenKind::DotDot, "`..` in quantifier range")?;
+                false
+            };
+            let upper = self.parse_unary()?;
+            self.expect(&TokenKind::Colon, "`:` before quantifier body")?;
+            let body = self.parse_contract_expr()?;
+            let upper = if inclusive {
+                Expr::new(
+                    ExprKind::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(upper),
+                        rhs: Box::new(Expr::new(
+                            ExprKind::Int {
+                                value: 1,
+                                suffix: None,
+                            },
+                            self.previous_span(),
+                        )),
+                    },
+                    self.previous_span(),
+                )
+            } else {
+                upper
+            };
+            return Ok(Expr::new(
+                ExprKind::Forall {
+                    variable,
+                    start: Box::new(lower),
+                    end: Box::new(upper),
+                    body: Box::new(body),
+                },
+                self.span_since(start),
+            ));
+        }
         self.no_struct_init += 1;
         let result = self.parse_expr();
         self.no_struct_init -= 1;
@@ -3062,6 +3105,20 @@ fn f(x: i64) -> i64 {
                 op: UnaryOp::BitNot,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn parses_bounded_forall_contract() {
+        let module = parse_ok(
+            "module m; fn f(value: i64) -> i64 contract { ensures forall i in 0..3: value >= i; } { return value; }",
+        );
+        let Item::Fn(function) = &module.items[0] else {
+            panic!()
+        };
+        assert!(matches!(
+            function.contract.ensures[0].kind,
+            ExprKind::Forall { .. }
         ));
     }
 

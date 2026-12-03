@@ -326,6 +326,10 @@ lifetimes that are not tied to a matching parameter (`B014`).
   `type_drop_symbol` glue before field drops; user `Drop::drop` methods are
   link-normal functions, so cross-module drops resolve through their stable
   function symbols.
+- Bounded `forall` contract expressions are desugared into a conjunction with
+  integer literals before HIR construction; the static solver then reuses its
+  affine/heap-cell reasoning for each expansion. Bounds must be compile-time
+  integers and expansion is capped at 64 elements.
 - Heap predicates are lowered to symbolic heap cells for reference parameters:
   `*value` and `old(*value)` become tracked locals, and a `&mut` cell is related
   to its entry snapshot. This proves contracts such as

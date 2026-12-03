@@ -124,7 +124,8 @@ policy, not the local resolution/download/vendor path.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - General nonlinear affine invariants, unknown/interval coefficient symbols
-  beyond bounded interval multiplication, and quantified heap predicates.
+  beyond bounded interval multiplication, and quantified aggregate/array
+  predicates. Bounded `forall` over scalar and symbolic heap cells is covered.
 - Comment reflow (ordinary comments are skipped by the lexer) and LSP code
   actions/workspace-wide refactors beyond rename and formatting.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,

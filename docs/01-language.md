@@ -522,6 +522,25 @@ effect_policy {
   sandboxed I/O without a capability.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
 
+### Bounded quantified contracts
+
+Static contracts support a bounded universal quantifier:
+
+```saq
+fn bounded(value: i64) -> i64
+    contract {
+        requires value >= 2;
+        ensures forall i in 0..3: value >= i;
+    }
+{ return value; }
+```
+
+`forall i in a..b: P(i)` requires compile-time integer bounds, is expanded up
+to 64 elements, and can range over scalar locals and symbolic heap cells such
+as `forall i in 0..3: *value >= i`. Non-static bounds report `T141`; an
+unprovable quantified postcondition reports `T125`. Array-element and nested
+quantifiers are not covered.
+
 ### Custom Drop
 
 A struct may opt into custom destruction through a restricted `Drop` interface:
