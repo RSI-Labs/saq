@@ -562,8 +562,9 @@ The generated drop glue calls the user method before dropping the struct's
 fields; locals are dropped in reverse declaration order. Only concrete struct
 impls are accepted (`S061` otherwise); the trait method must be
 `fn drop(self: &mut Self) -> void` (`S060`). Effects declared on `Drop::drop`
-currently describe the explicit method body only; they are not propagated to
-implicit scope-exit drops.
+are propagated to functions that own values of the type and therefore drop
+them implicitly; an explicit signature missing such an effect reports `E008`.
+Inferred private functions and `main` receive the effect automatically.
 
 ### Standard library I/O, threads and synchronization
 

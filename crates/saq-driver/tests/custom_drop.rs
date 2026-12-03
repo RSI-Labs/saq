@@ -104,3 +104,27 @@ fn main() -> i64 { return 0; }
         result.diagnostics
     );
 }
+
+#[test]
+fn drop_effects_propagate_to_explicit_effect_signatures() {
+    let source = r#"module test.drop_effects;
+trait Drop { fn drop(self: &mut Self) -> void effect [io]; }
+struct Resource { value: i64; }
+impl Drop for Resource {
+    fn drop(self: &mut Resource) -> void effect [io] { print("drop\n"); }
+}
+export fn good() -> void effect [io] {
+    let resource = Resource { value: 1 };
+}
+export fn bad() -> void effect pure {
+    let resource = Resource { value: 2 };
+}
+fn main() -> i64 { return 0; }
+"#;
+    let result = compile_source("drop_effects.saq", source, &CompileOptions::default());
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "E008"),
+        "{:?}",
+        result.diagnostics
+    );
+}

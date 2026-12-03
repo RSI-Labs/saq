@@ -5,7 +5,7 @@
 //! point over HIR bodies, which are already name-resolved.
 
 use crate::hir::*;
-use crate::ty::Ty;
+use crate::ty::{Subst, Ty};
 use saq_common::{CompileOptions, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,6 +101,7 @@ pub fn check_effects(program: &mut HirProgram, options: &CompileOptions) -> Vec<
                 {
                     collect_expr_effects(expression, program, &mut effects, &mut calls);
                 }
+                collect_drop_effects(program, function, &mut effects, &mut Vec::new());
             }
             if let Some(function) = program.functions.get_mut(&id) {
                 if function.effects != effects {
@@ -131,6 +132,24 @@ pub fn check_effects(program: &mut HirProgram, options: &CompileOptions) -> Vec<
                 .chain(&function.contract.ensures)
             {
                 collect_expr_effects(expression, program, &mut effects, &mut calls);
+            }
+            let mut drop_effects = Vec::new();
+            collect_drop_effects(program, &function, &mut effects, &mut drop_effects);
+            for (effect, span) in &drop_effects {
+                if !function.effects.contains(effect) {
+                    diagnostics.push(with_path(
+                        Diagnostic::error(
+                            "E008",
+                            format!(
+                                "function `{}` drops a value whose Drop has effect `{effect}`, but does not declare it",
+                                function.name
+                            ),
+                        )
+                        .at(*span)
+                        .help(format!("add `effect [{effect}]` to the function signature")),
+                        &function,
+                    ));
+                }
             }
             for (effect, span, callee) in &calls {
                 if !function.effects.contains(effect) {
@@ -548,4 +567,154 @@ fn collect_expr_effects(
         }
         _ => {}
     }
+}
+
+fn collect_drop_effects(
+    program: &HirProgram,
+    function: &HirFunction,
+    effects: &mut BTreeSet<String>,
+    sites: &mut Vec<(String, Span)>,
+) {
+    for param in &function.params {
+        collect_drop_type(program, &param.ty, param.span, effects, sites, 0);
+    }
+    if let Some(body) = &function.body {
+        collect_drop_block(program, body, effects, sites);
+    }
+}
+
+fn collect_drop_block(
+    program: &HirProgram,
+    block: &HirBlock,
+    effects: &mut BTreeSet<String>,
+    sites: &mut Vec<(String, Span)>,
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { ty, .. } => {
+                collect_drop_type(program, ty, statement.span, effects, sites, 0);
+            }
+            HirStmtKind::Expr(expr) => collect_drop_expr(program, expr, effects, sites),
+            HirStmtKind::Return(Some(expr)) => collect_drop_expr(program, expr, effects, sites),
+            HirStmtKind::While { body, .. }
+            | HirStmtKind::For { body, .. }
+            | HirStmtKind::Loop { body } => collect_drop_block(program, body, effects, sites),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_drop_expr(program, tail, effects, sites);
+    }
+}
+
+fn collect_drop_expr(
+    program: &HirProgram,
+    expr: &HirExpr,
+    effects: &mut BTreeSet<String>,
+    sites: &mut Vec<(String, Span)>,
+) {
+    match &expr.kind {
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_drop_block(program, block, effects, sites)
+        }
+        HirExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_drop_block(program, then_block, effects, sites);
+            if let Some(branch) = else_branch {
+                collect_drop_expr(program, branch, effects, sites);
+            }
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                collect_drop_expr(program, &arm.body, effects, sites);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_drop_type(
+    program: &HirProgram,
+    ty: &Ty,
+    span: Span,
+    effects: &mut BTreeSet<String>,
+    sites: &mut Vec<(String, Span)>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    match ty {
+        Ty::Ref { .. } | Ty::Ptr(_) | Ty::Fn { .. } | Ty::Closure { .. } | Ty::Task(_) => {}
+        Ty::Struct(path) => {
+            if let Some(function) = custom_drop_function(program, ty) {
+                if let Some(drop) = program.functions.get(&function) {
+                    for effect in &drop.effects {
+                        effects.insert(effect.clone());
+                        if !sites.iter().any(|(existing, _)| existing == effect) {
+                            sites.push((effect.clone(), span));
+                        }
+                    }
+                }
+            }
+            if let Some(structure) = program
+                .structs
+                .get(&format!("{}::{}", path.module, path.name))
+            {
+                let inner = type_substitution(&structure.generics, &path.args);
+                for field in &structure.fields {
+                    collect_drop_type(
+                        program,
+                        &field.ty.substitute(&inner),
+                        span,
+                        effects,
+                        sites,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        Ty::Enum(path) => {
+            if let Some(enumeration) = program
+                .enums
+                .get(&format!("{}::{}", path.module, path.name))
+            {
+                let inner = type_substitution(&enumeration.generics, &path.args);
+                for variant in &enumeration.variants {
+                    for field in &variant.fields {
+                        collect_drop_type(
+                            program,
+                            &field.ty.substitute(&inner),
+                            span,
+                            effects,
+                            sites,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+        Ty::Array(element, _) => {
+            collect_drop_type(program, element, span, effects, sites, depth + 1)
+        }
+        Ty::Param(name) => {
+            let _ = name;
+        }
+        _ => {}
+    }
+}
+
+fn type_substitution(generics: &[GenericInfo], args: &[Ty]) -> Subst {
+    let mut subst = Subst::default();
+    for (generic, arg) in generics
+        .iter()
+        .filter(|generic| matches!(generic.kind, GenericKind::Type))
+        .zip(args)
+    {
+        subst.types.insert(generic.name.clone(), arg.clone());
+    }
+    subst
 }

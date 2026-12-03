@@ -133,15 +133,48 @@ pub fn compile_units(units: Vec<SourceUnit>, options: &CompileOptions) -> Compil
             None => parsed_ok = false,
         }
     }
+    let mut std_modules = std::collections::BTreeMap::new();
     for (module, unit) in std_sources() {
-        if present.contains(&module) {
-            continue;
-        }
         let output = parse_file(unit.path.clone(), &unit.source);
         diagnostics.extend(output.errors);
         match output.module {
-            Some(module) => modules.push(module),
+            Some(parsed) => {
+                std_modules.insert(module, parsed);
+            }
             None => parsed_ok = false,
+        }
+    }
+    // Only include standard-library modules reachable through explicit
+    // `import` edges. This keeps unused platform-specific APIs out of the
+    // generated program and its link closure.
+    let mut wanted = std::collections::BTreeSet::new();
+    let mut queue = modules
+        .iter()
+        .flat_map(|module| module.items.iter())
+        .filter_map(|item| match item {
+            saq_ast::Item::Import(import) => Some(import.path.display()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    while let Some(name) = queue.pop() {
+        if present.contains(&name) || !wanted.insert(name.clone()) {
+            continue;
+        }
+        let Some(module) = std_modules.get(&name) else {
+            continue;
+        };
+        for item in &module.items {
+            if let saq_ast::Item::Import(import) = item {
+                queue.push(import.path.display());
+            }
+        }
+    }
+    for name in wanted {
+        if present.contains(&name) {
+            continue;
+        }
+        if let Some(module) = std_modules.remove(&name) {
+            modules.push(module);
         }
     }
     if !parsed_ok || diagnostics.iter().any(Diagnostic::is_error) {

@@ -194,6 +194,10 @@ independently. The final link uses the root package's optimization. With
 module `ABI_VERSION`, so ABI-compatible objects can be reused across compiler
 releases; source/interface hashes and the remote interface check still apply.
 
+Standard-library modules are included only when reachable from explicit
+`import` edges, so unused platform-specific APIs do not enter the codegen/link
+closure.
+
 ## Compilation and reuse
 
 - Cache lookup checks `module.o`; a hit requires no parser/typechecker restart

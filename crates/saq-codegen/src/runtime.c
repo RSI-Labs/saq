@@ -123,41 +123,6 @@ static void saq_os_yield(void) {
 static void saq_os_sleep_ms(unsigned milliseconds) {
     Sleep((DWORD)milliseconds);
 }
-/* The std.thread/std.sync runtime is currently macOS/POSIX-only. These
-   symbols keep cross-target objects linkable; using them on Windows aborts. */
-void *saq_std_thread_spawn(void *function) { (void)function; return NULL; }
-long long saq_std_thread_join(void *handle) { (void)handle; return 0; }
-void *saq_std_mutex_new(void) { return NULL; }
-void saq_std_mutex_lock(void *mutex) { (void)mutex; }
-void saq_std_mutex_unlock(void *mutex) { (void)mutex; }
-void *saq_std_channel_new(void) { return NULL; }
-void saq_std_channel_send(void *channel, long long value) { (void)channel; (void)value; }
-long long saq_std_channel_recv(void *channel) { (void)channel; return 0; }
-void *saq_std_atomic_new(long long initial) { (void)initial; return NULL; }
-long long saq_std_atomic_load(void *atomic) { (void)atomic; return 0; }
-void saq_std_atomic_store(void *atomic, long long value) { (void)atomic; (void)value; }
-long long saq_std_atomic_add(void *atomic, long long value) { (void)atomic; (void)value; return 0; }
-long long saq_std_atomic_swap(void *atomic, long long value) { (void)atomic; (void)value; return 0; }
-int saq_std_atomic_cas(void *atomic, long long expected, long long desired) { (void)atomic; (void)expected; (void)desired; return 0; }
-long long saq_std_process_id(void) { return 0; }
-long long saq_std_process_run(const char *command, unsigned long long length) { (void)command; (void)length; return -1; }
-void *saq_std_shm_create(const char *name, unsigned long long length, long long size) { (void)name; (void)length; (void)size; return NULL; }
-void *saq_std_shm_open(const char *name, unsigned long long length, long long size) { (void)name; (void)length; (void)size; return NULL; }
-long long saq_std_shm_read(void *base, long long index) { (void)base; (void)index; return 0; }
-void saq_std_shm_write(void *base, long long index, long long value) { (void)base; (void)index; (void)value; }
-void saq_std_shm_close(void *base, long long size) { (void)base; (void)size; }
-void saq_std_shm_unlink(const char *name, unsigned long long length) { (void)name; (void)length; }
-long long saq_std_net_connect(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
-long long saq_std_net_send(long long socket, const char *data, unsigned long long length) { (void)socket; (void)data; (void)length; return -1; }
-char *saq_std_net_recv(long long socket, long long max, unsigned long long *out_len) { (void)socket; (void)max; (void)out_len; return NULL; }
-void saq_std_net_close(long long socket) { (void)socket; }
-long long saq_std_net_listen(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
-long long saq_std_net_accept(long long socket) { (void)socket; return -1; }
-long long saq_std_udp_socket(void) { return -1; }
-long long saq_std_udp_bind(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
-long long saq_std_udp_send(long long socket, const char *host, unsigned long long host_len, long long port, const char *data, unsigned long long data_len) { (void)socket; (void)host; (void)host_len; (void)port; (void)data; (void)data_len; return -1; }
-char *saq_std_udp_recv(long long socket, long long max, unsigned long long *out_len) { (void)socket; (void)max; (void)out_len; return NULL; }
-void saq_std_udp_close(long long socket) { (void)socket; }
 
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {

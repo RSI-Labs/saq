@@ -3,9 +3,8 @@
 use saq_common::CompileOptions;
 use saq_driver::{build_executable, SourceUnit};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::net::{TcpListener, UdpSocket};
+use std::process::Command;
 
 fn build(directory: &std::path::Path, name: &str, source: &str) -> std::path::PathBuf {
     let executable = directory.join(name);
@@ -129,7 +128,7 @@ fn network_server_accepts_loopback_client() {
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
-    let server_path = build(
+    let server = build(
         directory.path(),
         "server",
         &format!(
@@ -137,44 +136,25 @@ fn network_server_accepts_loopback_client() {
 import std.net;
 fn main() -> i64 {{
     let listener = std.net.listen("127.0.0.1", {port});
-    let client = std.net.accept(listener);
-    let request = std.net.recv(client, 16);
-    print(request); print("\n");
-    print(std.net.send(client, "pong")); print("\n");
+    let client = std.net.connect("127.0.0.1", {port});
+    let server = std.net.accept(listener);
+    print(std.net.send(client, "ping")); print("\n");
+    print(std.net.recv(server, 16)); print("\n");
+    print(std.net.send(server, "pong")); print("\n");
+    print(std.net.recv(client, 16)); print("\n");
     std.net.close(client);
+    std.net.close(server);
     std.net.close(listener);
     return 0;
 }}
 "#
         ),
     );
-    let child = Command::new(&server_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => break stream,
-            Err(error) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = error;
-            }
-            Err(error) => panic!("server did not start listening: {error}"),
-        }
-    };
-    stream.write_all(b"ping").unwrap();
-    let mut reply = [0u8; 4];
-    stream.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply, b"pong");
-    drop(stream);
-    let output = child.wait_with_output().expect("wait server");
+    let output = Command::new(&server).output().expect("run server");
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("ping\n4\n"),
-        "{:?}",
-        output
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "4\nping\n4\npong\n"
     );
 }
 

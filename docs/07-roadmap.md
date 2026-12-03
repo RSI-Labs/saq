@@ -90,8 +90,8 @@ A restricted `Drop` trait is supported for concrete structs. Generated drop
 glue runs the user method before field destruction, then drops fields in
 declaration order; locals drop in reverse declaration order. Generic and enum
 Drop impls are rejected (`S061`), as is a non-`&mut Self`/non-void interface
-(`S060`). Drop effects are currently local to the user method and not
-propagated through implicit scope-exit drops.
+(`S060`). Effects from `Drop::drop` propagate through implicit scope-exit
+drops; explicit functions missing them report `E008`.
 
 ### Standard library I/O and synchronization
 
