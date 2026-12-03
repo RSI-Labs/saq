@@ -5529,3 +5529,96 @@ mathlib = {{ version = "{requirement}" }}
     handle_b.stop();
     handle_a.stop();
 }
+
+#[test]
+fn per_dependency_optimization_is_used_and_cached_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[build]
+optimization = "O3"
+
+[dependencies]
+mathlib = { path = "dep" }
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.math;
+export fn main() -> i64 {
+    print(lib.math.add(20, 22));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    write(
+        &root.join("dep/saq.toml"),
+        r#"[package]
+name = "mathlib"
+version = "0.1.0"
+entry = "src/math.saq"
+
+[build]
+optimization = "O0"
+"#,
+    );
+    write(
+        &root.join("dep/src/math.saq"),
+        r#"module lib.math;
+export fn add(a: i64, b: i64) -> i64 effect pure {
+    return a + b;
+}
+"#,
+    );
+
+    let mut project = Project::load(root).unwrap();
+    let options = local_options(root);
+    let executable = root.join("app");
+    let first = project.build(Some(executable.clone()), &options);
+    assert!(!first.has_errors(), "{:?}", first.diagnostics);
+    assert_eq!(run(&executable), "42\n");
+
+    let metadata = |module: &str| {
+        let info = first
+            .modules
+            .iter()
+            .find(|info| info.module == module)
+            .unwrap_or_else(|| panic!("missing module {module}"));
+        let path = options
+            .cache_dir
+            .join("modules")
+            .join(&info.action_key)
+            .join("metadata.json");
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let main = metadata("app.main");
+    let dependency = metadata("lib.math");
+    assert_eq!(main["optimization"], "O3", "{main}");
+    assert_eq!(dependency["optimization"], "O0", "{dependency}");
+    assert_ne!(
+        first
+            .modules
+            .iter()
+            .find(|info| info.module == "app.main")
+            .unwrap()
+            .action_key,
+        first
+            .modules
+            .iter()
+            .find(|info| info.module == "lib.math")
+            .unwrap()
+            .action_key
+    );
+
+    let second = project.build(Some(executable), &options);
+    assert!(!second.has_errors(), "{:?}", second.diagnostics);
+    assert_eq!(second.cache_hits, 2, "{:?}", second.modules);
+}

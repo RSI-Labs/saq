@@ -185,7 +185,11 @@ Default global cache: `~/.saq/cache` (`SAQ_CACHE_DIR` overrides).
 ```
 
 `metadata.json` records module, source/interface/action hashes, object hash,
-optimization, target, contract mode and compiler version. With
+optimization, target, contract mode and compiler version. Each module uses the
+`[build] optimization` of the package that defines it, so a path or registry
+dependency can build at `O0` while the root package builds at `O3`; the
+optimization is part of the module action key and both artifacts are cached
+independently. The final link uses the root package's optimization. With
 `shared_abi = true`, the compiler-version component is replaced by the stable
 module `ABI_VERSION`, so ABI-compatible objects can be reused across compiler
 releases; source/interface hashes and the remote interface check still apply.

@@ -95,7 +95,7 @@ local = { path = "../local", version = "0.1.0" }
 
 - 扫描项目与 path 依赖的 `src`，从 entry module 沿 import 图做拓扑排序；
 - 每个 module 独立生成 LLVM IR、编译 object，最终链接；
-- `ActionKey = hash(compiler version, module source hash, interface hash, transitive dependency source hash, optimization, target, contract mode, effect policy)`；
+- `ActionKey = hash(compiler version, module source hash, interface hash, transitive dependency source hash, optimization, target, contract mode, effect policy)`；每个模块使用其所属 package 的 `[build] optimization`，因此同一项目中 dependency 可以用 O0 而 root 用 O3，artifact/action key 独立缓存；
 - 本地全局 cache 默认在 `~/.saq/cache`（`SAQ_CACHE_DIR` 可覆盖）。每个 action 有 `module.o`、`module.ll`、`metadata.json`，object 同时进入 CAS；
 - 文件锁防止多个 Agent/进程重复编译同一 action；同进程/跨进程 double-check cache；
 - 只改动 main 时，未变模块 object 直接复用；
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 225 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 226 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

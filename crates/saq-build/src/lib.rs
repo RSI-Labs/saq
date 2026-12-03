@@ -117,6 +117,7 @@ pub struct Project {
     pub registry_downloads: usize,
     pub registry_cache_hits: usize,
     pub registry_roots: BTreeMap<String, PathBuf>,
+    pub module_optimizations: BTreeMap<String, Optimization>,
 }
 
 impl Project {
@@ -174,8 +175,15 @@ impl Project {
             registry_downloads: resolution.downloads,
             registry_cache_hits: resolution.cache_hits,
             registry_roots,
+            module_optimizations: BTreeMap::new(),
         };
         project.scan_package(&root, true, &mut BTreeSet::new());
+        let std_optimization = project
+            .build
+            .optimization
+            .as_deref()
+            .and_then(Optimization::parse)
+            .unwrap_or(Optimization::O2);
         for (module, unit) in saq_driver::std_sources() {
             if project.module_files.contains_key(&module) {
                 continue;
@@ -199,7 +207,10 @@ impl Project {
                 .module_files
                 .insert(module.clone(), unit.path.clone());
             project.sources.insert(module.clone(), unit.source.clone());
-            project.imports.insert(module, imports);
+            project.imports.insert(module.clone(), imports);
+            project
+                .module_optimizations
+                .insert(module, std_optimization);
         }
         project.find_entry()?;
         project.resolve_graph()?;
@@ -249,7 +260,7 @@ impl Project {
             }
         };
         let source_root = self.package_root(&canonical, &manifest);
-        self.scan_sources(&source_root);
+        self.scan_sources(&source_root, &manifest.build);
         for (name, spec) in &manifest.dependencies {
             if let Some(path) = spec.path() {
                 if path.is_empty() {
@@ -279,7 +290,7 @@ impl Project {
         }
     }
 
-    fn scan_sources(&mut self, root: &Path) {
+    fn scan_sources(&mut self, root: &Path, build: &BuildSettings) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(directory) = stack.pop() {
             let Ok(entries) = fs::read_dir(&directory) else {
@@ -320,9 +331,15 @@ impl Project {
                                 _ => None,
                             })
                             .collect();
+                        let optimization = build
+                            .optimization
+                            .as_deref()
+                            .and_then(Optimization::parse)
+                            .unwrap_or(Optimization::O2);
                         self.module_files.insert(name.clone(), path.clone());
                         self.imports.insert(name.clone(), imports);
-                        self.sources.insert(name, source);
+                        self.sources.insert(name.clone(), source);
+                        self.module_optimizations.insert(name, optimization);
                     }
                     self.diagnostics.extend(parsed.errors);
                 }
@@ -591,6 +608,10 @@ impl Project {
             }
         }
         for module in &self.order {
+            let mut module_options = compile_options.clone();
+            if let Some(optimization) = self.module_optimizations.get(module) {
+                module_options.optimization = *optimization;
+            }
             let interface = &interfaces[module];
             let interface_hash = interface.hash();
             let dependencies = transitive.get(module).cloned().unwrap_or_default();
@@ -599,7 +620,7 @@ impl Project {
                 &source_hashes[module],
                 &interface_hash,
                 &dependencies,
-                &compile_options,
+                &module_options,
             );
             let dependency_action_keys = self
                 .imports
@@ -665,7 +686,7 @@ impl Project {
                                         source_hash: source_hashes[module].clone(),
                                         interface_hash: interface_hash.clone(),
                                         object_hash: saq_common::hash_bytes(&bytes),
-                                        optimization: compile_options.optimization.as_str().into(),
+                                        optimization: module_options.optimization.as_str().into(),
                                         target: compile_options.target.triple.clone(),
                                         contracts: compile_options.contracts.as_str().into(),
                                         compiler_version: saq_common::compiler_version().into(),
@@ -711,7 +732,7 @@ impl Project {
                     interface,
                     &source_hashes[module],
                     &dependency_action_keys,
-                    &compile_options,
+                    &module_options,
                 );
                 action.key = action_key.clone();
                 match execute_remote_action(
@@ -742,7 +763,7 @@ impl Project {
                             source_hash: source_hashes[module].clone(),
                             interface_hash: interface_hash.clone(),
                             object_hash: saq_common::hash_bytes(&bytes),
-                            optimization: compile_options.optimization.as_str().into(),
+                            optimization: module_options.optimization.as_str().into(),
                             target: compile_options.target.triple.clone(),
                             contracts: compile_options.contracts.as_str().into(),
                             compiler_version: saq_common::compiler_version().into(),
@@ -770,7 +791,7 @@ impl Project {
                     }
                 }
             }
-            let codegen = saq_codegen::generate_module(&program, &compile_options, Some(module));
+            let codegen = saq_codegen::generate_module(&program, &module_options, Some(module));
             if codegen.has_errors() {
                 diagnostics.extend(codegen.diagnostics);
                 continue;
@@ -780,7 +801,7 @@ impl Project {
             if let Err(error) = saq_codegen::compile_object(
                 &codegen.ir,
                 &object_path,
-                compile_options.optimization,
+                module_options.optimization,
                 &[],
             ) {
                 diagnostics.push(Diagnostic::error(
@@ -795,7 +816,7 @@ impl Project {
                 source_hash: source_hashes[module].clone(),
                 interface_hash: interface_hash.clone(),
                 object_hash: file_hash(&object_path).unwrap_or_default(),
-                optimization: compile_options.optimization.as_str().into(),
+                optimization: module_options.optimization.as_str().into(),
                 target: compile_options.target.triple.clone(),
                 contracts: compile_options.contracts.as_str().into(),
                 compiler_version: saq_common::compiler_version().into(),
