@@ -599,6 +599,10 @@ FFI functions default to `effect [ffi]`; calls require `unsafe`.
 
 `@inline`, `@noinline`, `@cold`, `@deprecated("...")`, `@test` (`saq test`
 synthesizes a main for `@test fn` declarations when a file has no `main`),
-`@abi(frozen)`, `@abi(resilient)` are parsed and retained on declarations.
-`@inline`/attributes do not change semantics yet; they are available to future
-optimization passes and tooling.
+`@abi(frozen)`, `@abi(resilient)` select a struct's stable ABI policy.
+Public structs default to `resilient`; `@abi(frozen)` explicitly fixes field
+order and layout for source-less binary consumption. A resilient struct is
+opaque at the binary boundary and is rejected there with `B131` until the
+accessor ABI is implemented. Unknown ABI policies report `S059`. Other
+attributes are retained for optimization/tooling and do not change semantics
+yet.

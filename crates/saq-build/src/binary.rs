@@ -124,6 +124,12 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     }
     let mut source = format!("module {};\n", interface.module);
     for structure in &interface.structs {
+        if structure.abi == "resilient" {
+            return Err(format!(
+                "binary struct `{}` is resilient; stable binary access requires `@abi(frozen)`",
+                structure.name
+            ));
+        }
         if !structure.generics.is_empty() {
             return Err(format!(
                 "binary struct `{}` uses generics, which are not supported yet",

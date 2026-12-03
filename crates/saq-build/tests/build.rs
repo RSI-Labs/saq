@@ -5641,8 +5641,16 @@ optimization = "O2"
     write(
         &dep_root.join("src/math.saq"),
         r#"module lib.math;
+@abi(frozen)
+export struct Point { x: i64; y: i64; }
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
+}
+export fn make(x: i64, y: i64) -> Point effect pure {
+    return Point { x: x, y: y };
+}
+export fn sum(point: &Point) -> i64 effect pure {
+    return point.x + point.y;
 }
 "#,
     );
@@ -5698,9 +5706,10 @@ mathlib = { path = "../dep" }
         r#"module app.main;
 import lib.math;
 export fn main() -> i64 {
-    print(lib.math.add(20, 22));
+    let point = lib.math.make(20, 22);
+    print(lib.math.sum(&point));
     print("\n");
-    return 0;
+    return lib.math.add(0, 0);
 }
 "#,
     );
@@ -5714,6 +5723,10 @@ export fn main() -> i64 {
         .modules
         .iter()
         .any(|module| module.module == "lib.math"));
+
+    let interface: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bin_dir.join("lib.math.json")).unwrap()).unwrap();
+    assert_eq!(interface["structs"][0]["abi"], "frozen", "{interface}");
 
     let manifest_path = bin_dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -5744,5 +5757,20 @@ export fn main() -> i64 {
             .any(|diagnostic| diagnostic.code == "B132"),
         "{:?}",
         mismatch.diagnostics
+    );
+
+    manifest["target"] = serde_json::json!(saq_common::Target::host().triple);
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let mut interface: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bin_dir.join("lib.math.json")).unwrap()).unwrap();
+    interface["structs"][0]["abi"] = serde_json::json!("resilient");
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("resilient binary struct must require accessor ABI"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
     );
 }

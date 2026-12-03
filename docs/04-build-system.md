@@ -233,8 +233,10 @@ is absent, the build:
 
 The binary module's action key includes the interface hash, object hash,
 ABI/compiler metadata, target and optimization. The current stub generator
-supports non-generic functions, simple structs and no traits/consts/enums; those
-cases are rejected with `B131` rather than compiled unsafely.
+supports non-generic functions and simple structs marked `@abi(frozen)`; it
+rejects resilient structs, traits, consts, enums and generics with `B131`
+rather than compiled unsafely. Public structs default to `resilient` in the
+interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency
 

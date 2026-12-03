@@ -100,7 +100,7 @@ local = { path = "../local", version = "0.1.0" }
 - 文件锁防止多个 Agent/进程重复编译同一 action；同进程/跨进程 double-check cache；
 - 只改动 main 时，未变模块 object 直接复用；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
-- 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；
+- 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；struct 需显式 `@abi(frozen)` 才能在 binary boundary 暴露 layout，默认 `resilient` 会以 B131 拒绝；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
 - registry 依赖按 semver 选择最高兼容版本，解析结果写入 `saq.lock`，包含版本、BLAKE3 checksum、签名和依赖闭包；后续构建优先复用 lockfile 与 bundle cache；

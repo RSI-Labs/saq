@@ -59,6 +59,15 @@ as the defining build. This covers the stable-ABI consumption path for
 non-generic functions and simple structs; generic/trait/enum/const binary
 modules are intentionally rejected for now.
 
+### Struct ABI policy
+
+Public structs record `resilient` (default) or `frozen` in the module
+interface. Frozen structs expose a stable declaration-order layout and can be
+consumed from source-less binary modules. Resilient structs remain opaque at
+that boundary and are rejected until an accessor ABI is defined; internal
+source builds still use the native declaration-order layout. Unknown policies
+are rejected with `S059`.
+
 ### Registry, lockfile, signatures and vendor
 
 Registry dependencies use semver resolution, a deterministic JSON bundle

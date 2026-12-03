@@ -389,12 +389,17 @@ impl ProgramContext {
                 .collect();
             self.type_bounds = saved_bounds;
             self.type_generic_kinds = saved_kinds;
+            let abi = struct_abi_policy(&decl.attrs).unwrap_or_else(|message| {
+                self.error("S059", message, decl.span);
+                StructAbi::Resilient
+            });
             self.hir.structs.insert(
                 id.clone(),
                 HirStruct {
                     id,
                     module,
                     name: decl.name.clone(),
+                    abi,
                     generics,
                     fields,
                     invariants: Vec::new(),
@@ -2945,4 +2950,24 @@ fn type_satisfies_trait(
         _ if ty.contains_param() => true,
         _ => program.find_impl(trait_id, ty).is_some(),
     }
+}
+
+fn struct_abi_policy(attrs: &[saq_ast::Attribute]) -> Result<StructAbi, String> {
+    let mut policy = StructAbi::Resilient;
+    for attr in attrs {
+        if attr.name != "abi" {
+            continue;
+        }
+        let value = attr.args.first().map(String::as_str).unwrap_or("");
+        policy = match value {
+            "frozen" => StructAbi::Frozen,
+            "resilient" => StructAbi::Resilient,
+            other => {
+                return Err(format!(
+                    "unknown ABI policy `{other}`; expected `frozen` or `resilient`"
+                ))
+            }
+        };
+    }
+    Ok(policy)
 }

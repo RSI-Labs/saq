@@ -25,6 +25,7 @@ fn diagnostics_are_stable() {
     let cases = [
         Case { name: "type mismatch", source: "module m; fn main() -> i64 { let x: i64 = \"s\"; return 0; }", expected: "T001" },
         Case { name: "bitwise not requires integer", source: "module m; fn main() -> i64 { let x = ~true; return 0; }", expected: "T051" },
+        Case { name: "unknown abi policy", source: "module m; @abi(weird) struct S { x: i64; } fn main() -> i64 { return 0; }", expected: "S059" },
         Case { name: "use after move", source: "module m; struct U { s: string; } fn main() -> i64 { let a = U { s: \"x\" }; let b = a; print(a.s); return 0; }", expected: "B001" },
         Case { name: "mutable alias", source: "module m; fn main() -> i64 { let mut x: i64 = 1; let a = &mut x; let b = &x; *a = 2; print(b); return 0; }", expected: "B00" },
         Case { name: "branch return alias merge", source: "module m; fn branch_second(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 { let mut selected = first; if flag { selected = second; } return selected; } fn main() -> i64 { let mut first: i64 = 1; let mut second: i64 = 2; let selected = branch_second(true, &mut first, &mut second); *selected = 40; second = 42; print(second); print(selected); return 0; }", expected: "B004" },

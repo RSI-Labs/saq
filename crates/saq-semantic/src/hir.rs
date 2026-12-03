@@ -767,11 +767,19 @@ impl HirContract {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructAbi {
+    #[default]
+    Resilient,
+    Frozen,
+}
+
 #[derive(Clone, Debug)]
 pub struct HirStruct {
     pub id: StructId,
     pub module: String,
     pub name: String,
+    pub abi: StructAbi,
     pub generics: Vec<GenericInfo>,
     pub fields: Vec<HirField>,
     pub invariants: Vec<HirExpr>,

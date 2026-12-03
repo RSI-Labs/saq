@@ -126,6 +126,8 @@ pub struct InterfaceFunction {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct InterfaceStruct {
     pub name: String,
+    #[serde(default = "default_struct_abi")]
+    pub abi: String,
     pub fields: Vec<(String, String)>,
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -206,6 +208,10 @@ pub struct InterfaceMethodLifetime {
 pub struct InterfaceConst {
     pub name: String,
     pub ty: String,
+}
+
+fn default_struct_abi() -> String {
+    "resilient".to_string()
 }
 
 fn trait_bounds(
@@ -1064,6 +1070,11 @@ impl ModuleInterface {
             }
             structs.push(InterfaceStruct {
                 name: structure.name.clone(),
+                abi: match structure.abi {
+                    crate::hir::StructAbi::Frozen => "frozen",
+                    crate::hir::StructAbi::Resilient => "resilient",
+                }
+                .to_string(),
                 fields: structure
                     .fields
                     .iter()

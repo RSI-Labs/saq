@@ -118,8 +118,13 @@ The stable boundary records types by structural spelling. Current native layout:
 | closure | `{ fn ptr, env ptr }` |
 | async task | opaque `ptr` |
 
-Public structs currently use fixed field order. `@abi(frozen)`/`@abi(resilient)`
-attributes are parsed and retained; a future ABI pass can enforce layout policy.
+Public structs record an `abi` policy in the module interface. The default is
+`resilient`; `@abi(frozen)` marks a struct whose field order/layout is stable
+and therefore consumable from a source-less binary module. Source-level modules
+still use the same declaration-order native layout internally. At the stable
+binary boundary, resilient structs are opaque: the stub generator rejects them
+with `B131` until an accessor ABI is implemented. Unknown policies report
+`S059`.
 Non-contiguous trait-object upcasts keep the same `{ data, vtable }` layout; the
 vtable pointer may reference a process-lifetime remapped adapter produced by
 `saq_vtable_remap(source_vtable, target_key, index_array, count)`.
