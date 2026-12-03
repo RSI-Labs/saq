@@ -46,6 +46,21 @@ jobs:
           cargo build --workspace --release 2>&1 | Tee-Object artifacts/windows/cargo-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Diagnose Windows linker toolchain
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force artifacts/windows | Out-Null
+          $env:SAQ_CLANG = (Get-Command clang.exe).Source
+          Write-Host "clang=$env:SAQ_CLANG"
+          Write-Host "LIB=$env:LIB"
+          where.exe link.exe 2>&1 | Tee-Object artifacts/windows/where-link.log
+          Set-Content hello-diagnostic.c "int main(void) { return 0; }"
+          clang hello-diagnostic.c -o artifacts/windows/hello-diagnostic.exe -v 2>&1 | Tee-Object artifacts/windows/clang-c-link.log
+          if ($LASTEXITCODE -ne 0) { Write-Host "clang C link failed" }
+          & target/release/saq.exe build examples/hello.saq -o artifacts/windows/hello-saq.exe 2>&1 | Tee-Object artifacts/windows/saq-hello-build.log
+          Write-Host "saq build exit=$LASTEXITCODE"
+          if (Test-Path artifacts/windows/hello-saq.exe) { & artifacts/windows/hello-saq.exe 2>&1 | Tee-Object artifacts/windows/saq-hello-run.log }
+
       - name: Rust workspace tests
         run: |
           $env:SAQ_CLANG = (Get-Command clang.exe).Source
