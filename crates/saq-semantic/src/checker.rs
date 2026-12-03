@@ -3182,6 +3182,11 @@ impl<'a> FunctionChecker<'a> {
             "__udp_send" => Intrinsic::UdpSend,
             "__udp_recv" => Intrinsic::UdpRecv,
             "__udp_close" => Intrinsic::UdpClose,
+            "__fs_capability" => Intrinsic::FsCapability,
+            "__fs_read" => Intrinsic::FsRead,
+            "__fs_write" => Intrinsic::FsWrite,
+            "__fs_allowed" => Intrinsic::FsAllowed,
+            "__fs_close" => Intrinsic::FsClose,
             "panic" => Intrinsic::Panic,
             "exit" => Intrinsic::Exit,
             "assert" => Intrinsic::Assert,
@@ -3842,6 +3847,92 @@ impl<'a> FunctionChecker<'a> {
                     HirExprKind::Call {
                         target: CallTarget::Intrinsic(Intrinsic::UdpClose),
                         args: vec![socket],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::FsCapability => {
+                let root = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FsCapability),
+                        args: vec![root],
+                    },
+                    Ty::Ptr(Box::new(Ty::U8)),
+                    span,
+                ));
+            }
+            Intrinsic::FsRead | Intrinsic::FsAllowed => {
+                let capability = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let path = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                if !matches!(self.resolve_ty(&capability.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T140", "file capability expected", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![capability, path],
+                    },
+                    if intrinsic == Intrinsic::FsRead {
+                        Ty::String
+                    } else {
+                        Ty::Bool
+                    },
+                    span,
+                ));
+            }
+            Intrinsic::FsWrite => {
+                let capability = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let path = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let contents = args
+                    .get(2)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                if !matches!(self.resolve_ty(&capability.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T140", "file capability expected", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FsWrite),
+                        args: vec![capability, path, contents],
+                    },
+                    Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::FsClose => {
+                let capability = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::FsClose),
+                        args: vec![capability],
                     },
                     Ty::Void,
                     span,

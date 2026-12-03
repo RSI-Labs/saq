@@ -69,6 +69,14 @@ and binary reads; default-resilient structs remain opaque and are rejected at
 the binary boundary until annotated. Setters and non-scalar accessor fields
 remain future work. Unknown policies are rejected with `S059`.
 
+### FileSystem capability
+
+`std.fs.FileSystem` is an explicit capability created from a root path. Secure
+file APIs require `&FileSystem` and reject `..` or absolute paths outside the
+root with a lexical sandbox; effect policy can additionally deny `io`. This is
+compile-time capability checking plus a runtime path check, not a full OS
+sandbox or namespace isolation.
+
 ### Source-level effect policy
 
 Modules may declare `effect_policy { allow [...] ; deny [...] ; }`. The policy

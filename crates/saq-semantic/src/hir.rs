@@ -1158,6 +1158,11 @@ pub enum Intrinsic {
     UdpSend,
     UdpRecv,
     UdpClose,
+    FsCapability,
+    FsRead,
+    FsWrite,
+    FsAllowed,
+    FsClose,
 }
 
 impl Intrinsic {
@@ -1197,6 +1202,11 @@ impl Intrinsic {
             | Intrinsic::UdpSend
             | Intrinsic::UdpRecv
             | Intrinsic::UdpClose => &["network"],
+            Intrinsic::FsCapability
+            | Intrinsic::FsRead
+            | Intrinsic::FsWrite
+            | Intrinsic::FsAllowed
+            | Intrinsic::FsClose => &["io"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

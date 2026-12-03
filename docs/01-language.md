@@ -515,6 +515,11 @@ effect_policy {
   all effects are allowed; `deny` always wins. Violations report `E007`
   (not allowed) or `E006` (denied); unknown names report `S033`. Manifest
   `allowed_effects`/`denied_effects` are an additional, independent layer.
+- Capability types are explicit values: `std.fs.FileSystem` is created with
+  `std.fs.open(root)` and required by `std.fs.read_file/write_file/is_allowed`.
+  The capability enforces a lexical root sandbox (`..` and paths outside the
+  root are rejected); APIs require `&FileSystem`, so callers cannot perform
+  sandboxed I/O without a capability.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
 
 ### Custom Drop

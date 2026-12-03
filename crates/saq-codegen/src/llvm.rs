@@ -344,6 +344,23 @@ impl<'a> Backend<'a> {
                 "declare ptr @saq_std_udp_recv(i64, i64, ptr)",
             ),
             ("saq_std_udp_close", "declare void @saq_std_udp_close(i64)"),
+            (
+                "saq_std_fs_capability",
+                "declare ptr @saq_std_fs_capability(ptr, i64)",
+            ),
+            (
+                "saq_std_fs_read",
+                "declare ptr @saq_std_fs_read(ptr, ptr, i64, ptr)",
+            ),
+            (
+                "saq_std_fs_write",
+                "declare i32 @saq_std_fs_write(ptr, ptr, i64, ptr, i64)",
+            ),
+            (
+                "saq_std_fs_allowed",
+                "declare i32 @saq_std_fs_allowed(ptr, ptr, i64)",
+            ),
+            ("saq_std_fs_close", "declare void @saq_std_fs_close(ptr)"),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -6346,6 +6363,94 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let socket = self.gen_expr(&args[0])?;
                 let socket = self.coerce_to_i64(&socket)?;
                 self.emit(&format!("call void @saq_std_udp_close(i64 {socket})"));
+                Ok(Value::void())
+            }
+            Intrinsic::FsCapability => {
+                let root = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&root)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call ptr @saq_std_fs_capability(ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&root)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::FsRead => {
+                let capability = self.gen_expr(&args[0])?;
+                let path = self.gen_expr(&args[1])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_fs_read(ptr {}, ptr {path_ptr}, i64 {path_len}, ptr {out_len})",
+                    capability.repr
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                self.drop_string_value(&path)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::FsWrite => {
+                let capability = self.gen_expr(&args[0])?;
+                let path = self.gen_expr(&args[1])?;
+                let contents = self.gen_expr(&args[2])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let (data_ptr, data_len) = self.string_parts(&contents)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_std_fs_write(ptr {}, ptr {path_ptr}, i64 {path_len}, ptr {data_ptr}, i64 {data_len})",
+                    capability.repr
+                ));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp ne i32 {status}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = zext i1 {ok} to i8"));
+                self.drop_string_value(&path)?;
+                self.drop_string_value(&contents)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::FsAllowed => {
+                let capability = self.gen_expr(&args[0])?;
+                let path = self.gen_expr(&args[1])?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_std_fs_allowed(ptr {}, ptr {path_ptr}, i64 {path_len})",
+                    capability.repr
+                ));
+                let allowed = self.temp();
+                self.emit(&format!("{allowed} = icmp ne i32 {status}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = zext i1 {allowed} to i8"));
+                self.drop_string_value(&path)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::FsClose => {
+                let capability = self.gen_expr(&args[0])?;
+                self.emit(&format!(
+                    "call void @saq_std_fs_close(ptr {})",
+                    capability.repr
+                ));
                 Ok(Value::void())
             }
             Intrinsic::Panic => {

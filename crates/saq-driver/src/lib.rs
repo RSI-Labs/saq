@@ -83,6 +83,10 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             ),
         ),
         (
+            "std.fs".into(),
+            SourceUnit::new("<std>/fs.saq", include_str!("../../../libs/std/src/fs.saq")),
+        ),
+        (
             "std.math".into(),
             SourceUnit::new(
                 "<std>/math.saq",

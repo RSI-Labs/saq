@@ -1,0 +1,25 @@
+module std.fs;
+
+export struct FileSystem {
+    raw: *u8;
+}
+
+export fn open(root: string) -> FileSystem effect [io] {
+    return FileSystem { raw: __fs_capability(root) };
+}
+
+export fn read_file(fs: &FileSystem, path: string) -> string effect [io] {
+    return __fs_read(fs.raw, path);
+}
+
+export fn write_file(fs: &FileSystem, path: string, contents: string) -> bool effect [io] {
+    return __fs_write(fs.raw, path, contents);
+}
+
+export fn is_allowed(fs: &FileSystem, path: string) -> bool effect [io] {
+    return __fs_allowed(fs.raw, path);
+}
+
+export fn close(fs: FileSystem) -> void effect [io] {
+    __fs_close(fs.raw);
+}

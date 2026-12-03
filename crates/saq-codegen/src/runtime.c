@@ -1360,6 +1360,118 @@ int saq_file_exists(const char *path, unsigned long long path_len) {
     return 1;
 }
 
+
+typedef struct SaqFsCapability {
+    char *root;
+} SaqFsCapability;
+
+void *saq_std_fs_capability(const char *root, unsigned long long length) {
+    SaqFsCapability *capability = (SaqFsCapability *)calloc(1, sizeof(SaqFsCapability));
+    if (capability == NULL) {
+        return NULL;
+    }
+    while (length > 0 && root[length - 1] == '/') {
+        length -= 1;
+    }
+    capability->root = saq_path_copy(root, length);
+    if (capability->root == NULL) {
+        free(capability);
+        return NULL;
+    }
+    return capability;
+}
+
+static int saq_path_is_within_root(const char *root, const char *path) {
+    size_t root_len = strlen(root);
+    if (strstr(path, "..") != NULL) {
+        return 0;
+    }
+    if (path[0] == '/') {
+        if (strncmp(path, root, root_len) != 0) {
+            return 0;
+        }
+        return path[root_len] == '\0' || path[root_len] == '/';
+    }
+    return 1;
+}
+
+static char *saq_fs_full_path(SaqFsCapability *capability, const char *path) {
+    if (capability == NULL || capability->root == NULL) {
+        return NULL;
+    }
+    if (!saq_path_is_within_root(capability->root, path)) {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return saq_path_copy(path, strlen(path));
+    }
+    size_t root_len = strlen(capability->root);
+    size_t path_len = strlen(path);
+    char *full = (char *)malloc(root_len + path_len + 2);
+    if (full == NULL) {
+        return NULL;
+    }
+    memcpy(full, capability->root, root_len);
+    full[root_len] = '/';
+    memcpy(full + root_len + 1, path, path_len + 1);
+    return full;
+}
+
+int saq_std_fs_allowed(void *raw, const char *path, unsigned long long length) {
+    SaqFsCapability *capability = (SaqFsCapability *)raw;
+    if (capability == NULL) {
+        return 0;
+    }
+    char *name = saq_path_copy(path, length);
+    if (name == NULL) {
+        return 0;
+    }
+    int allowed = saq_path_is_within_root(capability->root, name);
+    free(name);
+    return allowed;
+}
+
+char *saq_std_fs_read(void *raw, const char *path, unsigned long long length, unsigned long long *out_len) {
+    *out_len = 0;
+    SaqFsCapability *capability = (SaqFsCapability *)raw;
+    char *name = saq_path_copy(path, length);
+    if (name == NULL) {
+        return NULL;
+    }
+    char *full = saq_fs_full_path(capability, name);
+    free(name);
+    if (full == NULL) {
+        return NULL;
+    }
+    char *data = saq_file_read(full, strlen(full), out_len);
+    free(full);
+    return data;
+}
+
+int saq_std_fs_write(void *raw, const char *path, unsigned long long length, const char *data, unsigned long long data_len) {
+    SaqFsCapability *capability = (SaqFsCapability *)raw;
+    char *name = saq_path_copy(path, length);
+    if (name == NULL) {
+        return 0;
+    }
+    char *full = saq_fs_full_path(capability, name);
+    free(name);
+    if (full == NULL) {
+        return 0;
+    }
+    int ok = saq_file_write(full, strlen(full), data, data_len);
+    free(full);
+    return ok;
+}
+
+void saq_std_fs_close(void *raw) {
+    SaqFsCapability *capability = (SaqFsCapability *)raw;
+    if (capability != NULL) {
+        free(capability->root);
+        free(capability);
+    }
+}
+
 #if !defined(_WIN32)
 typedef struct SaqThreadHandle {
     pthread_t thread;
