@@ -63,11 +63,12 @@ modules are intentionally rejected for now.
 
 Public structs record `resilient` (default) or `frozen` in the module
 interface. Frozen structs expose a stable declaration-order layout and can be consumed
-from source-less binary modules. Explicitly annotated resilient structs expose scalar and Copy non-scalar
+from source-less binary modules. Explicitly annotated resilient structs expose scalar, Copy and non-Copy
 fields through stable `saq_resilient_get_*`/`saq_resilient_set_*` accessors for
-cross-module and binary reads/writes; default-resilient structs remain opaque
-and are rejected at the binary boundary until annotated. Non-Copy accessors
-remain future work. Unknown policies are rejected with `S059`.
+cross-module and binary reads/writes. Non-Copy getters move the field and zero
+the source; setters drop the old field. Default-resilient structs remain opaque
+and are rejected at the binary boundary until annotated. Unknown policies are
+rejected with `S059`.
 
 ### FileSystem capability
 

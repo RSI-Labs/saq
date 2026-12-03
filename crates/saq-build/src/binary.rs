@@ -212,6 +212,7 @@ fn is_scalar_accessor_type(ty: &str) -> bool {
     matches!(
         ty,
         "bool"
+            | "string"
             | "i8"
             | "i16"
             | "i32"

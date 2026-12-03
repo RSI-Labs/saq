@@ -5647,6 +5647,8 @@ export struct Point { x: i64; y: i64; }
 export struct Counter { value: i64; }
 @abi(resilient)
 export struct Pair { values: [i64; 2]; }
+@abi(resilient)
+export struct Holder { label: string; }
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5661,6 +5663,9 @@ export fn make_counter(value: i64) -> Counter effect pure {
 }
 export fn make_pair() -> Pair effect pure {
     return Pair { values: [1, 2] };
+}
+export fn make_holder(value: string) -> Holder effect pure {
+    return Holder { label: value };
 }
 "#,
     );
@@ -5728,6 +5733,10 @@ export fn main() -> i64 {
     pair.values = [7, 8];
     print(pair.values[0]);
     print("\n");
+    let mut holder = lib.math.make_holder("old");
+    holder.label = "new";
+    print(holder.label);
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5737,7 +5746,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n41\n2\n7\n");
+    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n");
     assert!(result
         .modules
         .iter()
@@ -5818,7 +5827,7 @@ export fn main() -> i64 {
         .iter_mut()
         .find(|structure| structure["name"] == "Pair")
         .unwrap();
-    pair["fields"][0][1] = serde_json::json!("string");
+    pair["fields"][0][1] = serde_json::json!("MissingType");
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
         Ok(_) => panic!("non-Copy resilient field must be rejected"),
@@ -5859,6 +5868,10 @@ export fn main() -> i64 {
     pair.values = [7, 8];
     print(pair.values[0]);
     print("\n");
+    let mut holder = lib.r.holder("old");
+    holder.label = "new";
+    print(holder.label);
+    print("\n");
     return 0;
 }
 "#,
@@ -5878,11 +5891,16 @@ entry = "src/lib.saq"
 export struct Counter { value: i64; }
 @abi(resilient)
 export struct Pair { values: [i64; 2]; }
+@abi(resilient)
+export struct Holder { label: string; }
 export fn make(value: i64) -> Counter effect pure {
     return Counter { value: value };
 }
 export fn pair() -> Pair effect pure {
     return Pair { values: [1, 2] };
+}
+export fn holder(value: string) -> Holder effect pure {
+    return Holder { label: value };
 }
 "#,
     );
@@ -5890,5 +5908,5 @@ export fn pair() -> Pair effect pure {
     let executable = root.join("app");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "41\n2\n7\n");
+    assert_eq!(run(&executable), "41\n2\n7\nnew\n");
 }

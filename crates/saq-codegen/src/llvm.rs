@@ -205,9 +205,6 @@ impl<'a> Backend<'a> {
                 }
             };
             for (index, field) in structure.fields.iter().enumerate() {
-                if !is_copy_accessor_ty(&field.ty) {
-                    continue;
-                }
                 let field_ty = match layout::llvm_ty(self.program, &field.ty, &Subst::default()) {
                     Ok(ty) => ty,
                     Err(message) => {
@@ -217,20 +214,34 @@ impl<'a> Backend<'a> {
                 };
                 let symbol =
                     resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
-                let _ = writeln!(
-                    self.definitions,
-                    "define {field_ty} @{symbol}(ptr %self){attrs}{{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n  ret {field_ty} %value\n}}\n",
-                    attrs = ""
+                let mut getter = format!(
+                    "define {field_ty} @{symbol}(ptr %self){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n"
                 );
-                if field.ty.is_copy() {
-                    let setter =
-                        resilient_setter_symbol(&structure.module, &structure.name, &field.name);
-                    let _ = writeln!(
-                        self.definitions,
-                        "define void @{setter}(ptr %self, {field_ty} %value){attrs}{{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  store {field_ty} %value, ptr %field\n  ret void\n}}\n",
-                        attrs = ""
-                    );
+                if !field.ty.is_copy() {
+                    getter.push_str(&format!("  store {field_ty} zeroinitializer, ptr %field\n"));
                 }
+                getter.push_str(&format!("  ret {field_ty} %value\n}}\n"));
+                self.definitions.push_str(&getter);
+
+                let setter =
+                    resilient_setter_symbol(&structure.module, &structure.name, &field.name);
+                let drop_symbol = match self.ensure_drop_symbol(&field.ty) {
+                    Ok(symbol) => symbol,
+                    Err(message) => {
+                        self.error("G015", message, field.span);
+                        None
+                    }
+                };
+                let mut setter_body = format!(
+                    "define void @{setter}(ptr %self, {field_ty} %value){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n"
+                );
+                if let Some(drop_symbol) = drop_symbol {
+                    setter_body.push_str(&format!("  call void @{drop_symbol}(ptr %field)\n"));
+                }
+                setter_body.push_str(&format!(
+                    "  store {field_ty} %value, ptr %field\n  ret void\n}}\n"
+                ));
+                self.definitions.push_str(&setter_body);
             }
             let _ = path;
         }
@@ -4095,12 +4106,6 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let Some(field) = structure.fields.get(index) else {
             return Ok(None);
         };
-        if !is_copy_accessor_ty(&field.ty) {
-            return Err(format!(
-                "resilient field `{}.{}` has an unsupported accessor type",
-                structure.name, field.name
-            ));
-        }
         let symbol = resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
         let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
         self.backend
@@ -4152,12 +4157,6 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let Some(field) = structure.fields.get(index) else {
             return Ok(false);
         };
-        if !field.ty.is_copy() {
-            return Err(format!(
-                "resilient field `{}.{}` has no setter for a non-Copy type",
-                structure.name, field.name
-            ));
-        }
         let field_ty = layout::llvm_ty(self.backend.program, &field.ty, &self.subst)?;
         let setter = resilient_setter_symbol(&structure.module, &structure.name, &field.name);
         self.backend
@@ -7073,32 +7072,6 @@ fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
         Ty::F64 => Ok(format!("{:.17e}", value)),
         other => Err(format!("`{other}` is not a float type")),
     }
-}
-
-fn is_copy_accessor_ty(ty: &Ty) -> bool {
-    is_scalar_accessor_ty(ty) || matches!(ty, Ty::Array(element, _) if element.is_copy())
-}
-
-fn is_scalar_accessor_ty(ty: &Ty) -> bool {
-    matches!(
-        ty,
-        Ty::Bool
-            | Ty::I8
-            | Ty::I16
-            | Ty::I32
-            | Ty::I64
-            | Ty::U8
-            | Ty::U16
-            | Ty::U32
-            | Ty::U64
-            | Ty::Usize
-            | Ty::Char
-            | Ty::F32
-            | Ty::F64
-            | Ty::Ptr(_)
-            | Ty::Ref { .. }
-            | Ty::Fn { .. }
-    )
 }
 
 fn resilient_accessor_symbol(module: &str, name: &str, field: &str) -> String {
