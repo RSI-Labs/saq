@@ -55,7 +55,7 @@ export fn main() -> i64 {
 fn run_with_env(path: &Path, key: &str, value: &str) -> String {
     let output = Command::new(path).env(key, value).output().unwrap();
     assert!(output.status.success(), "{:?}", output);
-    String::from_utf8_lossy(&output.stdout).to_string()
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
 }
 
 fn local_options(root: &Path) -> BuildOptions {
@@ -67,7 +67,7 @@ fn local_options(root: &Path) -> BuildOptions {
 fn run(path: &Path) -> String {
     let output = Command::new(path).output().unwrap();
     assert!(output.status.success(), "{:?}", output);
-    String::from_utf8_lossy(&output.stdout).to_string()
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
 }
 
 #[test]

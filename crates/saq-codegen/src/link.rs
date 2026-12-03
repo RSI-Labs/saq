@@ -45,6 +45,12 @@ pub fn compile_object(
 }
 
 pub fn compile_runtime(dir: &Path, optimization: Optimization) -> Result<PathBuf, String> {
+    // Concurrent builds share the runtime cache directory. Windows linkers and
+    // virus scanners can otherwise race the temporary object rename.
+    static RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = RUNTIME_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let source = write_runtime(dir).map_err(|error| error.to_string())?;
     let object = dir.join("saq_runtime.o");
     let mut command = Command::new(clang_binary());

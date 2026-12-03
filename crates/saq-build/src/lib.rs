@@ -1102,6 +1102,7 @@ fn link_project(
 ) -> Result<(), String> {
     let runtime = saq_codegen::compile_runtime(&cache_dir.join("runtime"), optimization)?;
     let mut command = std::process::Command::new(saq_codegen::link::clang_binary());
+    command.arg("-v");
     command.arg(format!("-{}", optimization.as_str()));
     for object in objects {
         command.arg(object);

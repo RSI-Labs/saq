@@ -56,7 +56,10 @@ fn large_generated_program_compiles_and_runs() {
     let output = Command::new(&executable).output().unwrap();
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string(),
         expected.to_string()
     );
 }
@@ -83,7 +86,13 @@ fn deeply_nested_expressions_and_blocks() {
             );
             assert!(!result.has_errors(), "{:?}", result.diagnostics);
             let output = Command::new(&executable).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "81");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout)
+                    .replace("\r\n", "\n")
+                    .trim()
+                    .to_string(),
+                "81"
+            );
         })
         .unwrap();
     handle.join().unwrap();
@@ -116,5 +125,8 @@ fn main() -> i64 {
     );
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     let output = Command::new(&executable).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "12x\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        "12x\n"
+    );
 }

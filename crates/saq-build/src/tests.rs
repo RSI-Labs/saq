@@ -131,7 +131,7 @@ pub fn run_case(case: &TestCase, options: &CompileOptions) -> TestOutcome {
     let _ = fs::remove_dir_all(&directory);
     match output {
         Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let exit = exit_code(&output.status);
             let mut passed = true;
