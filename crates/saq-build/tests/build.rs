@@ -5853,6 +5853,12 @@ export fn main() -> i64 {
     let counter = lib.r.make(41);
     print(counter.value);
     print("\n");
+    let mut pair = lib.r.pair();
+    print(pair.values[1]);
+    print("\n");
+    pair.values = [7, 8];
+    print(pair.values[0]);
+    print("\n");
     return 0;
 }
 "#,
@@ -5870,8 +5876,13 @@ entry = "src/lib.saq"
         r#"module lib.r;
 @abi(resilient)
 export struct Counter { value: i64; }
+@abi(resilient)
+export struct Pair { values: [i64; 2]; }
 export fn make(value: i64) -> Counter effect pure {
     return Counter { value: value };
+}
+export fn pair() -> Pair effect pure {
+    return Pair { values: [1, 2] };
 }
 "#,
     );
@@ -5879,5 +5890,5 @@ export fn make(value: i64) -> Counter effect pure {
     let executable = root.join("app");
     let result = project.build(Some(executable.clone()), &local_options(root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
-    assert_eq!(run(&executable), "41\n");
+    assert_eq!(run(&executable), "41\n2\n7\n");
 }
