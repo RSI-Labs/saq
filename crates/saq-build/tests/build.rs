@@ -5054,8 +5054,8 @@ fn tls_registry_publish_mirror_failover_and_lockfile_checksum() {
     drop(dead_listener);
     let token_file = registry_dir.path().join("registry-token");
     write(&token_file, token);
-    let token_path = token_file.to_string_lossy().to_string();
-    let ca_path = ca_cert.to_string_lossy().to_string();
+    let token_path = token_file.to_string_lossy().replace('\\', "/");
+    let ca_path = ca_cert.to_string_lossy().replace('\\', "/");
     let project_dir = tempfile::tempdir().unwrap();
     let root = project_dir.path();
     write(
