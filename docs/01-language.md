@@ -737,9 +737,10 @@ synthesizes a main for `@test fn` declarations when a file has no `main`),
 `@abi(frozen)`, `@abi(resilient)` select a struct's stable ABI policy.
 Public structs default to `resilient`; `@abi(frozen)` explicitly fixes field
 order and layout for source-less binary consumption. An explicitly annotated
-`@abi(resilient)` struct exposes scalar fields through stable accessor
-functions across modules (`saq_resilient_get_*`), including source-less binary
-modules. A default resilient struct without the explicit annotation is still
+`@abi(resilient)` struct exposes scalar and Copy non-scalar fields through
+stable getter/setter functions across modules (`saq_resilient_get_*` /
+`saq_resilient_set_*`), including source-less binary modules. Non-Copy fields
+are rejected at the binary boundary. A default resilient struct without the explicit annotation is still
 rejected at the binary boundary with `B131`. Unknown ABI policies report
 `S059`. Other
 attributes are retained for optimization/tooling and do not change semantics

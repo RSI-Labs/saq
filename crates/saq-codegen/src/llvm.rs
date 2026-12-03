@@ -205,7 +205,7 @@ impl<'a> Backend<'a> {
                 }
             };
             for (index, field) in structure.fields.iter().enumerate() {
-                if !is_scalar_accessor_ty(&field.ty) {
+                if !is_copy_accessor_ty(&field.ty) {
                     continue;
                 }
                 let field_ty = match layout::llvm_ty(self.program, &field.ty, &Subst::default()) {
@@ -222,6 +222,15 @@ impl<'a> Backend<'a> {
                     "define {field_ty} @{symbol}(ptr %self){attrs}{{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n  ret {field_ty} %value\n}}\n",
                     attrs = ""
                 );
+                if field.ty.is_copy() {
+                    let setter =
+                        resilient_setter_symbol(&structure.module, &structure.name, &field.name);
+                    let _ = writeln!(
+                        self.definitions,
+                        "define void @{setter}(ptr %self, {field_ty} %value){attrs}{{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  store {field_ty} %value, ptr %field\n  ret void\n}}\n",
+                        attrs = ""
+                    );
+                }
             }
             let _ = path;
         }
@@ -4086,7 +4095,7 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let Some(field) = structure.fields.get(index) else {
             return Ok(None);
         };
-        if !is_scalar_accessor_ty(&field.ty) {
+        if !is_copy_accessor_ty(&field.ty) {
             return Err(format!(
                 "resilient field `{}.{}` has an unsupported accessor type",
                 structure.name, field.name
@@ -4106,6 +4115,61 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             repr: result,
             ty: expr.ty.clone(),
         }))
+    }
+
+    fn resilient_field_set(
+        &mut self,
+        base: &HirPlace,
+        index: usize,
+        op: saq_ast::AssignOp,
+        value: &HirExpr,
+    ) -> Result<bool, String> {
+        if op != saq_ast::AssignOp::Assign {
+            return Ok(false);
+        }
+        let base_ty = self.resolve_ty(&self.place_ty(base)?);
+        let Ty::Struct(path) = &base_ty else {
+            return Ok(false);
+        };
+        let Some(structure) = self
+            .backend
+            .program
+            .structs
+            .get(&format!("{}::{}", path.module, path.name))
+        else {
+            return Ok(false);
+        };
+        if !structure.explicit_resilient
+            || self
+                .backend
+                .local_module
+                .as_deref()
+                .map(|module| module == structure.module)
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let Some(field) = structure.fields.get(index) else {
+            return Ok(false);
+        };
+        if !field.ty.is_copy() {
+            return Err(format!(
+                "resilient field `{}.{}` has no setter for a non-Copy type",
+                structure.name, field.name
+            ));
+        }
+        let field_ty = layout::llvm_ty(self.backend.program, &field.ty, &self.subst)?;
+        let setter = resilient_setter_symbol(&structure.module, &structure.name, &field.name);
+        self.backend
+            .declarations
+            .insert(format!("declare void @{setter}(ptr, {field_ty})"));
+        let address = self.gen_place_addr_place(base)?;
+        let value = self.gen_expr(value)?;
+        self.emit(&format!(
+            "call void @{setter}(ptr {address}, {field_ty} {})",
+            value.repr
+        ));
+        Ok(true)
     }
 
     fn resolve_ty(&self, ty: &Ty) -> Ty {
@@ -4631,6 +4695,11 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         op: saq_ast::AssignOp,
         value: &HirExpr,
     ) -> Result<(), String> {
+        if let HirPlace::Field { base, index } = target {
+            if self.resilient_field_set(base, *index, op, value)? {
+                return Ok(());
+            }
+        }
         let addr = self.gen_place_addr_place(target)?;
         let target_ty = self.place_ty(target)?;
         let llvm_ty = layout::llvm_ty(self.backend.program, &target_ty, &self.subst)?;
@@ -7006,6 +7075,10 @@ fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
     }
 }
 
+fn is_copy_accessor_ty(ty: &Ty) -> bool {
+    is_scalar_accessor_ty(ty) || matches!(ty, Ty::Array(element, _) if element.is_copy())
+}
+
 fn is_scalar_accessor_ty(ty: &Ty) -> bool {
     matches!(
         ty,
@@ -7031,6 +7104,15 @@ fn is_scalar_accessor_ty(ty: &Ty) -> bool {
 fn resilient_accessor_symbol(module: &str, name: &str, field: &str) -> String {
     format!(
         "saq_resilient_get_{}_{}_{}",
+        mangle_module(module),
+        sanitize(name),
+        sanitize(field)
+    )
+}
+
+fn resilient_setter_symbol(module: &str, name: &str, field: &str) -> String {
+    format!(
+        "saq_resilient_set_{}_{}_{}",
         mangle_module(module),
         sanitize(name),
         sanitize(field)

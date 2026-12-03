@@ -226,5 +226,6 @@ fn is_scalar_accessor_type(ty: &str) -> bool {
             | "f64"
     ) || ty.starts_with('*')
         || ty.starts_with('&')
+        || ty.starts_with('[')
         || ty.starts_with("fn(")
 }

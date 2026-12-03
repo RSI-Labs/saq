@@ -5645,6 +5645,8 @@ optimization = "O2"
 export struct Point { x: i64; y: i64; }
 @abi(resilient)
 export struct Counter { value: i64; }
+@abi(resilient)
+export struct Pair { values: [i64; 2]; }
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5656,6 +5658,9 @@ export fn sum(point: &Point) -> i64 effect pure {
 }
 export fn make_counter(value: i64) -> Counter effect pure {
     return Counter { value: value };
+}
+export fn make_pair() -> Pair effect pure {
+    return Pair { values: [1, 2] };
 }
 "#,
     );
@@ -5717,6 +5722,12 @@ export fn main() -> i64 {
     let counter = lib.math.make_counter(41);
     print(counter.value);
     print("\n");
+    let mut pair = lib.math.make_pair();
+    print(pair.values[1]);
+    print("\n");
+    pair.values = [7, 8];
+    print(pair.values[0]);
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5726,7 +5737,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n41\n");
+    assert_eq!(run(&executable), "42\n41\n2\n7\n");
     assert!(result
         .modules
         .iter()
@@ -5746,6 +5757,11 @@ export fn main() -> i64 {
         .unwrap();
     assert_eq!(counter["abi"], "resilient", "{interface}");
     assert_eq!(counter["opaque"], true, "{interface}");
+    let pair = structs
+        .iter()
+        .find(|structure| structure["name"] == "Pair")
+        .unwrap();
+    assert_eq!(pair["opaque"], true, "{interface}");
 
     let manifest_path = bin_dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -5787,6 +5803,25 @@ export fn main() -> i64 {
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
         Ok(_) => panic!("resilient binary struct must require accessor ABI"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
+    );
+
+    let mut interface: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bin_dir.join("lib.math.json")).unwrap()).unwrap();
+    let pair = interface["structs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|structure| structure["name"] == "Pair")
+        .unwrap();
+    pair["fields"][0][1] = serde_json::json!("string");
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("non-Copy resilient field must be rejected"),
         Err(error) => error,
     };
     assert!(

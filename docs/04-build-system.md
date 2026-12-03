@@ -246,9 +246,9 @@ is absent, the build:
 The binary module's action key includes the interface hash, object hash,
 ABI/compiler metadata, target and optimization. The current stub generator
 supports non-generic functions, `@abi(frozen)` structs, and explicit
-`@abi(resilient)` structs with scalar-field accessor functions; other
-resilient structs are rejected with `B131`, as are traits, consts, enums and
-generics. Public structs default to `resilient` in the
+`@abi(resilient)` structs with getter/setter accessors for scalar and Copy
+non-scalar fields; non-Copy resilient fields are rejected with `B131`, as are
+traits, consts, enums and generics. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency
