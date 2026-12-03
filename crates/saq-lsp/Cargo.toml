@@ -9,6 +9,7 @@ saq-common = { path = "../saq-common" }
 saq-driver = { path = "../saq-driver" }
 saq-build = { path = "../saq-build" }
 saq-lexer = { path = "../saq-lexer" }
+saq-fmt = { path = "../saq-fmt" }
 serde_json.workspace = true
 
 [dev-dependencies]

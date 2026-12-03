@@ -81,6 +81,9 @@ enum Command {
         /// Omit the final newline.
         #[arg(long)]
         no_final_newline: bool,
+        /// Maximum line width; 0 disables wrapping.
+        #[arg(long, default_value_t = 100)]
+        max_width: usize,
     },
     /// Run an LSP diagnostics/completion server over stdin/stdout.
     Lsp {
@@ -579,6 +582,7 @@ fn main() {
             tabs,
             line_ending,
             no_final_newline,
+            max_width,
         } => {
             let line_ending = match line_ending.to_ascii_lowercase().as_str() {
                 "lf" => saq_fmt::LineEnding::Lf,
@@ -592,11 +596,16 @@ fn main() {
                 eprintln!("indent width must be between 1 and 8");
                 std::process::exit(1);
             }
+            if max_width != 0 && max_width < 20 {
+                eprintln!("max width must be 0 or at least 20");
+                std::process::exit(1);
+            }
             let format_options = saq_fmt::FormatOptions {
                 indent_width,
                 use_tabs: tabs,
                 line_ending,
                 final_newline: !no_final_newline,
+                max_width,
             };
             match format_path(&path, check, &format_options) {
                 Ok((changed, total)) => {

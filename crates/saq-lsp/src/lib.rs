@@ -42,6 +42,7 @@ impl LspServer {
                         "renameProvider": true,
                         "workspaceSymbolProvider": true,
                         "documentSymbolProvider": true,
+                        "documentFormattingProvider": true,
                         "completionProvider": {"triggerCharacters": [".", ":" ]}
                     }
                 }
@@ -175,6 +176,10 @@ impl LspServer {
             }
             "textDocument/documentSymbol" => {
                 let result = self.document_symbols(message);
+                vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
+            }
+            "textDocument/formatting" => {
+                let result = self.formatting_edits(message).unwrap_or(Value::Null);
                 vec![json!({"jsonrpc": "2.0", "id": id, "result": result})]
             }
             "textDocument/completion" => {
@@ -401,6 +406,45 @@ impl LspServer {
                     })
             })
             .collect()
+    }
+
+    fn formatting_edits(&self, message: &Value) -> Option<Value> {
+        let uri = message
+            .pointer("/params/textDocument/uri")
+            .and_then(Value::as_str)?;
+        let path = uri_to_path(uri)?;
+        let source = self
+            .documents
+            .get(&path)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(&path).ok())?;
+        let indent_width = message
+            .pointer("/params/options/tabSize")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 8) as usize;
+        let insert_spaces = message
+            .pointer("/params/options/insertSpaces")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let options = saq_fmt::FormatOptions {
+            indent_width,
+            use_tabs: !insert_spaces,
+            line_ending: saq_fmt::LineEnding::Lf,
+            final_newline: true,
+            max_width: 100,
+        };
+        let formatted = saq_fmt::format_source_with_options(&source, &options).ok()?;
+        if formatted == source {
+            return Some(json!([]));
+        }
+        Some(json!([{
+            "range": {
+                "start": position(&source, 0),
+                "end": position(&source, source.len())
+            },
+            "newText": formatted
+        }]))
     }
 
     fn rename_edits(

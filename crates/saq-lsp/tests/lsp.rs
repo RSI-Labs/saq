@@ -543,3 +543,88 @@ fn document_symbols_unknown_uri_is_null() {
     }));
     assert_eq!(response[0]["result"], Value::Null);
 }
+
+#[test]
+fn formatting_returns_workspace_edits_and_noop_for_formatted_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let main = "module app.main;\nexport fn main()->i64{let x=1;return x;}\n";
+    let lib = "module lib.other;\nexport fn other() -> i64 { return 1; }\n";
+    write_project(root, lib, main);
+    let main_path = std::fs::canonicalize(root.join("src/main.saq")).unwrap();
+    let mut server = LspServer::new(root);
+    server.handle(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri(&main_path), "text": main}}
+    }));
+
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "textDocument/formatting",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "options": {"tabSize": 4, "insertSpaces": true}
+        }
+    }));
+    let edits = response[0]["result"].as_array().expect("formatting edits");
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    let formatted = edits[0]["newText"].as_str().unwrap();
+    assert!(
+        formatted.contains("export fn main() -> i64 {\n    let x = 1;\n    return x;\n}"),
+        "{formatted}"
+    );
+    assert_eq!(
+        edits[0]["range"]["start"],
+        json!({"line": 0, "character": 0})
+    );
+    let expected_end_line = main.matches('\n').count();
+    assert_eq!(
+        edits[0]["range"]["end"],
+        json!({"line": expected_end_line, "character": 0})
+    );
+
+    let tabbed = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "textDocument/formatting",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "options": {"tabSize": 2, "insertSpaces": false}
+        }
+    }));
+    let tabbed = tabbed[0]["result"][0]["newText"].as_str().unwrap();
+    assert!(tabbed.contains("\tlet x = 1;"), "{tabbed:?}");
+
+    server.handle(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "contentChanges": [{"text": formatted}]
+        }
+    }));
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "textDocument/formatting",
+        "params": {
+            "textDocument": {"uri": uri(&main_path)},
+            "options": {"tabSize": 4, "insertSpaces": true}
+        }
+    }));
+    assert_eq!(response[0]["result"], json!([]), "{response:?}");
+
+    let missing = std::path::Path::new("/tmp/saq-lsp-missing-format.saq");
+    let response = server.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 53,
+        "method": "textDocument/formatting",
+        "params": {
+            "textDocument": {"uri": uri(missing)},
+            "options": {"tabSize": 4, "insertSpaces": true}
+        }
+    }));
+    assert!(response[0]["result"].is_null(), "{response:?}");
+}

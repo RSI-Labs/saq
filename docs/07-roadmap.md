@@ -70,7 +70,8 @@ policy, not the local resolution/download/vendor path.
   implicit imports (excluded by the draft).
 - General nonlinear affine invariants, unknown/interval coefficient symbols
   beyond bounded interval multiplication, and quantified heap predicates.
-- Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
+- Comment reflow (ordinary comments are skipped by the lexer) and LSP code
+  actions/workspace-wide refactors beyond rename and formatting.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
   and transparency-log gossip beyond the signed per-registry key manifest.
 - Additional Windows targets and long-running MSVC CRT soak coverage. Native
@@ -95,7 +96,7 @@ policy, not the local resolution/download/vendor path.
    Windows execution.
 3. **Build**: function-granular object splitting, advanced multi-region/quotas,
    public multi-region registry deployment, Windows linking.
-4. **Tooling**: advanced formatter layout, LSP workspace edits, and coverage of
-   @test functions.
+4. **Tooling**: comment reflow, LSP code actions, and coverage of @test
+   functions.
 5. **Verification**: expanded conformance matrix, cross-version interface
    fixtures, long-running concurrency stress.

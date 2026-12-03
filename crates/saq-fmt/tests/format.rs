@@ -58,6 +58,7 @@ fn formatter_options_are_idempotent() {
         use_tabs: false,
         line_ending: saq_fmt::LineEnding::Crlf,
         final_newline: false,
+        max_width: 0,
     };
     let once = saq_fmt::format_source_with_options(source, &options).unwrap();
     assert!(once.contains("\r\n"), "{once:?}");
@@ -87,4 +88,33 @@ fn formatter_options_are_idempotent() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn wraps_long_lines_and_is_idempotent() {
+    let source = "module test.wrap;\nfn long_name(alpha: i64, beta: i64, gamma: i64, delta: i64, epsilon: i64) -> i64 { return alpha + beta + gamma + delta + epsilon; }\n";
+    let options = FormatOptions {
+        max_width: 52,
+        ..Default::default()
+    };
+    let once = saq_fmt::format_source_with_options(source, &options).unwrap();
+    assert!(
+        once.lines().all(|line| line.chars().count() <= 52),
+        "{once}"
+    );
+    assert!(once.contains(",\n"), "{once}");
+    assert_parses(&once);
+    let twice = saq_fmt::format_source_with_options(&once, &options).unwrap();
+    assert_eq!(once, twice);
+
+    let disabled = FormatOptions {
+        max_width: 0,
+        ..Default::default()
+    };
+    let unwrapped = saq_fmt::format_source_with_options(source, &disabled).unwrap();
+    assert!(
+        unwrapped.contains("alpha: i64, beta: i64, gamma: i64, delta: i64, epsilon: i64)"),
+        "{unwrapped}"
+    );
+    assert!(!unwrapped.contains(",\n"), "{unwrapped}");
 }
