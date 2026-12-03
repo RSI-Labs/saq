@@ -133,3 +133,32 @@ fn main() -> i64 { return lib.contracts.count_to(-1); }
         result.diagnostics
     );
 }
+
+#[test]
+fn static_heap_postcondition_verification() {
+    let library = r#"module lib.heap;
+export fn increment(value: &mut i64) -> i64 effect pure
+    contract { ensures *value == old(*value) + 1; }
+{
+    *value = *value + 1;
+    return *value;
+}
+"#;
+    let main = r#"module app.heap;
+import lib.heap;
+fn main() -> i64 {
+    let mut value: i64 = 1;
+    return lib.heap.increment(&mut value);
+}
+"#;
+    let result = compile(library, main);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad_library = library.replace("old(*value) + 1", "old(*value) + 2");
+    let result = compile(&bad_library, main);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T125"),
+        "incorrect heap postcondition was accepted: {:?}",
+        result.diagnostics
+    );
+}

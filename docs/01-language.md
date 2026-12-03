@@ -529,7 +529,10 @@ fn increment(value: &mut i64) -> i64
   Static mode uses a lightweight abstract-interpretation verifier: it checks
   call-site `requires`, each return against `ensures`, and loop-exit invariants
   using numeric/bool path facts and the same fixed-point solver as borrow
-  analysis. It is not a general SMT/theorem-prover integration.
+  analysis. Contract expressions over `*reference` parameters are lowered to
+  symbolic heap cells, including `old(*reference)` snapshots for postconditions
+  such as `ensures *value == old(*value) + 1`. It is not a general
+  SMT/theorem-prover integration.
 - Struct invariants run at construction and after field assignment.
 
 ## Async and closures

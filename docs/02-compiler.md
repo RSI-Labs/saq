@@ -310,6 +310,11 @@ lifetimes that are not tied to a matching parameter (`B014`).
   interval bounds, and local-local relations. This is intentionally lighter
   than an SMT solver; unsupported contract expressions are rejected in static
   mode rather than assumed.
+- Heap predicates are lowered to symbolic heap cells for reference parameters:
+  `*value` and `old(*value)` become tracked locals, and a `&mut` cell is related
+  to its entry snapshot. This proves contracts such as
+  `ensures *value == old(*value) + 1` for `*value = *value + 1`; unsupported
+  aliasing/quantified heap predicates still fall back conservatively.
 
 ## Smart pointers and tracing GC
 

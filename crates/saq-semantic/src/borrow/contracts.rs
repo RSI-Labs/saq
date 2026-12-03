@@ -6,14 +6,15 @@
 //! `ContractMode::Static`.
 
 use super::{
-    int_facts_compare, loop_assign_state, loop_assume, loop_eval_bool, loop_relation_holds,
-    negate_compare, solve_loop_facts, InferredCompareOp, LoopValueState,
+    affine_add, int_facts_compare, loop_assign_state, loop_assume, loop_eval_bool,
+    loop_relation_holds, negate_compare, solve_loop_facts, AffineFact, InferredCompareOp,
+    LoopValueState,
 };
 use crate::hir::*;
 use crate::ty::Ty;
 use saq_ast::{BinaryOp, UnaryOp};
 use saq_common::{CompileOptions, ContractMode, Diagnostic};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn check_program(program: &HirProgram, options: &CompileOptions) -> Vec<Diagnostic> {
     if options.contracts != ContractMode::Static {
@@ -23,6 +24,7 @@ pub(crate) fn check_program(program: &HirProgram, options: &CompileOptions) -> V
         program,
         diagnostics: Vec::new(),
         reported_calls: BTreeSet::new(),
+        next_heap_slot: 1_000_000,
     };
     let ids = program.functions.keys().cloned().collect::<Vec<_>>();
     for id in ids {
@@ -38,6 +40,7 @@ struct ContractVerifier<'a> {
     program: &'a HirProgram,
     diagnostics: Vec<Diagnostic>,
     reported_calls: BTreeSet<(usize, usize)>,
+    next_heap_slot: LocalId,
 }
 
 #[derive(Default)]
@@ -48,14 +51,27 @@ struct Flow {
 
 impl<'a> ContractVerifier<'a> {
     fn check_function(&mut self, function: &HirFunction) {
-        let Some(body) = &function.body else {
+        if function.body.is_none() {
             return;
-        };
+        }
+        let (function, heap_pairs) = rewrite_heap_function(function, &mut self.next_heap_slot);
         let mut entry = LoopValueState::default();
         for requires in &function.contract.requires {
             loop_assume(requires, true, &mut entry);
         }
+        for (current, old) in heap_pairs {
+            affine_add(
+                &mut entry,
+                AffineFact {
+                    coeffs: [(current, 1), (old, -1)].into_iter().collect(),
+                    op: InferredCompareOp::Eq,
+                    rhs: 0,
+                },
+            );
+            super::loop_add_relation(&mut entry, current, InferredCompareOp::Eq, old);
+        }
         let old = entry.clone();
+        let body = function.body.as_ref().expect("checked body");
         let mut flow = self.walk_statements(body, vec![entry], &old);
         if let Some(tail) = &body.tail {
             for state in flow.normal.drain(..) {
@@ -68,7 +84,7 @@ impl<'a> ContractVerifier<'a> {
             }
         }
         for (state, returned) in flow.returns {
-            self.check_ensures(function, state, returned.as_ref(), &old);
+            self.check_ensures(&function, state, returned.as_ref(), &old);
         }
     }
 
@@ -399,6 +415,326 @@ impl<'a> ContractVerifier<'a> {
             | HirExprKind::Local(_)
             | HirExprKind::Const(_)
             | HirExprKind::FnRef { .. } => {}
+        }
+    }
+}
+
+fn rewrite_heap_function(
+    function: &HirFunction,
+    next_slot: &mut LocalId,
+) -> (HirFunction, Vec<(LocalId, LocalId)>) {
+    let mut heap = BTreeMap::new();
+    let mut pairs = Vec::new();
+    for param in &function.params {
+        if matches!(param.ty, Ty::Ref { .. }) {
+            let current = *next_slot;
+            *next_slot += 1;
+            let old = *next_slot;
+            *next_slot += 1;
+            heap.insert(param.slot, (current, old));
+            pairs.push((current, old));
+        }
+    }
+    let mut rewritten = function.clone();
+    if let Some(body) = &function.body {
+        rewritten.body = Some(rewrite_heap_block(body, &heap));
+    }
+    rewritten.contract.requires = function
+        .contract
+        .requires
+        .iter()
+        .map(|expr| rewrite_heap_expr(expr, &heap, false))
+        .collect();
+    rewritten.contract.ensures = function
+        .contract
+        .ensures
+        .iter()
+        .map(|expr| rewrite_heap_expr(expr, &heap, false))
+        .collect();
+    (rewritten, pairs)
+}
+
+fn rewrite_heap_block(block: &HirBlock, heap: &BTreeMap<LocalId, (LocalId, LocalId)>) -> HirBlock {
+    HirBlock {
+        statements: block
+            .statements
+            .iter()
+            .map(|statement| HirStmt {
+                kind: match &statement.kind {
+                    HirStmtKind::Let {
+                        slot,
+                        name,
+                        mutable,
+                        ty,
+                        init,
+                    } => HirStmtKind::Let {
+                        slot: *slot,
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: ty.clone(),
+                        init: init
+                            .as_ref()
+                            .map(|expr| rewrite_heap_expr(expr, heap, false)),
+                    },
+                    HirStmtKind::Expr(expr) => {
+                        HirStmtKind::Expr(rewrite_heap_expr(expr, heap, false))
+                    }
+                    HirStmtKind::Return(value) => HirStmtKind::Return(
+                        value
+                            .as_ref()
+                            .map(|expr| rewrite_heap_expr(expr, heap, false)),
+                    ),
+                    HirStmtKind::Break => HirStmtKind::Break,
+                    HirStmtKind::Continue => HirStmtKind::Continue,
+                    HirStmtKind::While { condition, body } => HirStmtKind::While {
+                        condition: rewrite_heap_expr(condition, heap, false),
+                        body: rewrite_heap_block(body, heap),
+                    },
+                    HirStmtKind::For {
+                        slot,
+                        name,
+                        mutable,
+                        element_ty,
+                        iter,
+                        kind,
+                        body,
+                    } => HirStmtKind::For {
+                        slot: *slot,
+                        name: name.clone(),
+                        mutable: *mutable,
+                        element_ty: element_ty.clone(),
+                        iter: rewrite_heap_expr(iter, heap, false),
+                        kind: *kind,
+                        body: rewrite_heap_block(body, heap),
+                    },
+                    HirStmtKind::Loop { body } => HirStmtKind::Loop {
+                        body: rewrite_heap_block(body, heap),
+                    },
+                },
+                span: statement.span,
+            })
+            .collect(),
+        tail: block
+            .tail
+            .as_ref()
+            .map(|expr| Box::new(rewrite_heap_expr(expr, heap, false))),
+        span: block.span,
+    }
+}
+
+fn rewrite_heap_expr(
+    expr: &HirExpr,
+    heap: &BTreeMap<LocalId, (LocalId, LocalId)>,
+    old: bool,
+) -> HirExpr {
+    let kind = match &expr.kind {
+        HirExprKind::Int { value } => HirExprKind::Int { value: *value },
+        HirExprKind::Float { value } => HirExprKind::Float { value: *value },
+        HirExprKind::Bool(value) => HirExprKind::Bool(*value),
+        HirExprKind::Char(value) => HirExprKind::Char(*value),
+        HirExprKind::Str(value) => HirExprKind::Str(value.clone()),
+        HirExprKind::Unit => HirExprKind::Unit,
+        HirExprKind::SizeOf(ty) => HirExprKind::SizeOf(ty.clone()),
+        HirExprKind::Array(items) => HirExprKind::Array(
+            items
+                .iter()
+                .map(|item| rewrite_heap_expr(item, heap, old))
+                .collect(),
+        ),
+        HirExprKind::Local(slot) => HirExprKind::Local(*slot),
+        HirExprKind::Const(id) => HirExprKind::Const(id.clone()),
+        HirExprKind::Field { base, index, name } => HirExprKind::Field {
+            base: Box::new(rewrite_heap_expr(base, heap, old)),
+            index: *index,
+            name: name.clone(),
+        },
+        HirExprKind::Index { base, index } => HirExprKind::Index {
+            base: Box::new(rewrite_heap_expr(base, heap, old)),
+            index: Box::new(rewrite_heap_expr(index, heap, old)),
+        },
+        HirExprKind::Unary { op, expr } => HirExprKind::Unary {
+            op: *op,
+            expr: Box::new(rewrite_heap_expr(expr, heap, old)),
+        },
+        HirExprKind::Binary { op, lhs, rhs } => HirExprKind::Binary {
+            op: *op,
+            lhs: Box::new(rewrite_heap_expr(lhs, heap, old)),
+            rhs: Box::new(rewrite_heap_expr(rhs, heap, old)),
+        },
+        HirExprKind::Assign { target, op, value } => HirExprKind::Assign {
+            target: rewrite_heap_place(target, heap),
+            op: *op,
+            value: Box::new(rewrite_heap_expr(value, heap, old)),
+        },
+        HirExprKind::Call { target, args } => HirExprKind::Call {
+            target: rewrite_heap_target(target, heap, old),
+            args: args
+                .iter()
+                .map(|arg| rewrite_heap_expr(arg, heap, old))
+                .collect(),
+        },
+        HirExprKind::Cast { expr } => HirExprKind::Cast {
+            expr: Box::new(rewrite_heap_expr(expr, heap, old)),
+        },
+        HirExprKind::StructLit { struct_id, fields } => HirExprKind::StructLit {
+            struct_id: struct_id.clone(),
+            fields: fields
+                .iter()
+                .map(|field| rewrite_heap_expr(field, heap, old))
+                .collect(),
+        },
+        HirExprKind::EnumCtor {
+            enum_id,
+            variant,
+            fields,
+        } => HirExprKind::EnumCtor {
+            enum_id: enum_id.clone(),
+            variant: *variant,
+            fields: fields
+                .iter()
+                .map(|field| rewrite_heap_expr(field, heap, old))
+                .collect(),
+        },
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => HirExprKind::If {
+            condition: Box::new(rewrite_heap_expr(condition, heap, old)),
+            then_block: rewrite_heap_block(then_block, heap),
+            else_branch: else_branch
+                .as_ref()
+                .map(|branch| Box::new(rewrite_heap_expr(branch, heap, old))),
+        },
+        HirExprKind::Match { scrutinee, arms } => HirExprKind::Match {
+            scrutinee: Box::new(rewrite_heap_expr(scrutinee, heap, old)),
+            arms: arms
+                .iter()
+                .map(|arm| HirArm {
+                    pattern: arm.pattern.clone(),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|guard| rewrite_heap_expr(guard, heap, old)),
+                    body: rewrite_heap_expr(&arm.body, heap, old),
+                    span: arm.span,
+                })
+                .collect(),
+        },
+        HirExprKind::Block(block) => HirExprKind::Block(rewrite_heap_block(block, heap)),
+        HirExprKind::Borrow { mutable, expr } => HirExprKind::Borrow {
+            mutable: *mutable,
+            expr: Box::new(rewrite_heap_expr(expr, heap, old)),
+        },
+        HirExprKind::Deref(inner) => {
+            if let HirExprKind::Local(slot) = &inner.kind {
+                if let Some((current, old_slot)) = heap.get(slot) {
+                    HirExprKind::Local(if old { *old_slot } else { *current })
+                } else {
+                    HirExprKind::Deref(Box::new(rewrite_heap_expr(inner, heap, old)))
+                }
+            } else {
+                HirExprKind::Deref(Box::new(rewrite_heap_expr(inner, heap, old)))
+            }
+        }
+        HirExprKind::Await(inner) => {
+            HirExprKind::Await(Box::new(rewrite_heap_expr(inner, heap, old)))
+        }
+        HirExprKind::Old(inner) => rewrite_heap_expr(inner, heap, true).kind,
+        HirExprKind::Unsafe(block) => HirExprKind::Unsafe(rewrite_heap_block(block, heap)),
+        HirExprKind::Closure { function, captures } => HirExprKind::Closure {
+            function: function.clone(),
+            captures: captures
+                .iter()
+                .map(|capture| HirCaptureInit {
+                    source: rewrite_heap_expr(&capture.source, heap, old),
+                    by_ref: capture.by_ref,
+                    mutable: capture.mutable,
+                })
+                .collect(),
+        },
+        HirExprKind::FnRef {
+            function,
+            type_args,
+            const_args,
+        } => HirExprKind::FnRef {
+            function: function.clone(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
+        },
+        HirExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => HirExprKind::Range {
+            start: start
+                .as_ref()
+                .map(|start| Box::new(rewrite_heap_expr(start, heap, old))),
+            end: end
+                .as_ref()
+                .map(|end| Box::new(rewrite_heap_expr(end, heap, old))),
+            inclusive: *inclusive,
+        },
+    };
+    HirExpr::new(kind, expr.ty.clone(), expr.span)
+}
+
+fn rewrite_heap_target(
+    target: &CallTarget,
+    heap: &BTreeMap<LocalId, (LocalId, LocalId)>,
+    old: bool,
+) -> CallTarget {
+    match target {
+        CallTarget::Function {
+            id,
+            type_args,
+            const_args,
+        } => CallTarget::Function {
+            id: id.clone(),
+            type_args: type_args.clone(),
+            const_args: const_args.clone(),
+        },
+        CallTarget::Intrinsic(intrinsic) => CallTarget::Intrinsic(*intrinsic),
+        CallTarget::TraitMethod {
+            trait_id,
+            method,
+            self_ty,
+        } => CallTarget::TraitMethod {
+            trait_id: trait_id.clone(),
+            method: *method,
+            self_ty: self_ty.clone(),
+        },
+        CallTarget::Dynamic { trait_id, method } => CallTarget::Dynamic {
+            trait_id: trait_id.clone(),
+            method: *method,
+        },
+        CallTarget::ClosureValue(expr) => {
+            CallTarget::ClosureValue(Box::new(rewrite_heap_expr(expr, heap, old)))
+        }
+        CallTarget::FnValue(expr) => {
+            CallTarget::FnValue(Box::new(rewrite_heap_expr(expr, heap, old)))
+        }
+    }
+}
+
+fn rewrite_heap_place(place: &HirPlace, heap: &BTreeMap<LocalId, (LocalId, LocalId)>) -> HirPlace {
+    match place {
+        HirPlace::Local(slot) => HirPlace::Local(*slot),
+        HirPlace::Field { base, index } => HirPlace::Field {
+            base: Box::new(rewrite_heap_place(base, heap)),
+            index: *index,
+        },
+        HirPlace::Index { base, index } => HirPlace::Index {
+            base: Box::new(rewrite_heap_place(base, heap)),
+            index: Box::new(rewrite_heap_expr(index, heap, false)),
+        },
+        HirPlace::Deref(inner) => {
+            if let HirExprKind::Local(slot) = &inner.kind {
+                if let Some((current, _)) = heap.get(slot) {
+                    return HirPlace::Local(*current);
+                }
+            }
+            HirPlace::Deref(Box::new(rewrite_heap_expr(inner, heap, false)))
         }
     }
 }

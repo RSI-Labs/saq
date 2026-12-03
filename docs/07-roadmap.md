@@ -77,8 +77,9 @@ policy, not the local resolution/download/vendor path.
   x86-64 Windows CI is green (run 47012146514): full Rust tests, `saq test .`
   (62/62), runtime smoke filters, and `hello.exe`. See `docs/windows-ci.md`.
 - Full SMT/theorem-prover contract verification beyond the built-in static
-  abstract interpreter (nonlinear arithmetic, quantified invariants, heap
-  predicates).
+  abstract interpreter (nonlinear arithmetic, quantified invariants, aliasing
+  and quantified heap predicates). Basic symbolic-heap-cell contracts are
+  covered by the static verifier.
 - Cross-version sharing beyond the stable interface/ABI boundary (e.g. generic
   layout or async-state-machine changes).
 

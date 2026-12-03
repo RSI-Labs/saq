@@ -854,10 +854,24 @@ fn affine_substitute(
     };
     let mut coeffs = fact.coeffs.clone();
     coeffs.remove(&slot);
-    for (local, value_coefficient) in &value.0 {
-        *coeffs.entry(*local).or_insert(0) += coefficient.checked_mul(*value_coefficient)?;
-    }
-    let rhs = fact.rhs.checked_sub(coefficient.checked_mul(value.1)?)?;
+    let rhs = if let Some(value_slot_coefficient) = value.0.get(&slot).copied() {
+        if value_slot_coefficient != 1 {
+            return None;
+        }
+        coeffs.insert(slot, coefficient);
+        for (local, value_coefficient) in &value.0 {
+            if *local == slot {
+                continue;
+            }
+            *coeffs.entry(*local).or_insert(0) -= coefficient.checked_mul(*value_coefficient)?;
+        }
+        fact.rhs.checked_add(coefficient.checked_mul(value.1)?)?
+    } else {
+        for (local, value_coefficient) in &value.0 {
+            *coeffs.entry(*local).or_insert(0) += coefficient.checked_mul(*value_coefficient)?;
+        }
+        fact.rhs.checked_sub(coefficient.checked_mul(value.1)?)?
+    };
     Some(affine_normalize(coeffs, fact.op, rhs))
 }
 
