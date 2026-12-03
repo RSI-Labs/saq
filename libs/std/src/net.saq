@@ -43,3 +43,59 @@ export fn udp_recv(socket: i64, max: i64) -> string effect [network] {
 export fn udp_close(socket: i64) -> void effect [network] {
     __udp_close(socket);
 }
+
+export fn set_nonblocking(socket: i64, enabled: bool) -> i64 effect [network] {
+    return __net_set_nonblocking(socket, enabled);
+}
+
+export fn wait_readable(socket: i64, timeout_ms: i64) -> bool effect [network] {
+    return __net_wait_readable(socket, timeout_ms);
+}
+
+export fn wait_writable(socket: i64, timeout_ms: i64) -> bool effect [network] {
+    return __net_wait_writable(socket, timeout_ms);
+}
+
+export fn try_send(socket: i64, data: string) -> i64 effect [network] {
+    return __net_try_send(socket, data);
+}
+
+export fn try_recv(socket: i64, max: i64) -> string effect [network] {
+    return __net_try_recv(socket, max);
+}
+
+export fn connect_timeout(host: string, port: i64, timeout_ms: i64) -> i64 effect [network] {
+    return __net_connect_timeout(host, port, timeout_ms);
+}
+
+export fn tls_connect(host: string, port: i64, server_name: string, timeout_ms: i64) -> i64 effect [network] {
+    return __tls_connect(host, port, server_name, timeout_ms);
+}
+
+export fn tls_connect_insecure(host: string, port: i64, server_name: string, timeout_ms: i64) -> i64 effect [network] {
+    return __tls_connect_insecure(host, port, server_name, timeout_ms);
+}
+
+export fn tls_server(host: string, port: i64, p12_path: string, password: string) -> i64 effect [network] {
+    return __tls_server(host, port, p12_path, password);
+}
+
+export fn tls_accept(listener: i64, timeout_ms: i64) -> i64 effect [network] {
+    return __tls_accept(listener, timeout_ms);
+}
+
+export fn tls_send(session: i64, data: string) -> i64 effect [network] {
+    return __tls_send(session, data);
+}
+
+export fn tls_recv(session: i64, max: i64) -> string effect [network] {
+    return __tls_recv(session, max);
+}
+
+export fn tls_close(session: i64) -> void effect [network] {
+    __tls_close(session);
+}
+
+export fn tls_listener_close(listener: i64) -> void effect [network] {
+    __tls_listener_close(listener);
+}

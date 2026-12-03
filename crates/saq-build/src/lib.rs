@@ -1239,6 +1239,12 @@ fn link_project(
         command.arg(object);
     }
     command.arg(&runtime).arg("-o").arg(output);
+    if cfg!(target_os = "macos") {
+        command
+            .args(["-framework", "Network"])
+            .args(["-framework", "Security"])
+            .args(["-framework", "CoreFoundation"]);
+    }
     if cfg!(target_os = "linux") {
         command.arg("-lpthread");
     }

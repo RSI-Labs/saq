@@ -370,6 +370,48 @@ impl<'a> Backend<'a> {
             ),
             ("saq_std_udp_close", "declare void @saq_std_udp_close(i64)"),
             (
+                "saq_std_net_set_nonblocking",
+                "declare i64 @saq_std_net_set_nonblocking(i64, i64)",
+            ),
+            (
+                "saq_std_net_wait",
+                "declare i64 @saq_std_net_wait(i64, i64, i64)",
+            ),
+            (
+                "saq_std_net_try_send",
+                "declare i64 @saq_std_net_try_send(i64, ptr, i64)",
+            ),
+            (
+                "saq_std_net_try_recv",
+                "declare ptr @saq_std_net_try_recv(i64, i64, ptr)",
+            ),
+            (
+                "saq_std_net_connect_timeout",
+                "declare i64 @saq_std_net_connect_timeout(ptr, i64, i64, i64)",
+            ),
+            (
+                "saq_std_tls_connect",
+                "declare i64 @saq_std_tls_connect(ptr, i64, i64, ptr, i64, i64, i64)",
+            ),
+            (
+                "saq_std_tls_server",
+                "declare i64 @saq_std_tls_server(ptr, i64, i64, ptr, i64, ptr, i64)",
+            ),
+            ("saq_std_tls_accept", "declare i64 @saq_std_tls_accept(i64)"),
+            (
+                "saq_std_tls_send",
+                "declare i64 @saq_std_tls_send(i64, ptr, i64)",
+            ),
+            (
+                "saq_std_tls_recv",
+                "declare ptr @saq_std_tls_recv(i64, i64, ptr)",
+            ),
+            ("saq_std_tls_close", "declare void @saq_std_tls_close(i64)"),
+            (
+                "saq_std_tls_listener_close",
+                "declare void @saq_std_tls_listener_close(i64)",
+            ),
+            (
                 "saq_std_fs_capability",
                 "declare ptr @saq_std_fs_capability(ptr, i64)",
             ),
@@ -6437,6 +6479,212 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let socket = self.gen_expr(&args[0])?;
                 let socket = self.coerce_to_i64(&socket)?;
                 self.emit(&format!("call void @saq_std_udp_close(i64 {socket})"));
+                Ok(Value::void())
+            }
+            Intrinsic::NetSetNonblocking => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let enabled = self.gen_expr(&args[1])?;
+                let enabled = self.coerce_to_i64(&enabled)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_set_nonblocking(i64 {socket}, i64 {enabled})"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::NetWaitReadable | Intrinsic::NetWaitWritable => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let timeout = self.gen_expr(&args[1])?;
+                let timeout = self.coerce_to_i64(&timeout)?;
+                let writable = if intrinsic == Intrinsic::NetWaitWritable {
+                    "1"
+                } else {
+                    "0"
+                };
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i64 @saq_std_net_wait(i64 {socket}, i64 {timeout}, i64 {writable})"
+                ));
+                let ready = self.temp();
+                self.emit(&format!("{ready} = icmp eq i64 {status}, 1"));
+                let result = self.temp();
+                self.emit(&format!("{result} = zext i1 {ready} to i8"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::NetTrySend => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let data = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&data)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_try_send(i64 {socket}, ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&data)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::NetTryRecv => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let max = self.gen_expr(&args[1])?;
+                let max = self.coerce_to_i64(&max)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_net_try_recv(i64 {socket}, i64 {max}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::NetConnectTimeout => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let timeout = self.gen_expr(&args[2])?;
+                let timeout = self.coerce_to_i64(&timeout)?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_connect_timeout(ptr {ptr}, i64 {len}, i64 {port}, i64 {timeout})"
+                ));
+                self.drop_string_value(&host)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TlsConnect | Intrinsic::TlsConnectInsecure => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let name = self.gen_expr(&args[2])?;
+                let timeout = self.gen_expr(&args[3])?;
+                let timeout = self.coerce_to_i64(&timeout)?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let (name_ptr, name_len) = self.string_parts(&name)?;
+                let insecure = if intrinsic == Intrinsic::TlsConnectInsecure {
+                    "1"
+                } else {
+                    "0"
+                };
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_tls_connect(ptr {ptr}, i64 {len}, i64 {port}, ptr {name_ptr}, i64 {name_len}, i64 {insecure}, i64 {timeout})"
+                ));
+                self.drop_string_value(&host)?;
+                self.drop_string_value(&name)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TlsServer => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let path = self.gen_expr(&args[2])?;
+                let password = self.gen_expr(&args[3])?;
+                let (host_ptr, host_len) = self.string_parts(&host)?;
+                let (path_ptr, path_len) = self.string_parts(&path)?;
+                let (password_ptr, password_len) = self.string_parts(&password)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_tls_server(ptr {host_ptr}, i64 {host_len}, i64 {port}, ptr {path_ptr}, i64 {path_len}, ptr {password_ptr}, i64 {password_len})"
+                ));
+                self.drop_string_value(&host)?;
+                self.drop_string_value(&path)?;
+                self.drop_string_value(&password)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TlsAccept => {
+                let listener = self.gen_expr(&args[0])?;
+                let listener = self.coerce_to_i64(&listener)?;
+                let timeout = self.gen_expr(&args[1])?;
+                let timeout = self.coerce_to_i64(&timeout)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_tls_accept(i64 {listener}, i64 {timeout})"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TlsSend => {
+                let handle = self.gen_expr(&args[0])?;
+                let handle = self.coerce_to_i64(&handle)?;
+                let data = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&data)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_tls_send(i64 {handle}, ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&data)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::TlsRecv => {
+                let handle = self.gen_expr(&args[0])?;
+                let handle = self.coerce_to_i64(&handle)?;
+                let max = self.gen_expr(&args[1])?;
+                let max = self.coerce_to_i64(&max)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_tls_recv(i64 {handle}, i64 {max}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::TlsClose | Intrinsic::TlsListenerClose => {
+                let handle = self.gen_expr(&args[0])?;
+                let handle = self.coerce_to_i64(&handle)?;
+                if intrinsic == Intrinsic::TlsClose {
+                    self.emit(&format!("call void @saq_std_tls_close(i64 {handle})"));
+                } else {
+                    self.emit(&format!(
+                        "call void @saq_std_tls_listener_close(i64 {handle})"
+                    ));
+                }
                 Ok(Value::void())
             }
             Intrinsic::FsCapability => {

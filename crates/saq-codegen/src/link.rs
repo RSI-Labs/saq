@@ -61,6 +61,9 @@ pub fn compile_runtime(dir: &Path, optimization: Optimization) -> Result<PathBuf
         .arg(&source)
         .arg("-o")
         .arg(&object);
+    if cfg!(target_os = "macos") {
+        command.arg("-fblocks").arg("-Wno-deprecated-declarations");
+    }
     let output = command.output().map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
@@ -84,6 +87,12 @@ pub fn link_executable(
         command.arg(object);
     }
     command.arg(&runtime).arg("-o").arg(output);
+    if cfg!(target_os = "macos") {
+        command
+            .args(["-framework", "Network"])
+            .args(["-framework", "Security"])
+            .args(["-framework", "CoreFoundation"]);
+    }
     // pthread is part of libSystem on macOS but explicit on Linux.
     if cfg!(target_os = "linux") {
         command.arg("-lpthread");

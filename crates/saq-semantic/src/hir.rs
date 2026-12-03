@@ -1160,6 +1160,20 @@ pub enum Intrinsic {
     UdpSend,
     UdpRecv,
     UdpClose,
+    NetSetNonblocking,
+    NetWaitReadable,
+    NetWaitWritable,
+    NetTrySend,
+    NetTryRecv,
+    NetConnectTimeout,
+    TlsConnect,
+    TlsConnectInsecure,
+    TlsServer,
+    TlsAccept,
+    TlsSend,
+    TlsRecv,
+    TlsClose,
+    TlsListenerClose,
     FsCapability,
     FsRead,
     FsWrite,
@@ -1203,7 +1217,21 @@ impl Intrinsic {
             | Intrinsic::UdpBind
             | Intrinsic::UdpSend
             | Intrinsic::UdpRecv
-            | Intrinsic::UdpClose => &["network"],
+            | Intrinsic::UdpClose
+            | Intrinsic::NetSetNonblocking
+            | Intrinsic::NetWaitReadable
+            | Intrinsic::NetWaitWritable
+            | Intrinsic::NetTrySend
+            | Intrinsic::NetTryRecv
+            | Intrinsic::NetConnectTimeout
+            | Intrinsic::TlsConnect
+            | Intrinsic::TlsConnectInsecure
+            | Intrinsic::TlsServer
+            | Intrinsic::TlsAccept
+            | Intrinsic::TlsSend
+            | Intrinsic::TlsRecv
+            | Intrinsic::TlsClose
+            | Intrinsic::TlsListenerClose => &["network"],
             Intrinsic::FsCapability
             | Intrinsic::FsRead
             | Intrinsic::FsWrite

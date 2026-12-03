@@ -631,8 +631,14 @@ std.net.close(listener);
 
 `std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
 slots; `std.net` provides blocking TCP client connect/send/recv/close and
-server listen/accept and UDP socket/bind/send/recv/close using `getaddrinfo`
-and sockets with `[network]`. `std.io.read_file` returns an empty string on failure; `write_file`
+server listen/accept, UDP socket/bind/send/recv/close using `getaddrinfo` and
+sockets, nonblocking readiness helpers (`set_nonblocking`, `wait_readable`,
+`wait_writable`, `try_send`, `try_recv`, `connect_timeout`), and TLS
+client/server sessions backed by Network.framework (`tls_server`,
+`tls_accept`, `tls_connect`, `tls_connect_insecure`, `tls_send`, `tls_recv`,
+`tls_close`). TLS servers load PKCS#12 identities in memory; verified clients
+evaluate the system trust chain with a bounded handshake timeout. All network
+APIs report `[network]`. `std.io.read_file` returns an empty string on failure; `write_file`
 and `file_exists` return `bool`. Threads use the macOS/POSIX runtime
 (`pthread_create`/`pthread_join`); channels are unbounded and block on receive;
 mutexes are recursive-free POSIX mutexes. These APIs report `[io]`, `[thread]`

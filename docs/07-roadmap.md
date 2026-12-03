@@ -102,9 +102,11 @@ drops; explicit functions missing them report `E008`.
 mutexes. File operations return empty strings/bools on failure. These APIs use
 the macOS/POSIX runtime and expose `[io]`, `[thread]` and `[sync]` effects.
 Atomic `i64` operations, process id/run/exit, POSIX shared memory and blocking
-TCP client/server connect/send/recv/close/listen/accept and blocking UDP
-socket/bind/send/recv/close are implemented on macOS. TLS, nonblocking IO and
-network sandboxing remain future work.
+TCP client/server connect/send/recv/close/listen/accept, blocking UDP
+socket/bind/send/recv/close, nonblocking readiness helpers and TLS
+client/server sessions (Network.framework, PKCS#12 server identities, system
+trust verification, handshake timeouts) are implemented on macOS. OS-level
+network sandboxing remains future work.
 
 ### Registry, lockfile, signatures and vendor
 

@@ -22,7 +22,14 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <Security/SecImportExport.h>
+#include <Security/SecProtocolTypes.h>
+#include <Security/SecTrust.h>
+#include <Network/Network.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -1910,6 +1917,648 @@ void saq_std_udp_close(long long socket) {
         close((int)socket);
     }
 }
+
+long long saq_std_net_set_nonblocking(long long socket, long long enabled) {
+    if (socket < 0) {
+        return -1;
+    }
+    int flags = fcntl((int)socket, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    if (enabled) {
+        flags |= O_NONBLOCK;
+    } else {
+        flags &= ~O_NONBLOCK;
+    }
+    return fcntl((int)socket, F_SETFL, flags) == 0 ? 1 : -1;
+}
+
+long long saq_std_net_wait(long long socket, long long timeout_ms, long long writable) {
+    if (socket < 0) {
+        return -1;
+    }
+    struct pollfd descriptor;
+    memset(&descriptor, 0, sizeof(descriptor));
+    descriptor.fd = (int)socket;
+    descriptor.events = writable ? POLLOUT : POLLIN;
+    int result = poll(&descriptor, 1, timeout_ms < 0 ? -1 : (int)timeout_ms);
+    if (result < 0) {
+        return -1;
+    }
+    return result == 0 ? 0 : 1;
+}
+
+long long saq_std_net_try_send(long long socket, const char *data, unsigned long long length) {
+    if (socket < 0) {
+        return -1;
+    }
+    ssize_t result = send((int)socket, data, (size_t)length, 0);
+    if (result >= 0) {
+        return (long long)result;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return -2;
+    }
+    return -1;
+}
+
+char *saq_std_net_try_recv(long long socket, long long max, unsigned long long *out_len) {
+    *out_len = 0;
+    if (socket < 0 || max <= 0) {
+        return NULL;
+    }
+    char *buffer = (char *)saq_alloc((unsigned long long)max);
+    ssize_t received = recv((int)socket, buffer, (size_t)max, 0);
+    if (received <= 0) {
+        saq_free(buffer);
+        return NULL;
+    }
+    *out_len = (unsigned long long)received;
+    return buffer;
+}
+
+long long saq_std_net_connect_timeout(
+    const char *host,
+    unsigned long long length,
+    long long port,
+    long long timeout_ms
+) {
+    char *host_name = saq_path_copy(host, length);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host_name, service, &hints, &addresses) != 0) {
+        free(host_name);
+        return -1;
+    }
+    free(host_name);
+    long long result = -1;
+    for (struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
+        int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(fd);
+            continue;
+        }
+        if (connect(fd, address->ai_addr, address->ai_addrlen) != 0
+            && errno != EINPROGRESS) {
+            close(fd);
+            continue;
+        }
+        struct pollfd descriptor;
+        memset(&descriptor, 0, sizeof(descriptor));
+        descriptor.fd = fd;
+        descriptor.events = POLLOUT;
+        int ready = poll(&descriptor, 1, timeout_ms < 0 ? -1 : (int)timeout_ms);
+        if (ready <= 0) {
+            close(fd);
+            continue;
+        }
+        int error = 0;
+        socklen_t error_len = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len) != 0 || error != 0) {
+            close(fd);
+            continue;
+        }
+        fcntl(fd, F_SETFL, flags);
+        result = fd;
+        break;
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+#if defined(__APPLE__)
+static dispatch_queue_t saq_tls_callbacks(void);
+
+typedef struct SaqTlsSession {
+    nw_connection_t connection;
+    char *server_name;
+    dispatch_queue_t queue;
+    dispatch_semaphore_t ready;
+    int state;
+} SaqTlsSession;
+
+typedef struct SaqTlsListener {
+    nw_listener_t listener;
+    SecIdentityRef identity_ref;
+    sec_identity_t identity;
+    dispatch_queue_t queue;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    SaqTlsSession *pending[64];
+    int pending_count;
+} SaqTlsListener;
+
+static SaqTlsSession *saq_tls_session_new(nw_connection_t connection) {
+    SaqTlsSession *session = (SaqTlsSession *)calloc(1, sizeof(SaqTlsSession));
+    if (session == NULL) {
+        return NULL;
+    }
+    session->connection = connection;
+    session->queue = saq_tls_callbacks();
+    dispatch_retain(session->queue);
+    session->ready = dispatch_semaphore_create(0);
+    return session;
+}
+
+static void saq_tls_session_watch(SaqTlsSession *session) {
+    nw_connection_set_state_changed_handler(
+        session->connection,
+        ^(nw_connection_state_t state, nw_error_t error) {
+            (void)error;
+            if (state == nw_connection_state_ready) {
+                session->state = 1;
+                dispatch_semaphore_signal(session->ready);
+            } else if (state == nw_connection_state_failed
+                       || state == nw_connection_state_cancelled
+                       || (state == nw_connection_state_waiting && error != NULL)) {
+                session->state = -1;
+                dispatch_semaphore_signal(session->ready);
+            }
+        }
+    );
+    nw_connection_set_queue(session->connection, session->queue);
+    nw_connection_start(session->connection);
+}
+
+static void saq_tls_session_free(SaqTlsSession *session) {
+    if (session == NULL) {
+        return;
+    }
+    if (session->connection != NULL) {
+        nw_connection_set_state_changed_handler(session->connection, NULL);
+        nw_connection_cancel(session->connection);
+        session->connection = NULL;
+    }
+    session->state = -1;
+}
+
+static int saq_tls_session_wait(SaqTlsSession *session, long long timeout_ms) {
+    dispatch_time_t deadline = timeout_ms < 0
+        ? DISPATCH_TIME_FOREVER
+        : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
+    if (dispatch_semaphore_wait(session->ready, deadline) != 0) {
+        return -2;
+    }
+    return session->state;
+}
+
+static dispatch_queue_t saq_tls_callback_queue;
+static pthread_once_t saq_tls_callback_once = PTHREAD_ONCE_INIT;
+
+static void saq_tls_callback_init(void) {
+    saq_tls_callback_queue = dispatch_queue_create(
+        "saq.tls.callback",
+        DISPATCH_QUEUE_SERIAL
+    );
+}
+
+static dispatch_queue_t saq_tls_callbacks(void) {
+    pthread_once(&saq_tls_callback_once, saq_tls_callback_init);
+    return dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+}
+
+extern const CFStringRef kSecImportToMemoryOnly __attribute__((weak_import));
+
+static SecIdentityRef saq_tls_load_identity(const char *path, const char *password) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    void *buf = malloc(n); fread(buf, 1, n, f); fclose(f);
+    CFDataRef data = CFDataCreate(NULL, buf, n); free(buf);
+    CFMutableDictionaryRef opts = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef pw = CFStringCreateWithCString(NULL, password, kCFStringEncodingUTF8);
+    CFDictionarySetValue(opts, kSecImportExportPassphrase, pw);
+    if (kSecImportToMemoryOnly != NULL) {
+        CFDictionarySetValue(opts, kSecImportToMemoryOnly, kCFBooleanTrue);
+    }
+    CFArrayRef items = NULL;
+    OSStatus st = SecPKCS12Import(data, opts, &items);
+    CFRelease(data); CFRelease(opts); CFRelease(pw);
+    if (st != 0 || !items || CFArrayGetCount(items) == 0) return NULL;
+    CFDictionaryRef d = CFArrayGetValueAtIndex(items, 0);
+    SecIdentityRef id = (SecIdentityRef)CFDictionaryGetValue(d, kSecImportItemIdentity);
+    if (id) CFRetain(id);
+    CFRelease(items);
+    return id;
+}
+
+long long saq_std_tls_connect(
+    const char *host,
+    unsigned long long length,
+    long long port,
+    const char *server_name,
+    unsigned long long server_name_length,
+    long long insecure,
+    long long timeout_ms
+) {
+    char *host_name = saq_path_copy(host, length);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char *name = server_name_length == 0
+        ? NULL
+        : saq_path_copy(server_name, server_name_length);
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    nw_endpoint_t endpoint = nw_endpoint_create_host(host_name, service);
+    nw_parameters_t parameters = nw_parameters_create_secure_tcp(
+        ^(nw_protocol_options_t tls) {
+            sec_protocol_options_t security = nw_tls_copy_sec_protocol_options(tls);
+            if (name != NULL) {
+                sec_protocol_options_set_tls_server_name(security, name);
+            }
+            sec_protocol_options_set_min_tls_protocol_version(
+                security,
+                tls_protocol_version_TLSv12
+            );
+            sec_protocol_options_set_verify_block(
+                security,
+                ^(sec_protocol_metadata_t metadata,
+                  sec_trust_t trust,
+                  sec_protocol_verify_complete_t complete) {
+                    (void)metadata;
+                    if (insecure) {
+                        complete(true);
+                        return;
+                    }
+                    SecTrustRef trust_ref = sec_trust_copy_ref(trust);
+                    if (trust_ref == NULL) {
+                        complete(false);
+                        return;
+                    }
+                    CFErrorRef error = NULL;
+                    bool trusted = SecTrustEvaluateWithError(trust_ref, &error);
+                    if (error != NULL) {
+                        CFRelease(error);
+                    }
+                    CFRelease(trust_ref);
+                    complete(trusted);
+                },
+                dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)
+            );
+        },
+        NW_PARAMETERS_DEFAULT_CONFIGURATION
+    );
+    if (endpoint == NULL || parameters == NULL) {
+        free(host_name);
+        free(name);
+        return -1;
+    }
+    nw_connection_t connection = nw_connection_create(endpoint, parameters);
+    nw_release(endpoint);
+    nw_release(parameters);
+    if (connection == NULL) {
+        free(host_name);
+        free(name);
+        return -1;
+    }
+    SaqTlsSession *session = saq_tls_session_new(connection);
+    if (session == NULL) {
+        nw_release(connection);
+        free(host_name);
+        free(name);
+        return -1;
+    }
+    session->server_name = name;
+    free(host_name);
+    saq_tls_session_watch(session);
+    if (saq_tls_session_wait(session, timeout_ms) != 1) {
+        saq_tls_session_free(session);
+        return -1;
+    }
+    return (long long)(intptr_t)session;
+}
+
+long long saq_std_tls_server(
+    const char *host,
+    unsigned long long length,
+    long long port,
+    const char *p12_path,
+    unsigned long long p12_length,
+    const char *password,
+    unsigned long long password_length
+) {
+    char *host_name = saq_path_copy(host, length);
+    char *path = saq_path_copy(p12_path, p12_length);
+    char *passphrase = saq_path_copy(password, password_length);
+    if (host_name == NULL || path == NULL || passphrase == NULL) {
+        free(host_name);
+        free(path);
+        free(passphrase);
+        return -1;
+    }
+    SecIdentityRef identity = saq_tls_load_identity(path, passphrase);
+    free(path);
+    free(passphrase);
+    if (identity == NULL) {
+        free(host_name);
+        return -1;
+    }
+    sec_identity_t security_identity = sec_identity_create(identity);
+    if (security_identity == NULL) {
+        CFRelease(identity);
+        free(host_name);
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    nw_parameters_t parameters = nw_parameters_create_secure_tcp(
+        ^(nw_protocol_options_t tls) {
+            sec_protocol_options_t security = nw_tls_copy_sec_protocol_options(tls);
+            sec_protocol_options_set_local_identity(security, security_identity);
+            sec_protocol_options_set_min_tls_protocol_version(
+                security,
+                tls_protocol_version_TLSv12
+            );
+        },
+        NW_PARAMETERS_DEFAULT_CONFIGURATION
+    );
+    nw_endpoint_t endpoint = nw_endpoint_create_host(host_name, service);
+    free(host_name);
+    if (parameters == NULL || endpoint == NULL) {
+        return -1;
+    }
+    nw_parameters_set_local_endpoint(parameters, endpoint);
+    nw_listener_t listener = nw_listener_create(parameters);
+    if (listener == NULL) {
+        nw_release(security_identity);
+        return -1;
+    }
+    SaqTlsListener *state = (SaqTlsListener *)calloc(1, sizeof(SaqTlsListener));
+    if (state == NULL) {
+        nw_release(listener);
+        nw_release(security_identity);
+        return -1;
+    }
+    state->listener = listener;
+    state->identity_ref = identity;
+    state->identity = security_identity;
+    state->queue = saq_tls_callbacks();
+    dispatch_retain(state->queue);
+    pthread_mutex_init(&state->lock, NULL);
+    pthread_cond_init(&state->wake, NULL);
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block int listening = 0;
+    nw_listener_set_queue(listener, state->queue);
+    nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
+        SaqTlsSession *session = saq_tls_session_new(connection);
+        if (session == NULL) {
+            nw_connection_cancel(connection);
+            return;
+        }
+        saq_tls_session_watch(session);
+        pthread_mutex_lock(&state->lock);
+        if (state->pending_count < 64) {
+            state->pending[state->pending_count++] = session;
+            pthread_cond_signal(&state->wake);
+        } else {
+            pthread_mutex_unlock(&state->lock);
+            saq_tls_session_free(session);
+            return;
+        }
+        pthread_mutex_unlock(&state->lock);
+    });
+    nw_listener_set_state_changed_handler(
+        listener,
+        ^(nw_listener_state_t listener_state, nw_error_t error) {
+            (void)error;
+            if (listener_state == nw_listener_state_ready) {
+                listening = 1;
+                dispatch_semaphore_signal(ready);
+            } else if (listener_state == nw_listener_state_failed) {
+                listening = -1;
+                dispatch_semaphore_signal(ready);
+            }
+        }
+    );
+    nw_listener_start(listener);
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    nw_listener_set_state_changed_handler(listener, NULL);
+    dispatch_release(ready);
+    if (listening != 1) {
+        nw_listener_cancel(listener);
+        nw_release(listener);
+        nw_release(state->identity);
+        CFRelease(state->identity_ref);
+        dispatch_release(state->queue);
+        pthread_mutex_destroy(&state->lock);
+        pthread_cond_destroy(&state->wake);
+        free(state);
+        return -1;
+    }
+    return (long long)(intptr_t)state;
+}
+
+long long saq_std_tls_accept(long long handle, long long timeout_ms) {
+    SaqTlsListener *state = (SaqTlsListener *)(intptr_t)handle;
+    if (handle <= 0 || state == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(&state->lock);
+    while (state->pending_count == 0) {
+        pthread_cond_wait(&state->wake, &state->lock);
+    }
+    SaqTlsSession *session = state->pending[0];
+    for (int index = 1; index < state->pending_count; index++) {
+        state->pending[index - 1] = state->pending[index];
+    }
+    state->pending_count -= 1;
+    pthread_mutex_unlock(&state->lock);
+    if (saq_tls_session_wait(session, timeout_ms) != 1) {
+        saq_tls_session_free(session);
+        return -1;
+    }
+    return (long long)(intptr_t)session;
+}
+
+long long saq_std_tls_send(long long handle, const char *data, unsigned long long length) {
+    SaqTlsSession *session = (SaqTlsSession *)(intptr_t)handle;
+    if (handle <= 0 || session == NULL) {
+        return -1;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int ok = 0;
+    dispatch_data_t payload = dispatch_data_create(
+        data,
+        (size_t)length,
+        NULL,
+        DISPATCH_DATA_DESTRUCTOR_DEFAULT
+    );
+    nw_connection_send(
+        session->connection,
+        payload,
+        NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,
+        true,
+        ^(nw_error_t error) {
+            ok = error == NULL;
+            dispatch_semaphore_signal(done);
+        }
+    );
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+    dispatch_release(payload);
+    return ok ? (long long)length : -1;
+}
+
+char *saq_std_tls_recv(long long handle, long long max, unsigned long long *out_len) {
+    *out_len = 0;
+    SaqTlsSession *session = (SaqTlsSession *)(intptr_t)handle;
+    if (handle <= 0 || session == NULL || max <= 0) {
+        return NULL;
+    }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block char *buffer = NULL;
+    __block unsigned long long size = 0;
+    nw_connection_receive(
+        session->connection,
+        1,
+        (uint32_t)max,
+        ^(dispatch_data_t content,
+          nw_content_context_t context,
+          bool is_complete,
+          nw_error_t error) {
+            (void)context;
+            (void)is_complete;
+            (void)error;
+            if (content != NULL) {
+                size_t content_size = dispatch_data_get_size(content);
+                char *copy = (char *)saq_alloc((unsigned long long)content_size);
+                if (copy != NULL) {
+                    dispatch_data_apply(
+                        content,
+                        ^bool(dispatch_data_t region,
+                              size_t offset,
+                              const void *bytes,
+                              size_t region_size) {
+                            (void)region;
+                            memcpy(copy + offset, bytes, region_size);
+                            return true;
+                        }
+                    );
+                    buffer = copy;
+                    size = (unsigned long long)content_size;
+                }
+            }
+            dispatch_semaphore_signal(done);
+        }
+    );
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
+    *out_len = size;
+    return buffer;
+}
+
+void saq_std_tls_close(long long handle) {
+    if (handle > 0) {
+        saq_tls_session_free((SaqTlsSession *)(intptr_t)handle);
+    }
+}
+
+void saq_std_tls_listener_close(long long handle) {
+    SaqTlsListener *state = (SaqTlsListener *)(intptr_t)handle;
+    if (handle <= 0 || state == NULL) {
+        return;
+    }
+    if (state->listener != NULL) {
+        nw_listener_set_new_connection_handler(state->listener, NULL);
+        nw_listener_set_state_changed_handler(state->listener, NULL);
+        nw_listener_cancel(state->listener);
+        nw_release(state->listener);
+        state->listener = NULL;
+    }
+    if (state->identity != NULL) {
+        nw_release(state->identity);
+        state->identity = NULL;
+    }
+    if (state->identity_ref != NULL) {
+        CFRelease(state->identity_ref);
+        state->identity_ref = NULL;
+    }
+    for (int index = 0; index < state->pending_count; index++) {
+        saq_tls_session_free(state->pending[index]);
+    }
+    state->pending_count = 0;
+}
+#else
+long long saq_std_tls_connect(
+    const char *host,
+    unsigned long long length,
+    long long port,
+    const char *server_name,
+    unsigned long long server_name_length,
+    long long insecure,
+    long long timeout_ms
+) {
+    (void)host;
+    (void)length;
+    (void)port;
+    (void)server_name;
+    (void)server_name_length;
+    (void)insecure;
+    (void)timeout_ms;
+    return -1;
+}
+
+long long saq_std_tls_server(
+    const char *host,
+    unsigned long long length,
+    long long port,
+    const char *p12_path,
+    unsigned long long p12_length,
+    const char *password,
+    unsigned long long password_length
+) {
+    (void)host;
+    (void)length;
+    (void)port;
+    (void)p12_path;
+    (void)p12_length;
+    (void)password;
+    (void)password_length;
+    return -1;
+}
+
+long long saq_std_tls_accept(long long handle, long long timeout_ms) {
+    (void)handle;
+    (void)timeout_ms;
+    return -1;
+}
+
+long long saq_std_tls_send(long long handle, const char *data, unsigned long long length) {
+    (void)handle;
+    (void)data;
+    (void)length;
+    return -1;
+}
+
+char *saq_std_tls_recv(long long handle, long long max, unsigned long long *out_len) {
+    (void)handle;
+    (void)max;
+    *out_len = 0;
+    return NULL;
+}
+
+void saq_std_tls_close(long long handle) {
+    (void)handle;
+}
+
+void saq_std_tls_listener_close(long long handle) {
+    (void)handle;
+}
+#endif
 #endif
 
 double saq_sqrt_f64(double value) { return __builtin_sqrt(value); }
