@@ -55,9 +55,9 @@ A package can ship `.saq/bin/manifest.json` with per-module interface JSON and
 precompiled objects. Consumers generate declaration-only stubs from the stable
 interface, validate ABI version and target, and link the object without reading
 the library source. The symbol hash is derived from the same module/function ID
-as the defining build. This covers the stable-ABI consumption path for
-non-generic functions and simple structs; generic/trait/enum/const binary
-modules are intentionally rejected for now.
+as the defining build. This covers non-generic functions, structs, enums and
+exported consts (with serialized values); generic/trait binary modules are
+intentionally rejected for now.
 
 ### Struct ABI policy
 

@@ -210,6 +210,8 @@ pub struct InterfaceMethodLifetime {
 pub struct InterfaceConst {
     pub name: String,
     pub ty: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 fn default_struct_abi() -> String {
@@ -1335,6 +1337,7 @@ impl ModuleInterface {
             consts.push(InterfaceConst {
                 name: constant.name.clone(),
                 ty: constant.ty.to_string(),
+                value: const_value_spelling(&constant.value).unwrap_or_default(),
             });
         }
         consts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1957,4 +1960,24 @@ fn program_function<'a>(
     }
     let name = id.rsplit("::").next()?.to_string();
     Some((module, name))
+}
+
+fn const_value_spelling(value: &ConstValue) -> Option<String> {
+    Some(match value {
+        ConstValue::Int(value) => value.to_string(),
+        ConstValue::UInt(value) => value.to_string(),
+        ConstValue::Float(value) => format!("{value:?}"),
+        ConstValue::Bool(value) => value.to_string(),
+        ConstValue::Char(value) => format!("{value:?}"),
+        ConstValue::Str(value) => format!("{value:?}"),
+        ConstValue::Unit => "()".into(),
+        ConstValue::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(const_value_spelling)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+    })
 }

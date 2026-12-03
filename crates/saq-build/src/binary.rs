@@ -119,10 +119,19 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     if !interface.traits.is_empty() {
         return Err("binary modules with traits are not supported yet".into());
     }
-    if !interface.consts.is_empty() {
-        return Err("binary modules with exported constants are not supported yet".into());
-    }
     let mut source = format!("module {};\n", interface.module);
+    for constant in &interface.consts {
+        if constant.value.is_empty() {
+            return Err(format!(
+                "binary const `{}` has no serializable value",
+                constant.name
+            ));
+        }
+        source.push_str(&format!(
+            "export const {}: {} = {};\n",
+            constant.name, constant.ty, constant.value
+        ));
+    }
     for structure in &interface.structs {
         if structure.abi == "resilient" && !structure.opaque {
             return Err(format!(
@@ -163,10 +172,39 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 enumeration.name
             ));
         }
-        return Err(format!(
-            "binary enum `{}` is not supported yet",
-            enumeration.name
-        ));
+        source.push_str(&format!("export enum {} {{\n", enumeration.name));
+        for (variant, fields) in &enumeration.variants {
+            if fields.is_empty() {
+                source.push_str(&format!("    {variant},\n"));
+                continue;
+            }
+            let tuple = fields.iter().all(|(name, _)| name.parse::<usize>().is_ok());
+            let struct_fields = fields
+                .iter()
+                .all(|(name, _)| name.parse::<usize>().is_err());
+            if tuple {
+                source.push_str(&format!(
+                    "    {variant}({}),\n",
+                    fields
+                        .iter()
+                        .map(|(_, ty)| ty.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            } else if struct_fields {
+                source.push_str(&format!("    {variant} {{ "));
+                for (name, ty) in fields {
+                    source.push_str(&format!("{name}: {ty}; "));
+                }
+                source.push_str("},\n");
+            } else {
+                return Err(format!(
+                    "binary enum `{}` variant `{variant}` mixes tuple and struct fields",
+                    enumeration.name
+                ));
+            }
+        }
+        source.push_str("}\n");
     }
     for function in &interface.functions {
         if !function.generics.is_empty() {

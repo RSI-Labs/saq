@@ -5649,6 +5649,8 @@ export struct Counter { value: i64; }
 export struct Pair { values: [i64; 2]; }
 @abi(resilient)
 export struct Holder { label: string; }
+export enum Status { Idle, Value(i64), Failed(string) }
+export const ANSWER: i64 = 42;
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5666,6 +5668,12 @@ export fn make_pair() -> Pair effect pure {
 }
 export fn make_holder(value: string) -> Holder effect pure {
     return Holder { label: value };
+}
+export fn status(value: i64) -> Status effect pure {
+    if value > 0 {
+        return Status.Value(value);
+    }
+    return Status.Idle;
 }
 "#,
     );
@@ -5737,6 +5745,14 @@ export fn main() -> i64 {
     holder.label = "new";
     print(holder.label);
     print("\n");
+    print(lib.math.ANSWER);
+    print("\n");
+    match lib.math.status(7) {
+        lib.math.Status.Value(value) => { print(value); },
+        lib.math.Status.Idle => { print(0); },
+        lib.math.Status.Failed(message) => { print(message); },
+    }
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5746,7 +5762,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n");
+    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n42\n7\n");
     assert!(result
         .modules
         .iter()
@@ -5771,6 +5787,13 @@ export fn main() -> i64 {
         .find(|structure| structure["name"] == "Pair")
         .unwrap();
     assert_eq!(pair["opaque"], true, "{interface}");
+    assert_eq!(interface["consts"][0]["name"], "ANSWER", "{interface}");
+    assert_eq!(interface["consts"][0]["value"], "42", "{interface}");
+    assert!(interface["enums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["name"] == "Status"));
 
     let manifest_path = bin_dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -5831,6 +5854,36 @@ export fn main() -> i64 {
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
         Ok(_) => panic!("non-Copy resilient field must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
+    );
+
+    let pair = interface["structs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|structure| structure["name"] == "Pair")
+        .unwrap();
+    pair["fields"][0][1] = serde_json::json!("[i64; 2]");
+    interface["enums"][0]["generics"] = serde_json::json!(["T"]);
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("generic binary enum must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "{error:?}"
+    );
+
+    interface["enums"][0]["generics"] = serde_json::json!([]);
+    interface["consts"][0]["value"] = serde_json::json!("");
+    fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("const without serialized value must be rejected"),
         Err(error) => error,
     };
     assert!(

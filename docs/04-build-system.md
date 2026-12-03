@@ -245,10 +245,11 @@ is absent, the build:
 
 The binary module's action key includes the interface hash, object hash,
 ABI/compiler metadata, target and optimization. The current stub generator
-supports non-generic functions, `@abi(frozen)` structs, and explicit
-`@abi(resilient)` structs with ownership-aware getter/setter accessors for
-scalar, Copy and non-Copy fields; unknown field types are rejected with `B131`,
-as are traits, consts, enums and generics. Public structs default to `resilient` in the
+supports non-generic functions, non-generic enums, exported consts with a
+serialized value, `@abi(frozen)` structs, and explicit `@abi(resilient)`
+structs with ownership-aware getter/setter accessors for scalar, Copy and
+non-Copy fields. Unknown field types, generic enums, consts without a
+serialized value, traits and generics are rejected with `B131`. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency
