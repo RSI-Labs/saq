@@ -49,6 +49,16 @@ layouts. Unsupported bodies keep the previous `linkonce_odr` monomorphization
 fallback with deterministic symbols. This preserves language coverage while
 providing a stable cross-module generic ABI.
 
+### Source-less binary module packages
+
+A package can ship `.saq/bin/manifest.json` with per-module interface JSON and
+precompiled objects. Consumers generate declaration-only stubs from the stable
+interface, validate ABI version and target, and link the object without reading
+the library source. The symbol hash is derived from the same module/function ID
+as the defining build. This covers the stable-ABI consumption path for
+non-generic functions and simple structs; generic/trait/enum/const binary
+modules are intentionally rejected for now.
+
 ### Registry, lockfile, signatures and vendor
 
 Registry dependencies use semver resolution, a deterministic JSON bundle

@@ -1,0 +1,189 @@
+//! Source-less binary module packages.
+//!
+//! A package may ship `.saq/bin/manifest.json`, interface JSON files and
+//! precompiled object files. The consumer generates a declaration-only Saq
+//! module from the interface, type-checks calls against it, and links the
+//! original object instead of recompiling the module source.
+
+use saq_common::ABI_VERSION;
+use saq_semantic::interface::ModuleInterface;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MANIFEST_PATH: &str = ".saq/bin/manifest.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BinaryManifest {
+    pub abi_version: u32,
+    pub compiler_version: String,
+    pub target: String,
+    pub optimization: String,
+    pub modules: Vec<BinaryModuleEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BinaryModuleEntry {
+    pub module: String,
+    pub interface: String,
+    pub object: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinaryModule {
+    pub module: String,
+    pub interface: ModuleInterface,
+    pub interface_path: PathBuf,
+    pub object: PathBuf,
+    pub target: String,
+    pub optimization: String,
+    pub compiler_version: String,
+}
+
+/// Load and validate a binary package rooted at `root`.
+///
+/// Returns `Ok(None)` when the package has no binary manifest. Invalid ABI
+/// metadata is rejected before any consumer source is type-checked.
+pub fn load(root: &Path) -> Result<Option<(BinaryManifest, Vec<BinaryModule>)>, String> {
+    let manifest_path = root.join(MANIFEST_PATH);
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
+    let manifest: BinaryManifest = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid {}: {error}", manifest_path.display()))?;
+    if manifest.abi_version != ABI_VERSION {
+        return Err(format!(
+            "binary package ABI version {} does not match compiler ABI {}",
+            manifest.abi_version, ABI_VERSION
+        ));
+    }
+    if manifest.modules.is_empty() {
+        return Err("binary package contains no modules".into());
+    }
+    let bin_root = manifest_path
+        .parent()
+        .expect("manifest has a parent directory");
+    let mut modules = Vec::new();
+    for entry in &manifest.modules {
+        let interface_path = bin_root.join(&entry.interface);
+        let object_path = bin_root.join(&entry.object);
+        if !interface_path.is_file() {
+            return Err(format!(
+                "binary module `{}` interface is missing: {}",
+                entry.module,
+                interface_path.display()
+            ));
+        }
+        if !object_path.is_file() {
+            return Err(format!(
+                "binary module `{}` object is missing: {}",
+                entry.module,
+                object_path.display()
+            ));
+        }
+        let interface_text = fs::read_to_string(&interface_path)
+            .map_err(|error| format!("cannot read {}: {error}", interface_path.display()))?;
+        let interface: ModuleInterface = serde_json::from_str(&interface_text)
+            .map_err(|error| format!("invalid {}: {error}", interface_path.display()))?;
+        if interface.module != entry.module {
+            return Err(format!(
+                "binary module mismatch: manifest says `{}`, interface says `{}`",
+                entry.module, interface.module
+            ));
+        }
+        if interface.abi_version != ABI_VERSION {
+            return Err(format!(
+                "binary module `{}` interface ABI version {} does not match compiler ABI {}",
+                entry.module, interface.abi_version, ABI_VERSION
+            ));
+        }
+        modules.push(BinaryModule {
+            module: entry.module.clone(),
+            interface,
+            interface_path,
+            object: object_path,
+            target: manifest.target.clone(),
+            optimization: manifest.optimization.clone(),
+            compiler_version: manifest.compiler_version.clone(),
+        });
+    }
+    Ok(Some((manifest, modules)))
+}
+
+/// Generate a declaration-only Saq module from an interface. Function IDs and
+/// therefore `saq_f_<hash>` symbols match the defining module, so calls resolve
+/// to the precompiled object's symbols without source.
+pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
+    if !interface.traits.is_empty() {
+        return Err("binary modules with traits are not supported yet".into());
+    }
+    if !interface.consts.is_empty() {
+        return Err("binary modules with exported constants are not supported yet".into());
+    }
+    let mut source = format!("module {};\n", interface.module);
+    for structure in &interface.structs {
+        if !structure.generics.is_empty() {
+            return Err(format!(
+                "binary struct `{}` uses generics, which are not supported yet",
+                structure.name
+            ));
+        }
+        source.push_str(&format!("export struct {} {{", structure.name));
+        for (field, ty) in &structure.fields {
+            source.push_str(&format!(" {field}: {ty};"));
+        }
+        source.push_str(" }\n");
+    }
+    for enumeration in &interface.enums {
+        if !enumeration.generics.is_empty() {
+            return Err(format!(
+                "binary enum `{}` uses generics, which are not supported yet",
+                enumeration.name
+            ));
+        }
+        return Err(format!(
+            "binary enum `{}` is not supported yet",
+            enumeration.name
+        ));
+    }
+    for function in &interface.functions {
+        if !function.generics.is_empty() {
+            return Err(format!(
+                "binary function `{}` uses generics, which are not supported yet",
+                function.name
+            ));
+        }
+        if function.is_async {
+            return Err(format!(
+                "binary async function `{}` is not supported yet",
+                function.name
+            ));
+        }
+        if function.abi.is_some() {
+            return Err(format!(
+                "binary function `{}` uses an explicit ABI, which is not supported yet",
+                function.name
+            ));
+        }
+        let params = function
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| format!("p{index}: {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let effects = if function.effects.is_empty() {
+            "pure".to_string()
+        } else {
+            format!("[{}]", function.effects.join(", "))
+        };
+        let unsafe_prefix = if function.is_unsafe { "unsafe " } else { "" };
+        source.push_str(&format!(
+            "export {unsafe_prefix}fn {}({params}) -> {} effect {effects};\n",
+            function.name, function.ret
+        ));
+    }
+    Ok(source)
+}

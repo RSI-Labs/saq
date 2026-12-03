@@ -407,7 +407,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 226 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 227 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 64 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -436,13 +436,13 @@ This verifies the full pipeline instead of stopping at IR generation.
 | semantic | 5 + 4 inference |
 | codegen | 3 |
 | driver | native conformance (63 programs + @test file, via `saq test`) + errors (100 cases) + 1 const-generic cross-module test + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 7 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
-| build | 3 unit + 57 integration + 1 cross-version integration |
+| build | 3 unit + 58 integration + 1 cross-version integration |
 | server | 12 integration |
 | fmt | 6 (format/idempotence/doc-comment/all-case/options round-trip/line wrapping/literal safety) |
 | lsp | 10 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols, formatting + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 6 (fmt, fmt options, fmt wrapping, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 227 Rust test functions (226 passed, 1 native-conformance runner ignored) + 64 native conformance programs + 100 diagnostic cases + fuzz |
+| **Total test functions** | 228 Rust test functions (227 passed, 1 native-conformance runner ignored) + 64 native conformance programs + 100 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert

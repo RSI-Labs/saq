@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub mod binary;
 pub mod cas;
 pub mod manifest;
 pub mod registry;
@@ -118,6 +119,7 @@ pub struct Project {
     pub registry_cache_hits: usize,
     pub registry_roots: BTreeMap<String, PathBuf>,
     pub module_optimizations: BTreeMap<String, Optimization>,
+    pub binary_modules: BTreeMap<String, binary::BinaryModule>,
 }
 
 impl Project {
@@ -176,6 +178,7 @@ impl Project {
             registry_cache_hits: resolution.cache_hits,
             registry_roots,
             module_optimizations: BTreeMap::new(),
+            binary_modules: BTreeMap::new(),
         };
         project.scan_package(&root, true, &mut BTreeSet::new());
         let std_optimization = project
@@ -261,6 +264,7 @@ impl Project {
         };
         let source_root = self.package_root(&canonical, &manifest);
         self.scan_sources(&source_root, &manifest.build);
+        self.scan_binary_package(&canonical);
         for (name, spec) in &manifest.dependencies {
             if let Some(path) = spec.path() {
                 if path.is_empty() {
@@ -287,6 +291,40 @@ impl Project {
                     format!("dependency `{name}` needs a path or version"),
                 ));
             }
+        }
+    }
+
+    fn scan_binary_package(&mut self, root: &Path) {
+        let (manifest, modules) = match binary::load(root) {
+            Ok(Some(package)) => package,
+            Ok(None) => return,
+            Err(error) => {
+                self.diagnostics.push(Diagnostic::error("B130", error));
+                return;
+            }
+        };
+        let optimization = Optimization::parse(&manifest.optimization).unwrap_or(Optimization::O2);
+        for module in modules {
+            if self.sources.contains_key(&module.module) {
+                continue;
+            }
+            let source = match binary::stub_source(&module.interface) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "B131",
+                        format!("binary module `{}`: {error}", module.module),
+                    ));
+                    continue;
+                }
+            };
+            self.module_files
+                .insert(module.module.clone(), module.interface_path.clone());
+            self.sources.insert(module.module.clone(), source);
+            self.imports.insert(module.module.clone(), Vec::new());
+            self.module_optimizations
+                .insert(module.module.clone(), optimization);
+            self.binary_modules.insert(module.module.clone(), module);
         }
     }
 
@@ -502,6 +540,30 @@ impl Project {
     pub fn build(&mut self, output: Option<PathBuf>, options: &BuildOptions) -> BuildResult {
         let units = self.units();
         let compile_options = self.options();
+        let mut binary_diagnostics = Vec::new();
+        for (module, binary) in &self.binary_modules {
+            if binary.target != compile_options.target.triple {
+                binary_diagnostics.push(Diagnostic::error(
+                    "B132",
+                    format!(
+                        "binary module `{module}` targets `{}` but the build targets `{}`",
+                        binary.target, compile_options.target.triple
+                    ),
+                ));
+            }
+        }
+        if !binary_diagnostics.is_empty() {
+            return BuildResult {
+                executable: None,
+                modules: Vec::new(),
+                diagnostics: binary_diagnostics,
+                compiled: 0,
+                cache_hits: 0,
+                remote_hits: 0,
+                remote_executions: 0,
+                interface_dir: None,
+            };
+        }
         let result = saq_driver::compile_units(units.clone(), &compile_options);
         let mut diagnostics = result.diagnostics.clone();
         if result.has_errors() {
@@ -534,6 +596,15 @@ impl Project {
         let mut source_hashes = BTreeMap::new();
         let inferred_return_sources = saq_semantic::borrow::inferred_return_sources(&program);
         for module in &self.order {
+            if let Some(binary) = self.binary_modules.get(module) {
+                let object_hash = file_hash(&binary.object).unwrap_or_default();
+                interfaces.insert(module.clone(), binary.interface.clone());
+                source_hashes.insert(
+                    module.clone(),
+                    hash_parts([binary.interface.hash().as_bytes(), object_hash.as_bytes()]),
+                );
+                continue;
+            }
             let interface = ModuleInterface::from_program_with_inferred_sources(
                 &program,
                 module,
@@ -611,6 +682,25 @@ impl Project {
             let mut module_options = compile_options.clone();
             if let Some(optimization) = self.module_optimizations.get(module) {
                 module_options.optimization = *optimization;
+            }
+            if let Some(binary) = self.binary_modules.get(module) {
+                let object_hash = file_hash(&binary.object).unwrap_or_default();
+                let action_key = binary_action_key(binary, &object_hash);
+                action_keys.insert(module.clone(), action_key.clone());
+                modules.push(ModuleBuildInfo {
+                    module: module.clone(),
+                    source_hash: source_hashes[module].clone(),
+                    interface_hash: binary.interface.hash(),
+                    action_key: action_key.clone(),
+                    object: binary.object.clone(),
+                    from_cache: false,
+                    imports: Vec::new(),
+                });
+                objects.push(binary.object.clone());
+                if let Some(server) = &server_client {
+                    let _ = server.add_dependency(&client_id, module, &action_key);
+                }
+                continue;
             }
             let interface = &interfaces[module];
             let interface_hash = interface.hash();
@@ -1017,6 +1107,19 @@ fn compiler_fingerprint(options: &CompileOptions) -> String {
     } else {
         saq_common::compiler_version().to_string()
     }
+}
+
+fn binary_action_key(binary: &binary::BinaryModule, object_hash: &str) -> String {
+    hash_parts([
+        "saq-binary-v1".to_string(),
+        saq_common::ABI_VERSION.to_string(),
+        binary.compiler_version.clone(),
+        binary.target.clone(),
+        binary.optimization.clone(),
+        binary.module.clone(),
+        binary.interface.hash(),
+        object_hash.to_string(),
+    ])
 }
 
 fn module_action_key(

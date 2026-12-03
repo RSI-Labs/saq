@@ -210,6 +210,32 @@ releases; source/interface hashes and the remote interface check still apply.
 - Link step compiles/caches the C runtime and links all module objects in
   dependency order.
 
+## Source-less binary module packages
+
+A dependency may ship precompiled modules under `.saq/bin/`:
+
+```text
+.saq/bin/manifest.json
+.saq/bin/lib.math.json      # ModuleInterface JSON
+.saq/bin/lib.math.o         # precompiled object
+```
+
+The manifest records `abi_version`, `compiler_version`, `target`,
+`optimization` and the module/interface/object paths. When the package source
+is absent, the build:
+
+1. validates the manifest/interface ABI version against the compiler and the
+   binary target against the requested target;
+2. generates a declaration-only Saq module from the interface, preserving
+   function IDs and therefore the stable `saq_f_<hash>` symbols;
+3. type-checks the consumer against that stub;
+4. links the precompiled object instead of compiling the module.
+
+The binary module's action key includes the interface hash, object hash,
+ABI/compiler metadata, target and optimization. The current stub generator
+supports non-generic functions, simple structs and no traits/consts/enums; those
+cases are rejected with `B131` rather than compiled unsafely.
+
 ## Concurrency
 
 `CacheLock` creates `locks/<action_key>.lock` with `create_new`; other processes

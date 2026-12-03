@@ -132,8 +132,12 @@ impl<'a> Backend<'a> {
             };
             self.base_symbols.insert(id.clone(), symbol.clone());
             self.symbols.insert(id.clone(), symbol.clone());
-            if function.abi.is_some() || function.body.is_none() {
+            if function.abi.is_some() {
                 self.emit_extern_declaration(&function);
+                continue;
+            }
+            if function.body.is_none() {
+                self.emit_symbol_declaration(&function, &symbol);
                 continue;
             }
             let is_local = self

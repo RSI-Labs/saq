@@ -5622,3 +5622,127 @@ export fn add(a: i64, b: i64) -> i64 effect pure {
     assert!(!second.has_errors(), "{:?}", second.diagnostics);
     assert_eq!(second.cache_hits, 2, "{:?}", second.modules);
 }
+
+#[test]
+fn consumes_binary_module_after_library_source_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep_root = dir.path().join("dep");
+    write(
+        &dep_root.join("saq.toml"),
+        r#"[package]
+name = "mathlib"
+version = "0.1.0"
+entry = "src/math.saq"
+
+[build]
+optimization = "O2"
+"#,
+    );
+    write(
+        &dep_root.join("src/math.saq"),
+        r#"module lib.math;
+export fn add(a: i64, b: i64) -> i64 effect pure {
+    return a + b;
+}
+"#,
+    );
+    let dep_project = Project::load(&dep_root).unwrap();
+    let dep_options = dep_project.options();
+    let compiled = saq_driver::compile_units(dep_project.units(), &dep_options);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let program = compiled.program.expect("library program");
+    let interface = saq_semantic::interface::ModuleInterface::from_program(&program, "lib.math");
+    let codegen = saq_codegen::generate_module(&program, &dep_options, Some("lib.math"));
+    assert!(!codegen.has_errors(), "{:?}", codegen.diagnostics);
+    let bin_dir = dep_root.join(".saq/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("lib.math.json"), interface.to_json()).unwrap();
+    saq_codegen::compile_object(
+        &codegen.ir,
+        &bin_dir.join("lib.math.o"),
+        dep_options.optimization,
+        &[],
+    )
+    .unwrap();
+    write(
+        &bin_dir.join("manifest.json"),
+        &serde_json::json!({
+            "abi_version": saq_common::ABI_VERSION,
+            "compiler_version": saq_common::compiler_version(),
+            "target": saq_common::Target::host().triple,
+            "optimization": "O2",
+            "modules": [{
+                "module": "lib.math",
+                "interface": "lib.math.json",
+                "object": "lib.math.o"
+            }]
+        })
+        .to_string(),
+    );
+    fs::remove_file(dep_root.join("src/math.saq")).unwrap();
+
+    let app_root = dir.path().join("app");
+    write(
+        &app_root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+mathlib = { path = "../dep" }
+"#,
+    );
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.math;
+export fn main() -> i64 {
+    print(lib.math.add(20, 22));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut app_project = Project::load(&app_root).expect("load consumer");
+    let executable = app_root.join("app");
+    let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(result.compiled, 1, "{:?}", result.modules);
+    assert_eq!(run(&executable), "42\n");
+    assert!(result
+        .modules
+        .iter()
+        .any(|module| module.module == "lib.math"));
+
+    let manifest_path = bin_dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["abi_version"] = serde_json::json!(saq_common::ABI_VERSION + 1);
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("ABI mismatch must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B130"),
+        "{error:?}"
+    );
+
+    manifest["abi_version"] = serde_json::json!(saq_common::ABI_VERSION);
+    manifest["target"] = serde_json::json!("x86_64-unknown-linux-gnu");
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let mut project = Project::load(&app_root).unwrap();
+    let mismatch = project.build(
+        Some(app_root.join("wrong-target")),
+        &local_options(&app_root),
+    );
+    assert!(
+        mismatch
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "B132"),
+        "{:?}",
+        mismatch.diagnostics
+    );
+}
