@@ -18,11 +18,11 @@ Zig's MinGW CRT, and links a PE32+ executable. It proves the runtime/port and
 ABI link path, but cannot replace native Windows execution; the GitHub workflow
 is the native execution path.
 
-Verified run: https://github.com/RSI-Labs/saq/actions/runs/47022372361
+Verified run: https://github.com/RSI-Labs/saq/actions/runs/47028609413
 (`windows-latest`, clang 20.1.8 with MSVC CRT).
 
 ```text
-cargo test --workspace --release -- --test-threads=1  -> passed
+cargo test --workspace --release -- --test-threads=1  -> 216 passed, 0 failed, 1 ignored
 saq test .                                             -> 62 passed, 0 failed
 runtime smoke filters                                  -> all passed
 examples/hello.saq                                     -> hello, saq

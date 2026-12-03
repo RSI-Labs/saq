@@ -74,7 +74,7 @@ policy, not the local resolution/download/vendor path.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
   and transparency-log gossip beyond the signed per-registry key manifest.
 - Additional Windows targets and long-running MSVC CRT soak coverage. Native
-  x86-64 Windows CI is green (run 47022372361): full Rust tests, `saq test .`
+  x86-64 Windows CI is green (run 47028609413): full Rust tests, `saq test .`
   (62/62), runtime smoke filters, and `hello.exe`. See `docs/windows-ci.md`.
 - Full SMT/theorem-prover contract verification beyond the built-in linear
   Fourier-Motzkin fragment and symbolic heap cells (nonlinear arithmetic,
