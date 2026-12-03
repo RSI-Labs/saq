@@ -136,7 +136,10 @@ pub fn run_case(case: &TestCase, options: &CompileOptions) -> TestOutcome {
             let exit = exit_code(&output.status);
             let mut passed = true;
             let mut message = String::new();
-            if exit != Some(case.expected_exit) {
+            let expected_exit = Some(case.expected_exit);
+            let exit_matches = exit == expected_exit
+                || (cfg!(windows) && case.expected_exit == 134 && exit == Some(-1073740791));
+            if !exit_matches {
                 passed = false;
                 message = format!("expected exit {}, got {:?}", case.expected_exit, exit);
             } else if !case.expected_stdout.trim_end().is_empty()
