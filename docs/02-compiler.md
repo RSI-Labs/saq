@@ -307,14 +307,22 @@ lifetimes that are not tied to a matching parameter (`B014`).
   return path against `ensures` with `result`/`old` bindings (`T125` when a
   postcondition is not proved), and reuses the loop fixed-point solver for
   loop-exit invariants. Facts include boolean values, integer equalities,
-  interval bounds, and local-local relations. This is intentionally lighter
-  than an SMT solver; unsupported contract expressions are rejected in static
-  mode rather than assumed.
+  interval bounds, local-local relations, and linear inequalities. A small
+  Fourier-Motzkin decision procedure proves implications that need several
+  facts to combine (for example `a <= b` and `b + 1 <= c` imply
+  `a + 1 <= c`), including equalities derived from opposite inequalities.
+  Call-site queries rename callee parameters to fresh slots and substitute the
+  caller's affine arguments, avoiding `LocalId` capture. The procedure returns
+  `unknown` on nonlinear terms, disequalities, overflow, or an oversized
+  constraint set; static mode then rejects the contract instead of assuming it.
 - Heap predicates are lowered to symbolic heap cells for reference parameters:
   `*value` and `old(*value)` become tracked locals, and a `&mut` cell is related
   to its entry snapshot. This proves contracts such as
-  `ensures *value == old(*value) + 1` for `*value = *value + 1`; unsupported
-  aliasing/quantified heap predicates still fall back conservatively.
+  `ensures *value == old(*value) + 1` for `*value = *value + 1` and
+  `ensures *a == old(*b)` for a two-reference swap. Facts that mention an
+  assigned cell are invalidated on non-invertible writes (`*b = tmp`), while
+  invertible self-updates (`*a = *a + 1`) are propagated. Arbitrary alias
+  graphs and quantified heap predicates still fall back conservatively.
 
 ## Smart pointers and tracing GC
 

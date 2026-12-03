@@ -449,7 +449,7 @@ impl SymbolicFacts {
         {
             return Some(false);
         }
-        None
+        affine_implies(&self.affines, fact)
     }
 
     fn relation_holds(&self, left: LocalId, op: InferredCompareOp, right: LocalId) -> Option<bool> {
@@ -814,6 +814,239 @@ fn loop_affine_fact(
     Some(affine_normalize(coeffs, op, constant.checked_neg()?))
 }
 
+/// A linear inequality over integer locals: `sum(coeff * local) <= rhs`.
+///
+/// The static contract checker uses this as a tiny SMT-style decision
+/// procedure. It is intentionally not a general theorem prover: it decides
+/// conjunctions of linear inequalities with Fourier-Motzkin elimination and
+/// returns `None` as soon as the query leaves that fragment (disjunctions,
+/// disequalities, overflow, or too many derived constraints).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinearInequality {
+    coeffs: BTreeMap<LocalId, i128>,
+    rhs: i128,
+}
+
+fn affine_to_inequalities(fact: &AffineFact, out: &mut Vec<LinearInequality>) -> Option<()> {
+    let negated =
+        |coeffs: &BTreeMap<LocalId, i128>, rhs: i128| -> Option<(BTreeMap<LocalId, i128>, i128)> {
+            let coeffs = coeffs
+                .iter()
+                .map(|(slot, value)| Some((*slot, value.checked_neg()?)))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some((coeffs, rhs.checked_neg()?))
+        };
+    let push = |coeffs: BTreeMap<LocalId, i128>, rhs: i128, out: &mut Vec<LinearInequality>| {
+        out.push(LinearInequality { coeffs, rhs });
+    };
+    match fact.op {
+        InferredCompareOp::Le => push(fact.coeffs.clone(), fact.rhs, out),
+        InferredCompareOp::Lt => {
+            push(fact.coeffs.clone(), fact.rhs.checked_sub(1)?, out);
+        }
+        InferredCompareOp::Ge => {
+            let (coeffs, rhs) = negated(&fact.coeffs, fact.rhs)?;
+            push(coeffs, rhs, out);
+        }
+        InferredCompareOp::Gt => {
+            let (coeffs, rhs) = negated(&fact.coeffs, fact.rhs.checked_add(1)?)?;
+            push(coeffs, rhs, out);
+        }
+        InferredCompareOp::Eq => {
+            push(fact.coeffs.clone(), fact.rhs, out);
+            let (coeffs, rhs) = negated(&fact.coeffs, fact.rhs)?;
+            push(coeffs, rhs, out);
+        }
+        InferredCompareOp::Ne => return None,
+    }
+    Some(())
+}
+
+fn linear_normalize(mut inequality: LinearInequality) -> LinearInequality {
+    inequality.coeffs.retain(|_, value| *value != 0);
+    inequality
+}
+
+fn linear_feasible(mut constraints: Vec<LinearInequality>) -> Option<bool> {
+    let mut rounds = 0usize;
+    loop {
+        rounds += 1;
+        if rounds > 64 {
+            return None;
+        }
+        let mut simplified = Vec::with_capacity(constraints.len());
+        for constraint in constraints {
+            let constraint = linear_normalize(constraint);
+            if constraint.coeffs.is_empty() {
+                if constraint.rhs < 0 {
+                    return Some(false);
+                }
+                continue;
+            }
+            if !simplified.iter().any(|existing| existing == &constraint) {
+                simplified.push(constraint);
+            }
+        }
+        constraints = simplified;
+        if constraints.is_empty() {
+            return Some(true);
+        }
+        if constraints.len() > 512 {
+            return None;
+        }
+
+        let variables = constraints
+            .iter()
+            .flat_map(|constraint| constraint.coeffs.keys().copied())
+            .collect::<BTreeSet<_>>();
+        let mut one_sided = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for variable in variables {
+            let mut positive = Vec::new();
+            let mut negative = Vec::new();
+            for (index, constraint) in constraints.iter().enumerate() {
+                match constraint.coeffs.get(&variable).copied().unwrap_or(0) {
+                    value if value > 0 => positive.push(index),
+                    value if value < 0 => negative.push(index),
+                    _ => {}
+                }
+            }
+            if positive.is_empty() || negative.is_empty() {
+                one_sided.insert(variable);
+            } else {
+                candidates.push((
+                    positive.len() * negative.len(),
+                    variable,
+                    positive,
+                    negative,
+                ));
+            }
+        }
+        if !one_sided.is_empty() {
+            // A variable that occurs with only one sign can always be chosen
+            // far enough in the opposite direction, regardless of the other
+            // variables, so its constraints are existentially satisfied.
+            constraints.retain(|constraint| {
+                !constraint
+                    .coeffs
+                    .keys()
+                    .any(|variable| one_sided.contains(variable))
+            });
+            continue;
+        }
+        candidates.sort_by_key(|(cost, variable, _, _)| (*cost, *variable));
+        let Some((_, variable, positive, negative)) = candidates.into_iter().next() else {
+            return Some(true);
+        };
+
+        let mut next = Vec::new();
+        for constraint in &constraints {
+            if !constraint.coeffs.contains_key(&variable) {
+                next.push(constraint.clone());
+            }
+        }
+        for positive_index in positive {
+            let left = &constraints[positive_index];
+            let positive_coefficient = left.coeffs[&variable];
+            for negative_index in &negative {
+                let right = &constraints[*negative_index];
+                let negative_coefficient = -right.coeffs[&variable];
+                let mut coeffs: BTreeMap<LocalId, i128> = BTreeMap::new();
+                for (slot, value) in &left.coeffs {
+                    let scaled = value.checked_mul(negative_coefficient)?;
+                    *coeffs.entry(*slot).or_insert(0i128) = coeffs
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(0i128)
+                        .checked_add(scaled)?;
+                }
+                for (slot, value) in &right.coeffs {
+                    let scaled = value.checked_mul(positive_coefficient)?;
+                    *coeffs.entry(*slot).or_insert(0i128) = coeffs
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(0i128)
+                        .checked_add(scaled)?;
+                }
+                let rhs = left
+                    .rhs
+                    .checked_mul(negative_coefficient)?
+                    .checked_add(right.rhs.checked_mul(positive_coefficient)?)?;
+                coeffs.remove(&variable);
+                next.push(linear_normalize(LinearInequality { coeffs, rhs }));
+                if next.len() > 512 {
+                    return None;
+                }
+            }
+        }
+        constraints = next;
+    }
+}
+
+fn affine_implies(assumptions: &[AffineFact], query: &AffineFact) -> Option<bool> {
+    let with_op = |op: InferredCompareOp| AffineFact {
+        coeffs: query.coeffs.clone(),
+        op,
+        rhs: query.rhs,
+    };
+    match query.op {
+        InferredCompareOp::Eq => {
+            // Both directions prove equality; either strict direction refutes
+            // it. Anything else stays unknown instead of guessing.
+            let le = affine_implies(assumptions, &with_op(InferredCompareOp::Le));
+            let ge = affine_implies(assumptions, &with_op(InferredCompareOp::Ge));
+            if le == Some(true) && ge == Some(true) {
+                return Some(true);
+            }
+            let lt = affine_implies(assumptions, &with_op(InferredCompareOp::Lt));
+            let gt = affine_implies(assumptions, &with_op(InferredCompareOp::Gt));
+            if lt == Some(true) || gt == Some(true) {
+                return Some(false);
+            }
+            None
+        }
+        InferredCompareOp::Ne => {
+            if affine_implies(assumptions, &with_op(InferredCompareOp::Eq)) == Some(true) {
+                return Some(false);
+            }
+            let lt = affine_implies(assumptions, &with_op(InferredCompareOp::Lt));
+            let gt = affine_implies(assumptions, &with_op(InferredCompareOp::Gt));
+            if lt == Some(true) || gt == Some(true) {
+                return Some(true);
+            }
+            None
+        }
+        _ => {
+            let mut base = Vec::new();
+            for fact in assumptions {
+                // Disequalities are disjunctive, outside the linear
+                // conjunction fragment. Dropping them is sound: it can only
+                // weaken the assumptions and cause an `unknown` result.
+                if fact.op == InferredCompareOp::Ne {
+                    continue;
+                }
+                affine_to_inequalities(fact, &mut base)?;
+            }
+            let negated = AffineFact {
+                coeffs: query.coeffs.clone(),
+                op: negate_compare(query.op.clone()),
+                rhs: query.rhs,
+            };
+            let mut with_negation = base.clone();
+            affine_to_inequalities(&negated, &mut with_negation)?;
+            if linear_feasible(with_negation)? == false {
+                return Some(true);
+            }
+            let mut with_query = base;
+            affine_to_inequalities(query, &mut with_query)?;
+            if linear_feasible(with_query)? == false {
+                return Some(false);
+            }
+            None
+        }
+    }
+}
+
 fn affine_add(state: &mut LoopValueState, fact: AffineFact) {
     if !state
         .affines
@@ -841,7 +1074,7 @@ fn affine_holds(state: &LoopValueState, fact: &AffineFact) -> Option<bool> {
     {
         return Some(false);
     }
-    None
+    affine_implies(&state.affines, fact)
 }
 
 fn affine_substitute(
@@ -1124,13 +1357,37 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
     let value_affine = affine_expr(value, Some(state));
     if !state.affines.is_empty() {}
     let mut derived_affines = Vec::new();
+    // An assignment can only be propagated through facts that mention the
+    // assigned slot when the right-hand side is invertible for that slot
+    // (`slot = slot + k`). Arbitrary overwrites (`slot = other`) invalidate
+    // those facts; keeping them by substitution would incorrectly constrain
+    // the new value.
+    let invertible = value_affine
+        .as_ref()
+        .is_some_and(|(coeffs, _)| coeffs.get(&slot).copied() == Some(1));
     for fact in &state.affines {
-        if let Some(value_affine) = &value_affine {
-            if let Some(fact) = affine_substitute(fact, slot, value_affine) {
-                derived_affines.push(fact);
-            }
-        } else if !fact.coeffs.contains_key(&slot) {
+        if !fact.coeffs.contains_key(&slot) {
             derived_affines.push(fact.clone());
+        } else if invertible {
+            if let Some(value_affine) = &value_affine {
+                if let Some(fact) = affine_substitute(fact, slot, value_affine) {
+                    derived_affines.push(fact);
+                }
+            }
+        }
+    }
+    if let Some((coeffs, constant)) = &value_affine {
+        // Record `slot == rhs` so later postconditions can relate the assigned
+        // local to the expression. Self-referential assignments (`i = i + 1`)
+        // are already propagated by `affine_substitute` above; adding an
+        // unsubstituted equality for them would be unsound.
+        if !coeffs.contains_key(&slot) {
+            let mut equality = BTreeMap::new();
+            equality.insert(slot, 1i128);
+            for (local, coefficient) in coeffs {
+                *equality.entry(*local).or_insert(0i128) -= coefficient;
+            }
+            derived_affines.push(affine_normalize(equality, InferredCompareOp::Eq, *constant));
         }
     }
     let mut derived = Vec::new();
@@ -1219,45 +1476,89 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
             }
         }
         HirExprKind::Local(source) => {
-            for (left, relation, right) in &state.relations {
-                if *left == *source {
-                    derived.push((slot, *relation, *right));
-                } else if *right == *source {
-                    derived.push((*left, *relation, slot));
-                } else {
-                    derived.push((*left, *relation, *right));
+            if *source == slot {
+                derived.extend(state.relations.iter().cloned());
+                derived_differences.extend(state.differences.iter().cloned());
+                derived_diff2s.extend(state.diff2s.iter().cloned());
+            } else {
+                for (left, relation, right) in &state.relations {
+                    if *left == *source {
+                        if *right != slot {
+                            derived.push((slot, *relation, *right));
+                        }
+                    } else if *right == *source {
+                        if *left != slot {
+                            derived.push((*left, *relation, slot));
+                        }
+                    } else if *left != slot && *right != slot {
+                        derived.push((*left, *relation, *right));
+                    }
                 }
-            }
-            for (left, relation, right, offset) in &state.differences {
-                if *left == *source {
-                    derived_differences.push((slot, *relation, *right, *offset));
-                } else if *right == *source {
-                    derived_differences.push((*left, *relation, slot, *offset));
-                } else {
-                    derived_differences.push((*left, *relation, *right, *offset));
+                for (left, relation, right, offset) in &state.differences {
+                    if *left == *source {
+                        if *right != slot {
+                            derived_differences.push((slot, *relation, *right, *offset));
+                        }
+                    } else if *right == *source {
+                        if *left != slot {
+                            derived_differences.push((*left, *relation, slot, *offset));
+                        }
+                    } else if *left != slot && *right != slot {
+                        derived_differences.push((*left, *relation, *right, *offset));
+                    }
                 }
-            }
-            for difference in &state.diff2s {
-                let mut translated = *difference;
-                if translated.0 == *source {
-                    translated.0 = slot;
+                for difference in &state.diff2s {
+                    if difference.0 == slot
+                        || difference.1 == slot
+                        || difference.3 == slot
+                        || difference.4 == slot
+                    {
+                        continue;
+                    }
+                    let mut translated = *difference;
+                    if translated.0 == *source {
+                        translated.0 = slot;
+                    }
+                    if translated.1 == *source {
+                        translated.1 = slot;
+                    }
+                    if translated.3 == *source {
+                        translated.3 = slot;
+                    }
+                    if translated.4 == *source {
+                        translated.4 = slot;
+                    }
+                    derived_diff2s.push(translated);
                 }
-                if translated.1 == *source {
-                    translated.1 = slot;
-                }
-                if translated.3 == *source {
-                    translated.3 = slot;
-                }
-                if translated.4 == *source {
-                    translated.4 = slot;
-                }
-                derived_diff2s.push(translated);
             }
         }
         _ => {
-            derived.extend(state.relations.iter().cloned());
-            derived_differences.extend(state.differences.iter().cloned());
-            derived_diff2s.extend(state.diff2s.iter().cloned());
+            derived.extend(
+                state
+                    .relations
+                    .iter()
+                    .filter(|(left, _, right)| *left != slot && *right != slot)
+                    .cloned(),
+            );
+            derived_differences.extend(
+                state
+                    .differences
+                    .iter()
+                    .filter(|(left, _, right, _)| *left != slot && *right != slot)
+                    .cloned(),
+            );
+            derived_diff2s.extend(
+                state
+                    .diff2s
+                    .iter()
+                    .filter(|difference| {
+                        difference.0 != slot
+                            && difference.1 != slot
+                            && difference.3 != slot
+                            && difference.4 != slot
+                    })
+                    .cloned(),
+            );
         }
     }
     state.clear(slot);
@@ -6083,5 +6384,102 @@ fn union_alias(value: &mut AliasValue, origins: &BTreeSet<usize>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod linear_solver_tests {
+    use super::*;
+
+    fn fact(coeffs: &[(LocalId, i128)], op: InferredCompareOp, rhs: i128) -> AffineFact {
+        AffineFact {
+            coeffs: coeffs.iter().copied().collect(),
+            op,
+            rhs,
+        }
+    }
+
+    #[test]
+    fn proves_transitive_inequalities() {
+        let assumptions = vec![
+            fact(&[(1, 1), (2, -1)], InferredCompareOp::Le, 0),
+            fact(&[(2, 1), (3, -1)], InferredCompareOp::Le, -1),
+        ];
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (3, -1)], InferredCompareOp::Le, -1)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (3, -1)], InferredCompareOp::Le, 0)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(3, 1), (1, -1)], InferredCompareOp::Le, 0)
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proves_equality_from_opposite_inequalities() {
+        let assumptions = vec![
+            fact(&[(1, 1), (2, -1)], InferredCompareOp::Le, 0),
+            fact(&[(2, 1), (1, -1)], InferredCompareOp::Le, 0),
+        ];
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (2, -1)], InferredCompareOp::Eq, 0)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (2, -1)], InferredCompareOp::Ne, 0)
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn derives_equality_through_two_inequalities() {
+        let assumptions = vec![
+            fact(&[(1, 1), (2, -1)], InferredCompareOp::Le, 0),
+            fact(&[(2, 1), (1, -1)], InferredCompareOp::Le, 0),
+            fact(&[(2, 1), (3, -1)], InferredCompareOp::Le, 0),
+            fact(&[(3, 1), (2, -1)], InferredCompareOp::Le, 0),
+        ];
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (3, -1)], InferredCompareOp::Eq, 0)
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn leaves_satisfiable_queries_unknown() {
+        assert_eq!(
+            affine_implies(&[], &fact(&[(1, 1)], InferredCompareOp::Le, 5)),
+            None
+        );
+        let assumptions = vec![fact(&[(1, 1), (2, -1)], InferredCompareOp::Le, 0)];
+        assert_eq!(
+            affine_implies(
+                &assumptions,
+                &fact(&[(1, 1), (2, -1)], InferredCompareOp::Lt, 0)
+            ),
+            None
+        );
     }
 }

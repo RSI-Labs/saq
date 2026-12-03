@@ -337,7 +337,11 @@ impl<'a> ContractVerifier<'a> {
                             if self.reported_calls.insert(key) {
                                 let callee_state = bind_call_params(callee, args, state);
                                 for requires in &callee.contract.requires {
-                                    if eval_bool(requires, &callee_state, state) != Some(true) {
+                                    let proven = eval_bool(requires, &callee_state, state)
+                                        == Some(true)
+                                        || check_affine_precondition(callee, args, state, requires)
+                                            == Some(true);
+                                    if !proven {
                                         self.diagnostics.push(
                                             Diagnostic::error(
                                                 "T124",
@@ -754,6 +758,63 @@ fn merge_all(states: Vec<LoopValueState>) -> Vec<LoopValueState> {
         merged = super::loop_intersect(&merged, state);
     }
     vec![merged]
+}
+
+/// Prove a linear precondition at a call site.
+///
+/// The precondition is first built as a fact over callee parameter slots.
+/// Parameters are renamed to fresh slots so that a callee parameter that
+/// happens to share a `LocalId` with a caller local cannot be captured while
+/// substituting the caller's affine arguments.
+fn check_affine_precondition(
+    callee: &HirFunction,
+    args: &[HirExpr],
+    caller: &LoopValueState,
+    requires: &HirExpr,
+) -> Option<bool> {
+    let HirExprKind::Binary { op, lhs, rhs } = &requires.kind else {
+        return None;
+    };
+    let relation = match op {
+        BinaryOp::Eq => InferredCompareOp::Eq,
+        BinaryOp::Ne => InferredCompareOp::Ne,
+        BinaryOp::Lt => InferredCompareOp::Lt,
+        BinaryOp::Le => InferredCompareOp::Le,
+        BinaryOp::Gt => InferredCompareOp::Gt,
+        BinaryOp::Ge => InferredCompareOp::Ge,
+        _ => return None,
+    };
+    let mut fact = super::loop_affine_fact(lhs, rhs, relation, None)?;
+    let mut fresh = BTreeMap::new();
+    let mut next_slot = 1_000_000_000u32;
+    for param in &callee.params {
+        fresh.insert(param.slot, next_slot);
+        next_slot = next_slot.checked_add(1)?;
+    }
+    if fact.coeffs.keys().any(|slot| !fresh.contains_key(slot)) {
+        return None;
+    }
+    fact.coeffs = fact
+        .coeffs
+        .iter()
+        .map(|(slot, coefficient)| (fresh[slot], *coefficient))
+        .collect();
+    for (param, arg) in callee.params.iter().zip(args) {
+        let slot = fresh[&param.slot];
+        if !fact.coeffs.contains_key(&slot) {
+            continue;
+        }
+        let value = super::affine_expr(arg, Some(caller))?;
+        fact = super::affine_substitute(&fact, slot, &value)?;
+    }
+    if fact
+        .coeffs
+        .keys()
+        .any(|slot| fresh.values().any(|fresh| fresh == slot))
+    {
+        return None;
+    }
+    super::affine_holds(caller, &fact)
 }
 
 fn bind_call_params(

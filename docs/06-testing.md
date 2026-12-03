@@ -259,7 +259,11 @@ preserves the three-term affine invariant, and rejects the strengthened
 (`static_heap_postcondition_verification`) verifies
 `ensures *value == old(*value) + 1` for `*value = *value + 1` across an
 exported library function, and rejects the incorrect `+ 2` postcondition with
-`T125`.
+`T125`. `static_heap_swap_with_old_snapshots` verifies a two-reference swap
+against `old(*a)`/`old(*b)` and rejects the wrong snapshot postcondition.
+`static_linear_implication_contract_verification` exercises the
+Fourier-Motzkin linear solver through a cross-module `requires a + 1 <= c`
+check guarded by `a <= b && b + 1 <= c`, plus a negative unguarded call.
 Static-contract coverage (`static_precondition_verification`,
 `static_postcondition_verification`, `static_loop_invariant_contract_verification`)
 verifies non-constant cross-module preconditions at call sites (guarded dynamic
@@ -398,7 +402,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 209 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 215 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -426,14 +430,14 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 4 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 6 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
 | build | 3 unit + 55 integration + 1 cross-version integration |
 | server | 12 integration |
 | fmt | 4 (format/idempotence/doc-comment/all-case/options round-trip) |
 | lsp | 9 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 5 (fmt, fmt options, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 210 Rust test functions (209 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 216 Rust test functions (215 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert

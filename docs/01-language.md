@@ -531,8 +531,13 @@ fn increment(value: &mut i64) -> i64
   using numeric/bool path facts and the same fixed-point solver as borrow
   analysis. Contract expressions over `*reference` parameters are lowered to
   symbolic heap cells, including `old(*reference)` snapshots for postconditions
-  such as `ensures *value == old(*value) + 1`. It is not a general
-  SMT/theorem-prover integration.
+  such as `ensures *value == old(*value) + 1`. Distinct `&mut` parameters are
+  tracked as distinct cells, so a two-reference swap can be checked against
+  `old(*a)`/`old(*b)`. The verifier includes a small Fourier-Motzkin decision
+  procedure for conjunctions of linear inequalities (transitivity, strict
+  bounds, and equality derived from opposite inequalities). Nonlinear terms,
+  disjunctions, quantified invariants, and arbitrary alias graphs remain
+  outside the fragment and are rejected rather than assumed.
 - Struct invariants run at construction and after field assignment.
 
 ## Async and closures

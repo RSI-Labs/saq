@@ -24,7 +24,7 @@ cargo build --workspace
 | 抽象 | 静态 trait 分发、`dyn Trait` vtable 分发、supertrait/arbitrary-subset trait-object upcasting、coherent specialization（structural subsumption/overlap diagnostics）、negative overlap reasoning、trait bounds、supertrait 继承、associated types/associated-type bounds/generic associated types (GAT, type/lifetime/const constructors)、default methods、模块内泛型单态化 + 跨模块 dictionary/type-erasure、const generics、function/trait-level higher-kinded type constructors (`F<_>` / `F<T>`) |
 | 安全 | CFG-based NLL region solver、显式 lifetime 参数/标注、`'a: 'b` bounds、struct/type-path lifetime args、`for<'a>` higher-ranked function types/trait bounds、lifetime-parameterized trait paths、`dyn Trait<'a>`、跨模块 lifetime contract metadata、`Rc<T>` 引用计数、`Gc<T>` moving/compacting tracing GC（handle indirection、async frame/aggregate/erased-generic root maps、parallel/concurrent collect、mutator stress）、跨模块 drop specialization、reborrow、不相交 field/index place、借用冲突、不可变赋值、引用逃逸检查、`unsafe` 强制、边界/除零运行时检查 |
 | Effect | `effect pure`、`effect [io, network, ...]`、私有函数 effect 推导、调用链传播、公共接口显式要求、effect policy deny/allow |
-| Contract | `requires`、`ensures`、`result`、`old(...)`、runtime/静态/关闭模式、静态 call-site precondition、return postcondition、loop-exit invariant、heap-cell `*ref`/`old(*ref)` 验证、struct invariant 构造与字段赋值检查 |
+| Contract | `requires`、`ensures`、`result`、`old(...)`、runtime/静态/关闭模式、静态 call-site precondition（含线性不等式投影）、return postcondition、loop-exit invariant、heap-cell `*ref`/`old(*ref)` 验证（含多引用 swap）、struct invariant 构造与字段赋值检查 |
 | FFI | `extern "C" { fn ... }`、原始 C ABI 调用、FFI/unsafe effect |
 | Async | `async fn` + `await`、heap-frame poll 状态机 lowering、Opaque Task handle、跨模块 async、async main、Task 取消 |
 | 标准库 | `std.io`、`std.math`、`std.option`、`std.result`、`std.string` |
@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 209 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 215 passed, 1 ignored
 ./target/debug/saq test .                    # 62 passed
 ```
 

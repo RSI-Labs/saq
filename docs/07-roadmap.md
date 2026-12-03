@@ -69,17 +69,20 @@ policy, not the local resolution/download/vendor path.
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
 - Nonlinear affine terms (variable × variable), unknown/interval coefficient
-  symbols, 7+ local matrices, and SMT/heap predicates.
+  symbols, 7+ local matrices, and quantified heap predicates.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
   and transparency-log gossip beyond the signed per-registry key manifest.
 - Additional Windows targets and long-running MSVC CRT soak coverage. Native
   x86-64 Windows CI is green (run 47016995640): full Rust tests, `saq test .`
   (62/62), runtime smoke filters, and `hello.exe`. See `docs/windows-ci.md`.
-- Full SMT/theorem-prover contract verification beyond the built-in static
-  abstract interpreter (nonlinear arithmetic, quantified invariants, aliasing
-  and quantified heap predicates). Basic symbolic-heap-cell contracts are
-  covered by the static verifier.
+- Full SMT/theorem-prover contract verification beyond the built-in linear
+  Fourier-Motzkin fragment and symbolic heap cells (nonlinear arithmetic,
+  disjunctive or quantified invariants, arbitrary alias graphs, and quantified
+  heap predicates). The language has no quantifier syntax yet; adding one is a
+  language-extension decision. Linear inequality combination, cross-module
+  affine call-site checks, scalar heap cells, and two-reference swap contracts
+  are covered by the static verifier and cross-module tests.
 - Cross-version sharing beyond the stable interface/ABI boundary (e.g. generic
   layout or async-state-machine changes).
 

@@ -162,3 +162,102 @@ fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn static_linear_implication_contract_verification() {
+    let library = r#"module lib.linear;
+export fn project(a: i64, b: i64, c: i64) -> i64 effect pure
+    contract {
+        requires a <= b;
+        requires b + 1 <= c;
+        ensures result + 1 <= c;
+        ensures result <= c;
+    }
+{
+    return a;
+}
+"#;
+    let main = r#"module app.linear;
+import lib.linear;
+fn main() -> i64 { return lib.linear.project(1, 2, 3); }
+"#;
+    let result = compile(library, main);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad_post = library.replace("ensures result + 1 <= c", "ensures result + 2 <= c");
+    let result = compile(&bad_post, main);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T125"),
+        "unsatisfiable linear postcondition was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let call_site = r#"module lib.linear;
+export fn needs(a: i64, c: i64) -> i64 effect pure
+    contract { requires a + 1 <= c; }
+{
+    return c;
+}
+"#;
+    let guarded = r#"module app.linear;
+import lib.linear;
+fn run(a: i64, b: i64, c: i64) -> i64 {
+    if a <= b && b + 1 <= c {
+        return lib.linear.needs(a, c);
+    }
+    return 0;
+}
+fn main() -> i64 { return run(1, 2, 3); }
+"#;
+    let result = compile(call_site, guarded);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let unguarded = r#"module app.linear;
+import lib.linear;
+fn run(a: i64, c: i64) -> i64 {
+    return lib.linear.needs(a, c);
+}
+fn main() -> i64 { return run(1, 3); }
+"#;
+    let result = compile(call_site, unguarded);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T124"),
+        "unproved linear call-site precondition was accepted: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn static_heap_swap_with_old_snapshots() {
+    let library = r#"module lib.swapex;
+export fn exchange(a: &mut i64, b: &mut i64) -> void effect pure
+    contract {
+        ensures *a == old(*b);
+        ensures *b == old(*a);
+    }
+{
+    let tmp: i64 = *a;
+    *a = *b;
+    *b = tmp;
+}
+"#;
+    let main = r#"module app.swap;
+import lib.swapex;
+fn main() -> i64 {
+    let mut left: i64 = 7;
+    let mut right: i64 = 11;
+    lib.swapex.exchange(&mut left, &mut right);
+    return left + right;
+}
+"#;
+    let result = compile(library, main);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad = library.replace("ensures *b == old(*a)", "ensures *b == old(*b)");
+    let result = compile(&bad, main);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T125"),
+        "incorrect heap swap postcondition was accepted: {:?}",
+        result.diagnostics
+    );
+}
