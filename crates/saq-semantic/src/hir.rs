@@ -1149,6 +1149,8 @@ pub enum Intrinsic {
     NetSend,
     NetRecv,
     NetClose,
+    NetListen,
+    NetAccept,
 }
 
 impl Intrinsic {
@@ -1180,7 +1182,9 @@ impl Intrinsic {
             Intrinsic::NetConnect
             | Intrinsic::NetSend
             | Intrinsic::NetRecv
-            | Intrinsic::NetClose => &["network"],
+            | Intrinsic::NetClose
+            | Intrinsic::NetListen
+            | Intrinsic::NetAccept => &["network"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

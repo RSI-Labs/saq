@@ -275,6 +275,11 @@ impl<'a> Backend<'a> {
                 "declare ptr @saq_std_net_recv(i64, i64, ptr)",
             ),
             ("saq_std_net_close", "declare void @saq_std_net_close(i64)"),
+            (
+                "saq_std_net_listen",
+                "declare i64 @saq_std_net_listen(ptr, i64, i64)",
+            ),
+            ("saq_std_net_accept", "declare i64 @saq_std_net_accept(i64)"),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -6105,6 +6110,33 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 let socket = self.coerce_to_i64(&socket)?;
                 self.emit(&format!("call void @saq_std_net_close(i64 {socket})"));
                 Ok(Value::void())
+            }
+            Intrinsic::NetListen => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_listen(ptr {ptr}, i64 {len}, i64 {port})"
+                ));
+                self.drop_string_value(&host)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::NetAccept => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_accept(i64 {socket})"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
             }
             Intrinsic::Panic => {
                 let value = self.gen_expr(&args[0])?;

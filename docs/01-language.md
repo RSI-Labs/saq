@@ -595,11 +595,18 @@ let socket = std.net.connect("127.0.0.1", 9000);
 std.net.send(socket, "ping");
 print(std.net.recv(socket, 16));
 std.net.close(socket);
+
+let listener = std.net.listen("127.0.0.1", 9000);
+let client = std.net.accept(listener);
+print(std.net.recv(client, 16));
+std.net.send(client, "pong");
+std.net.close(client);
+std.net.close(listener);
 ```
 
 `std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
-slots; `std.net` provides blocking client connect/send/recv/close using
-`getaddrinfo` and TCP sockets with `[network]`. `std.io.read_file` returns an empty string on failure; `write_file`
+slots; `std.net` provides blocking TCP client connect/send/recv/close and
+server listen/accept using `getaddrinfo` and sockets with `[network]`. `std.io.read_file` returns an empty string on failure; `write_file`
 and `file_exists` return `bool`. Threads use the macOS/POSIX runtime
 (`pthread_create`/`pthread_join`); channels are unbounded and block on receive;
 mutexes are recursive-free POSIX mutexes. These APIs report `[io]`, `[thread]`

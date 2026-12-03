@@ -151,6 +151,8 @@ long long saq_std_net_connect(const char *host, unsigned long long length, long 
 long long saq_std_net_send(long long socket, const char *data, unsigned long long length) { (void)socket; (void)data; (void)length; return -1; }
 char *saq_std_net_recv(long long socket, long long max, unsigned long long *out_len) { (void)socket; (void)max; (void)out_len; return NULL; }
 void saq_std_net_close(long long socket) { (void)socket; }
+long long saq_std_net_listen(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
+long long saq_std_net_accept(long long socket) { (void)socket; return -1; }
 
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {
@@ -1688,6 +1690,51 @@ void saq_std_net_close(long long socket) {
     if (socket >= 0) {
         close((int)socket);
     }
+}
+
+long long saq_std_net_listen(const char *host, unsigned long long length, long long port) {
+    char *host_name = saq_path_copy(host, length);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host_name, service, &hints, &addresses) != 0) {
+        free(host_name);
+        return -1;
+    }
+    free(host_name);
+    long long result = -1;
+    for (struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
+        int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0
+            && listen(fd, 128) == 0) {
+            result = fd;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+long long saq_std_net_accept(long long socket) {
+    if (socket < 0) {
+        return -1;
+    }
+    int fd = accept((int)socket, NULL, NULL);
+    return fd < 0 ? -1 : (long long)fd;
 }
 #endif
 

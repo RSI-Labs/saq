@@ -3175,6 +3175,8 @@ impl<'a> FunctionChecker<'a> {
             "__net_send" => Intrinsic::NetSend,
             "__net_recv" => Intrinsic::NetRecv,
             "__net_close" => Intrinsic::NetClose,
+            "__net_listen" => Intrinsic::NetListen,
+            "__net_accept" => Intrinsic::NetAccept,
             "panic" => Intrinsic::Panic,
             "exit" => Intrinsic::Exit,
             "assert" => Intrinsic::Assert,
@@ -3709,6 +3711,40 @@ impl<'a> FunctionChecker<'a> {
                         args: vec![socket],
                     },
                     Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::NetListen => {
+                let host = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let port = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::NetListen),
+                        args: vec![host, port],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::NetAccept => {
+                let socket = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::NetAccept),
+                        args: vec![socket],
+                    },
+                    Ty::I64,
                     span,
                 ));
             }

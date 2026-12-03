@@ -3,8 +3,9 @@
 use saq_common::CompileOptions;
 use saq_driver::{build_executable, SourceUnit};
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::process::Command;
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn build(directory: &std::path::Path, name: &str, source: &str) -> std::path::PathBuf {
     let executable = directory.join(name);
@@ -120,4 +121,82 @@ fn main() -> i64 {{
     let output = Command::new(&client).output().expect("run failed client");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n");
+}
+
+#[test]
+fn network_server_accepts_loopback_client() {
+    let directory = tempfile::tempdir().unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let server_path = build(
+        directory.path(),
+        "server",
+        &format!(
+            r#"module test.net_server;
+import std.net;
+fn main() -> i64 {{
+    let listener = std.net.listen("127.0.0.1", {port});
+    let client = std.net.accept(listener);
+    let request = std.net.recv(client, 16);
+    print(request); print("\n");
+    print(std.net.send(client, "pong")); print("\n");
+    std.net.close(client);
+    std.net.close(listener);
+    return 0;
+}}
+"#
+        ),
+    );
+    let child = Command::new(&server_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = error;
+            }
+            Err(error) => panic!("server did not start listening: {error}"),
+        }
+    };
+    stream.write_all(b"ping").unwrap();
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(stream);
+    let output = child.wait_with_output().expect("wait server");
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("ping\n4\n"),
+        "{:?}",
+        output
+    );
+}
+
+#[test]
+fn network_server_failures_are_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = build(
+        directory.path(),
+        "server_failure",
+        r#"module test.net_server_failure;
+import std.net;
+fn main() -> i64 {
+    let listener = std.net.listen("127.0.0.1", -1);
+    print(listener < 0);
+    print("\n");
+    print(std.net.accept(-1) < 0);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let output = Command::new(&client).output().expect("run failure");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
 }

@@ -15,3 +15,11 @@ export fn recv(socket: i64, max: i64) -> string effect [network] {
 export fn close(socket: i64) -> void effect [network] {
     __net_close(socket);
 }
+
+export fn listen(host: string, port: i64) -> i64 effect [network] {
+    return __net_listen(host, port);
+}
+
+export fn accept(socket: i64) -> i64 effect [network] {
+    return __net_accept(socket);
+}
