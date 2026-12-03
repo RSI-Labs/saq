@@ -782,6 +782,8 @@ pub struct HirStruct {
     pub module: String,
     pub name: String,
     pub abi: StructAbi,
+    /// Explicit `@abi(resilient)` uses the field-accessor ABI across modules.
+    pub explicit_resilient: bool,
     pub generics: Vec<GenericInfo>,
     pub fields: Vec<HirField>,
     pub invariants: Vec<HirExpr>,

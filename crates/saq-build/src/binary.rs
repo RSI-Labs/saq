@@ -124,9 +124,9 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     }
     let mut source = format!("module {};\n", interface.module);
     for structure in &interface.structs {
-        if structure.abi == "resilient" {
+        if structure.abi == "resilient" && !structure.opaque {
             return Err(format!(
-                "binary struct `{}` is resilient; stable binary access requires `@abi(frozen)`",
+                "binary struct `{}` is resilient without explicit accessor ABI; use `@abi(frozen)` or `@abi(resilient)`",
                 structure.name
             ));
         }
@@ -135,6 +135,20 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 "binary struct `{}` uses generics, which are not supported yet",
                 structure.name
             ));
+        }
+        if structure.opaque
+            && structure
+                .fields
+                .iter()
+                .any(|(_, ty)| !is_scalar_accessor_type(ty))
+        {
+            return Err(format!(
+                "binary struct `{}` has a field type without a scalar accessor ABI",
+                structure.name
+            ));
+        }
+        if structure.opaque {
+            source.push_str("@abi(resilient)\n");
         }
         source.push_str(&format!("export struct {} {{", structure.name));
         for (field, ty) in &structure.fields {
@@ -192,4 +206,25 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         ));
     }
     Ok(source)
+}
+
+fn is_scalar_accessor_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "bool"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "char"
+            | "f32"
+            | "f64"
+    ) || ty.starts_with('*')
+        || ty.starts_with('&')
+        || ty.starts_with("fn(")
 }

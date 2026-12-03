@@ -5643,6 +5643,8 @@ optimization = "O2"
         r#"module lib.math;
 @abi(frozen)
 export struct Point { x: i64; y: i64; }
+@abi(resilient)
+export struct Counter { value: i64; }
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5651,6 +5653,9 @@ export fn make(x: i64, y: i64) -> Point effect pure {
 }
 export fn sum(point: &Point) -> i64 effect pure {
     return point.x + point.y;
+}
+export fn make_counter(value: i64) -> Counter effect pure {
+    return Counter { value: value };
 }
 "#,
     );
@@ -5709,6 +5714,9 @@ export fn main() -> i64 {
     let point = lib.math.make(20, 22);
     print(lib.math.sum(&point));
     print("\n");
+    let counter = lib.math.make_counter(41);
+    print(counter.value);
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5718,7 +5726,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n");
+    assert_eq!(run(&executable), "42\n41\n");
     assert!(result
         .modules
         .iter()
@@ -5726,7 +5734,18 @@ export fn main() -> i64 {
 
     let interface: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(bin_dir.join("lib.math.json")).unwrap()).unwrap();
-    assert_eq!(interface["structs"][0]["abi"], "frozen", "{interface}");
+    let structs = interface["structs"].as_array().unwrap();
+    let point = structs
+        .iter()
+        .find(|structure| structure["name"] == "Point")
+        .unwrap();
+    assert_eq!(point["abi"], "frozen", "{interface}");
+    let counter = structs
+        .iter()
+        .find(|structure| structure["name"] == "Counter")
+        .unwrap();
+    assert_eq!(counter["abi"], "resilient", "{interface}");
+    assert_eq!(counter["opaque"], true, "{interface}");
 
     let manifest_path = bin_dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -5764,6 +5783,7 @@ export fn main() -> i64 {
     let mut interface: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(bin_dir.join("lib.math.json")).unwrap()).unwrap();
     interface["structs"][0]["abi"] = serde_json::json!("resilient");
+    interface["structs"][0]["opaque"] = serde_json::json!(false);
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
         Ok(_) => panic!("resilient binary struct must require accessor ABI"),
@@ -5773,4 +5793,56 @@ export fn main() -> i64 {
         error.iter().any(|diagnostic| diagnostic.code == "B131"),
         "{error:?}"
     );
+}
+
+#[test]
+fn resilient_struct_uses_accessor_across_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+lib = { path = "dep" }
+"#,
+    );
+    write(
+        &root.join("src/main.saq"),
+        r#"module app.main;
+import lib.r;
+export fn main() -> i64 {
+    let counter = lib.r.make(41);
+    print(counter.value);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    write(
+        &root.join("dep/saq.toml"),
+        r#"[package]
+name = "lib"
+version = "0.1.0"
+entry = "src/lib.saq"
+"#,
+    );
+    write(
+        &root.join("dep/src/lib.saq"),
+        r#"module lib.r;
+@abi(resilient)
+export struct Counter { value: i64; }
+export fn make(value: i64) -> Counter effect pure {
+    return Counter { value: value };
+}
+"#,
+    );
+    let mut project = Project::load(root).unwrap();
+    let executable = root.join("app");
+    let result = project.build(Some(executable.clone()), &local_options(root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "41\n");
 }

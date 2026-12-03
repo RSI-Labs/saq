@@ -128,6 +128,8 @@ pub struct InterfaceStruct {
     pub name: String,
     #[serde(default = "default_struct_abi")]
     pub abi: String,
+    #[serde(default)]
+    pub opaque: bool,
     pub fields: Vec<(String, String)>,
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1075,6 +1077,7 @@ impl ModuleInterface {
                     crate::hir::StructAbi::Resilient => "resilient",
                 }
                 .to_string(),
+                opaque: structure.explicit_resilient,
                 fields: structure
                     .fields
                     .iter()

@@ -104,6 +104,7 @@ local = { path = "../local", version = "0.1.0" }
 - stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）、process（`std.process.id/run/exit`）、shared memory（`std.shared.create/open/read/write/close/unlink`）和 network（`std.net.connect/send/recv/close/listen/accept`）API，使用 C11 atomics / POSIX shm / getaddrinfo+socket，effects 为 `[sync]`/`[process]`/`[network]`；
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
+- 支持显式 `@abi(resilient)` 的 scalar-field accessor ABI：跨模块字段读取通过稳定 `saq_resilient_get_*` accessor，source-less binary module 可直接消费；未显式标注的 resilient binary struct 仍以 B131 拒绝；
 - 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；struct 需显式 `@abi(frozen)` 才能在 binary boundary 暴露 layout，默认 `resilient` 会以 B131 拒绝；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
@@ -202,7 +203,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 246 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 247 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

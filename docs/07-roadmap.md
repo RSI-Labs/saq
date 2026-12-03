@@ -62,11 +62,12 @@ modules are intentionally rejected for now.
 ### Struct ABI policy
 
 Public structs record `resilient` (default) or `frozen` in the module
-interface. Frozen structs expose a stable declaration-order layout and can be
-consumed from source-less binary modules. Resilient structs remain opaque at
-that boundary and are rejected until an accessor ABI is defined; internal
-source builds still use the native declaration-order layout. Unknown policies
-are rejected with `S059`.
+interface. Frozen structs expose a stable declaration-order layout and can be consumed
+from source-less binary modules. Explicitly annotated resilient structs expose
+scalar fields through stable `saq_resilient_get_*` accessors for cross-module
+and binary reads; default-resilient structs remain opaque and are rejected at
+the binary boundary until annotated. Setters and non-scalar accessor fields
+remain future work. Unknown policies are rejected with `S059`.
 
 ### Source-level effect policy
 

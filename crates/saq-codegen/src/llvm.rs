@@ -111,6 +111,7 @@ impl<'a> Backend<'a> {
             local_module,
         };
         backend.register_functions();
+        backend.emit_resilient_accessors();
         backend.predeclare_runtime();
         backend
     }
@@ -174,6 +175,55 @@ impl<'a> Backend<'a> {
                     self.pending.push((function, symbol, false));
                 }
             }
+        }
+    }
+
+    fn emit_resilient_accessors(&mut self) {
+        let structures = self.program.structs.values().cloned().collect::<Vec<_>>();
+        for structure in structures {
+            if !structure.explicit_resilient || !structure.generics.is_empty() {
+                continue;
+            }
+            if self
+                .local_module
+                .as_deref()
+                .is_some_and(|module| module != structure.module)
+            {
+                continue;
+            }
+            let path = Ty::Struct(TypePath {
+                module: structure.module.clone(),
+                name: structure.name.clone(),
+                lifetimes: Vec::new(),
+                args: Vec::new(),
+            });
+            let struct_ty = match layout::struct_llvm_ty(self.program, &structure, &[]) {
+                Ok(ty) => ty,
+                Err(message) => {
+                    self.error("G013", message, structure.span);
+                    continue;
+                }
+            };
+            for (index, field) in structure.fields.iter().enumerate() {
+                if !is_scalar_accessor_ty(&field.ty) {
+                    continue;
+                }
+                let field_ty = match layout::llvm_ty(self.program, &field.ty, &Subst::default()) {
+                    Ok(ty) => ty,
+                    Err(message) => {
+                        self.error("G014", message, field.span);
+                        continue;
+                    }
+                };
+                let symbol =
+                    resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
+                let _ = writeln!(
+                    self.definitions,
+                    "define {field_ty} @{symbol}(ptr %self){attrs}{{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n  ret {field_ty} %value\n}}\n",
+                    attrs = ""
+                );
+            }
+            let _ = path;
         }
     }
 
@@ -3536,7 +3586,19 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 Ok(value)
             }
             HirExprKind::Const(id) => self.gen_const(id, &expr.ty),
-            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
+            HirExprKind::Field { base, index, .. } => {
+                if let Some(value) = self.resilient_field_call(base, *index, expr)? {
+                    return Ok(value);
+                }
+                let addr = self.gen_place_addr(expr)?;
+                let value = self.load_value(&expr.ty, &addr)?;
+                if self.needs_drop(&expr.ty) {
+                    let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
+                    self.emit(&format!("store {llvm_ty} zeroinitializer, ptr {addr}"));
+                }
+                Ok(value)
+            }
+            HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
                 let addr = self.gen_place_addr(expr)?;
                 let value = self.load_value(&expr.ty, &addr)?;
                 if self.needs_drop(&expr.ty) {
@@ -3826,7 +3888,14 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     .ok_or_else(|| format!("unknown local {slot}"))?;
                 self.load_value(&expr.ty, &addr)
             }
-            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
+            HirExprKind::Field { base, index, .. } => {
+                if let Some(value) = self.resilient_field_call(base, *index, expr)? {
+                    return Ok(value);
+                }
+                let addr = self.gen_place_addr(expr)?;
+                self.load_value(&expr.ty, &addr)
+            }
+            HirExprKind::Index { .. } | HirExprKind::Deref(_) => {
                 let addr = self.gen_place_addr(expr)?;
                 self.load_value(&expr.ty, &addr)
             }
@@ -3953,6 +4022,59 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         self.call_panic_runtime("saq_bounds_fail", "index out of bounds")?;
         self.label(&pass);
         Ok(())
+    }
+
+    fn resilient_field_call(
+        &mut self,
+        base: &HirExpr,
+        index: usize,
+        expr: &HirExpr,
+    ) -> Result<Option<Value>, String> {
+        let base_ty = self.resolve_ty(&base.ty);
+        let Ty::Struct(path) = &base_ty else {
+            return Ok(None);
+        };
+        let Some(structure) = self
+            .backend
+            .program
+            .structs
+            .get(&format!("{}::{}", path.module, path.name))
+        else {
+            return Ok(None);
+        };
+        if !structure.explicit_resilient
+            || self
+                .backend
+                .local_module
+                .as_deref()
+                .map(|module| module == structure.module)
+                .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let Some(field) = structure.fields.get(index) else {
+            return Ok(None);
+        };
+        if !is_scalar_accessor_ty(&field.ty) {
+            return Err(format!(
+                "resilient field `{}.{}` has an unsupported accessor type",
+                structure.name, field.name
+            ));
+        }
+        let symbol = resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
+        let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
+        self.backend
+            .declarations
+            .insert(format!("declare {llvm_ty} @{symbol}(ptr)"));
+        let address = self.gen_place_addr(base)?;
+        let result = self.temp();
+        self.emit(&format!(
+            "{result} = call {llvm_ty} @{symbol}(ptr {address})"
+        ));
+        Ok(Some(Value {
+            repr: result,
+            ty: expr.ty.clone(),
+        }))
     }
 
     fn resolve_ty(&self, ty: &Ty) -> Ty {
@@ -6689,4 +6811,35 @@ fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
         Ty::F64 => Ok(format!("{:.17e}", value)),
         other => Err(format!("`{other}` is not a float type")),
     }
+}
+
+fn is_scalar_accessor_ty(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::Char
+            | Ty::F32
+            | Ty::F64
+            | Ty::Ptr(_)
+            | Ty::Ref { .. }
+            | Ty::Fn { .. }
+    )
+}
+
+fn resilient_accessor_symbol(module: &str, name: &str, field: &str) -> String {
+    format!(
+        "saq_resilient_get_{}_{}_{}",
+        mangle_module(module),
+        sanitize(name),
+        sanitize(field)
+    )
 }

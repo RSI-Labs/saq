@@ -120,11 +120,12 @@ The stable boundary records types by structural spelling. Current native layout:
 
 Public structs record an `abi` policy in the module interface. The default is
 `resilient`; `@abi(frozen)` marks a struct whose field order/layout is stable
-and therefore consumable from a source-less binary module. Source-level modules
-still use the same declaration-order native layout internally. At the stable
-binary boundary, resilient structs are opaque: the stub generator rejects them
-with `B131` until an accessor ABI is implemented. Unknown policies report
-`S059`.
+and therefore consumable from a source-less binary module. Explicit
+`@abi(resilient)` structs expose scalar fields through stable accessor symbols
+(`saq_resilient_get_<module>_<struct>_<field>`), used for cross-module and
+source-less binary field reads; default-resilient structs without that explicit
+annotation are rejected at the binary boundary with `B131`. Accessors are
+currently limited to scalar fields and reads; unknown policies report `S059`.
 Non-contiguous trait-object upcasts keep the same `{ data, vtable }` layout; the
 vtable pointer may reference a process-lifetime remapped adapter produced by
 `saq_vtable_remap(source_vtable, target_key, index_array, count)`.

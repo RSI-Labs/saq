@@ -398,6 +398,9 @@ impl ProgramContext {
                 self.error("S059", message, decl.span);
                 StructAbi::Resilient
             });
+            let explicit_resilient = decl.attrs.iter().any(|attr| {
+                attr.name == "abi" && attr.args.first().map(String::as_str) == Some("resilient")
+            });
             self.hir.structs.insert(
                 id.clone(),
                 HirStruct {
@@ -405,6 +408,7 @@ impl ProgramContext {
                     module,
                     name: decl.name.clone(),
                     abi,
+                    explicit_resilient,
                     generics,
                     fields,
                     invariants: Vec::new(),
