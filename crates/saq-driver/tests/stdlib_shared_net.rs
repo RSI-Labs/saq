@@ -3,7 +3,7 @@
 use saq_common::CompileOptions;
 use saq_driver::{build_executable, SourceUnit};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -199,4 +199,62 @@ fn main() -> i64 {
     let output = Command::new(&client).output().expect("run failure");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
+}
+
+#[test]
+fn udp_loopback_send_and_recv() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut buffer = [0u8; 16];
+        let (size, peer) = server.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..size], b"ping");
+        server.send_to(b"pong", peer).unwrap();
+    });
+    let client = build(
+        directory.path(),
+        "udp_client",
+        &format!(
+            r#"module test.udp_client;
+import std.net;
+fn main() -> i64 {{
+    let socket = std.net.udp_socket();
+    print(socket >= 0); print("\n");
+    print(std.net.udp_send(socket, "127.0.0.1", {port}, "ping")); print("\n");
+    print(std.net.udp_recv(socket, 16)); print("\n");
+    std.net.udp_close(socket);
+    return 0;
+}}
+"#
+        ),
+    );
+    let output = Command::new(&client).output().expect("run udp client");
+    handle.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n4\npong\n");
+}
+
+#[test]
+fn udp_failures_are_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let client = build(
+        directory.path(),
+        "udp_failure",
+        r#"module test.udp_failure;
+import std.net;
+fn main() -> i64 {
+    print(std.net.udp_bind("127.0.0.1", -1) < 0); print("\n");
+    print(std.net.udp_send(-1, "127.0.0.1", 1, "x") < 0); print("\n");
+    print(len(std.net.udp_recv(-1, 16)) == 0); print("\n");
+    return 0;
+}
+"#,
+    );
+    let output = Command::new(&client).output().expect("run udp failure");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\ntrue\ntrue\n"
+    );
 }

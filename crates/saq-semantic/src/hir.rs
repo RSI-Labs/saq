@@ -1153,6 +1153,11 @@ pub enum Intrinsic {
     NetClose,
     NetListen,
     NetAccept,
+    UdpSocket,
+    UdpBind,
+    UdpSend,
+    UdpRecv,
+    UdpClose,
 }
 
 impl Intrinsic {
@@ -1186,7 +1191,12 @@ impl Intrinsic {
             | Intrinsic::NetRecv
             | Intrinsic::NetClose
             | Intrinsic::NetListen
-            | Intrinsic::NetAccept => &["network"],
+            | Intrinsic::NetAccept
+            | Intrinsic::UdpSocket
+            | Intrinsic::UdpBind
+            | Intrinsic::UdpSend
+            | Intrinsic::UdpRecv
+            | Intrinsic::UdpClose => &["network"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

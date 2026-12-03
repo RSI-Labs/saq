@@ -23,3 +23,23 @@ export fn listen(host: string, port: i64) -> i64 effect [network] {
 export fn accept(socket: i64) -> i64 effect [network] {
     return __net_accept(socket);
 }
+
+export fn udp_socket() -> i64 effect [network] {
+    return __udp_socket();
+}
+
+export fn udp_bind(host: string, port: i64) -> i64 effect [network] {
+    return __udp_bind(host, port);
+}
+
+export fn udp_send(socket: i64, host: string, port: i64, data: string) -> i64 effect [network] {
+    return __udp_send(socket, host, port, data);
+}
+
+export fn udp_recv(socket: i64, max: i64) -> string effect [network] {
+    return __udp_recv(socket, max);
+}
+
+export fn udp_close(socket: i64) -> void effect [network] {
+    __udp_close(socket);
+}

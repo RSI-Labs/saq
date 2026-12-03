@@ -330,6 +330,20 @@ impl<'a> Backend<'a> {
                 "declare i64 @saq_std_net_listen(ptr, i64, i64)",
             ),
             ("saq_std_net_accept", "declare i64 @saq_std_net_accept(i64)"),
+            ("saq_std_udp_socket", "declare i64 @saq_std_udp_socket()"),
+            (
+                "saq_std_udp_bind",
+                "declare i64 @saq_std_udp_bind(ptr, i64, i64)",
+            ),
+            (
+                "saq_std_udp_send",
+                "declare i64 @saq_std_udp_send(i64, ptr, i64, i64, ptr, i64)",
+            ),
+            (
+                "saq_std_udp_recv",
+                "declare ptr @saq_std_udp_recv(i64, i64, ptr)",
+            ),
+            ("saq_std_udp_close", "declare void @saq_std_udp_close(i64)"),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -6259,6 +6273,80 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     repr: result,
                     ty: Ty::I64,
                 })
+            }
+            Intrinsic::UdpSocket => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_std_udp_socket()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::UdpBind => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_udp_bind(ptr {ptr}, i64 {len}, i64 {port})"
+                ));
+                self.drop_string_value(&host)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::UdpSend => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let host = self.gen_expr(&args[1])?;
+                let port = self.gen_expr(&args[2])?;
+                let port = self.coerce_to_i64(&port)?;
+                let data = self.gen_expr(&args[3])?;
+                let (host_ptr, host_len) = self.string_parts(&host)?;
+                let (data_ptr, data_len) = self.string_parts(&data)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_udp_send(i64 {socket}, ptr {host_ptr}, i64 {host_len}, i64 {port}, ptr {data_ptr}, i64 {data_len})"
+                ));
+                self.drop_string_value(&host)?;
+                self.drop_string_value(&data)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::UdpRecv => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let max = self.gen_expr(&args[1])?;
+                let max = self.coerce_to_i64(&max)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_udp_recv(i64 {socket}, i64 {max}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::UdpClose => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                self.emit(&format!("call void @saq_std_udp_close(i64 {socket})"));
+                Ok(Value::void())
             }
             Intrinsic::Panic => {
                 let value = self.gen_expr(&args[0])?;

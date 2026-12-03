@@ -3177,6 +3177,11 @@ impl<'a> FunctionChecker<'a> {
             "__net_close" => Intrinsic::NetClose,
             "__net_listen" => Intrinsic::NetListen,
             "__net_accept" => Intrinsic::NetAccept,
+            "__udp_socket" => Intrinsic::UdpSocket,
+            "__udp_bind" => Intrinsic::UdpBind,
+            "__udp_send" => Intrinsic::UdpSend,
+            "__udp_recv" => Intrinsic::UdpRecv,
+            "__udp_close" => Intrinsic::UdpClose,
             "panic" => Intrinsic::Panic,
             "exit" => Intrinsic::Exit,
             "assert" => Intrinsic::Assert,
@@ -3745,6 +3750,100 @@ impl<'a> FunctionChecker<'a> {
                         args: vec![socket],
                     },
                     Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::UdpSocket => {
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::UdpSocket),
+                        args: Vec::new(),
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::UdpBind => {
+                let host = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let port = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::UdpBind),
+                        args: vec![host, port],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::UdpSend => {
+                let socket = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                let host = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let port = args
+                    .get(2)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                let data = args
+                    .get(3)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::UdpSend),
+                        args: vec![socket, host, port, data],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::UdpRecv => {
+                let socket = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                let max = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Int { value: 1024 }, Ty::I64, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::UdpRecv),
+                        args: vec![socket, max],
+                    },
+                    Ty::String,
+                    span,
+                ));
+            }
+            Intrinsic::UdpClose => {
+                let socket = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::UdpClose),
+                        args: vec![socket],
+                    },
+                    Ty::Void,
                     span,
                 ));
             }

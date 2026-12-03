@@ -92,8 +92,9 @@ propagated through implicit scope-exit drops.
 mutexes. File operations return empty strings/bools on failure. These APIs use
 the macOS/POSIX runtime and expose `[io]`, `[thread]` and `[sync]` effects.
 Atomic `i64` operations, process id/run/exit, POSIX shared memory and blocking
-TCP client/server connect/send/recv/close/listen/accept are implemented on
-macOS. UDP, TLS, nonblocking IO and network sandboxing remain future work.
+TCP client/server connect/send/recv/close/listen/accept and blocking UDP
+socket/bind/send/recv/close are implemented on macOS. TLS, nonblocking IO and
+network sandboxing remain future work.
 
 ### Registry, lockfile, signatures and vendor
 

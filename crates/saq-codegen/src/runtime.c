@@ -153,6 +153,11 @@ char *saq_std_net_recv(long long socket, long long max, unsigned long long *out_
 void saq_std_net_close(long long socket) { (void)socket; }
 long long saq_std_net_listen(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
 long long saq_std_net_accept(long long socket) { (void)socket; return -1; }
+long long saq_std_udp_socket(void) { return -1; }
+long long saq_std_udp_bind(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
+long long saq_std_udp_send(long long socket, const char *host, unsigned long long host_len, long long port, const char *data, unsigned long long data_len) { (void)socket; (void)host; (void)host_len; (void)port; (void)data; (void)data_len; return -1; }
+char *saq_std_udp_recv(long long socket, long long max, unsigned long long *out_len) { (void)socket; (void)max; (void)out_len; return NULL; }
+void saq_std_udp_close(long long socket) { (void)socket; }
 
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {
@@ -1735,6 +1740,98 @@ long long saq_std_net_accept(long long socket) {
     }
     int fd = accept((int)socket, NULL, NULL);
     return fd < 0 ? -1 : (long long)fd;
+}
+
+long long saq_std_udp_socket(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    return fd < 0 ? -1 : (long long)fd;
+}
+
+long long saq_std_udp_bind(const char *host, unsigned long long length, long long port) {
+    char *host_name = saq_path_copy(host, length);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host_name, service, &hints, &addresses) != 0) {
+        free(host_name);
+        return -1;
+    }
+    free(host_name);
+    long long result = -1;
+    for (struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
+        int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (bind(fd, address->ai_addr, address->ai_addrlen) == 0) {
+            result = fd;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+long long saq_std_udp_send(long long socket, const char *host, unsigned long long host_len, long long port, const char *data, unsigned long long data_len) {
+    if (socket < 0) {
+        return -1;
+    }
+    char *host_name = saq_path_copy(host, host_len);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host_name, service, &hints, &addresses) != 0) {
+        free(host_name);
+        return -1;
+    }
+    free(host_name);
+    long long result = -1;
+    for (struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
+        ssize_t sent = sendto((int)socket, data, (size_t)data_len, 0, address->ai_addr, address->ai_addrlen);
+        if (sent >= 0) {
+            result = (long long)sent;
+            break;
+        }
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+char *saq_std_udp_recv(long long socket, long long max, unsigned long long *out_len) {
+    *out_len = 0;
+    if (socket < 0 || max <= 0) {
+        return NULL;
+    }
+    char *buffer = (char *)saq_alloc((unsigned long long)max);
+    ssize_t received = recvfrom((int)socket, buffer, (size_t)max, 0, NULL, NULL);
+    if (received < 0) {
+        saq_free(buffer);
+        return NULL;
+    }
+    *out_len = (unsigned long long)received;
+    return buffer;
+}
+
+void saq_std_udp_close(long long socket) {
+    if (socket >= 0) {
+        close((int)socket);
+    }
 }
 #endif
 
