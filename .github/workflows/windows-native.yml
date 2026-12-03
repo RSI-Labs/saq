@@ -1,0 +1,66 @@
+name: windows-native
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install LLVM
+        run: |
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+          }
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvm) {
+            $env:PATH = "$llvm;$env:PATH"
+            "PATH=$llvm;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+          clang --version
+          clang-cl --version
+
+      - name: Build workspace
+        run: |
+          New-Item -ItemType Directory -Force artifacts/windows | Out-Null
+          $env:SAQ_CLANG = (Get-Command clang.exe).Source
+          "SAQ_CLANG=$env:SAQ_CLANG" | Out-File -FilePath $env:GITHUB_ENV -Append
+          cargo build --workspace --release 2>&1 | Tee-Object artifacts/windows/cargo-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust workspace tests
+        run: |
+          $env:SAQ_CLANG = (Get-Command clang.exe).Source
+          cargo test --workspace --release -- --test-threads=1 2>&1 | Tee-Object artifacts/windows/cargo-test.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Native Saq conformance and runtime smoke
+        run: |
+          $env:SAQ_CLANG = (Get-Command clang.exe).Source
+          ./scripts/windows-native-smoke.ps1 -Saq target/release/saq.exe -OutDir artifacts/windows
+
+      - name: Upload Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-evidence
+          path: artifacts/windows
+          if-no-files-found: warn

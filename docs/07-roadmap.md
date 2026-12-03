@@ -73,9 +73,10 @@ policy, not the local resolution/download/vendor path.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
   and transparency-log gossip beyond the signed per-registry key manifest.
-- Native Windows CI execution and MSVC CRT runtime conformance (the `_WIN32`
-  runtime port, x86-64 MSVC ABI lowering and Zig/MinGW PE cross-link are
-  implemented and tested).
+- First hosted Windows runner execution and MSVC CRT evidence. The native
+  workflow/harness (`windows-native.yml`, `windows-native-smoke.ps1`) and the
+  `_WIN32` runtime/ABI plus Zig/MinGW PE cross-link are implemented; the
+  committed workflow still needs its first CI run. See `docs/windows-ci.md`.
 - Full SMT/theorem-prover contract verification beyond the built-in static
   abstract interpreter (nonlinear arithmetic, quantified invariants, heap
   predicates).

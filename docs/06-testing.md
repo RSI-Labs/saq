@@ -465,5 +465,15 @@ coverage (`cross_version.rs`) pins the stable ABI, executes a remote action
 tagged with an older compiler version when `shared_abi` is enabled, and verifies
 that the same action is rejected without the opt-in.
 
+## Windows native CI
+
+`.github/workflows/windows-native.yml` runs on `windows-latest` with the MSVC
+developer environment and LLVM/clang. It executes `cargo test --workspace
+--release -- --test-threads=1`, `saq test .`, targeted runtime smoke filters
+(`ffi`, `async_chain`, `gc_tracing`, `gc_parallel`, `drop_glue`, `async_drop`),
+and builds/runs `examples/hello.saq`. `scripts/windows-native-smoke.ps1` writes
+logs plus `evidence.json` under `artifacts/windows`; the workflow uploads the
+`windows-native-evidence` artifact even on failure. See `docs/windows-ci.md`.
+
 The conformance and error tables expand to hundreds of compiled/checked program
 cases.
