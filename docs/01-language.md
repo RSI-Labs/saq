@@ -298,7 +298,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
   chained `local - local <= offset` guards proves `i - m <= 20` for five
   updated locals. Difference-of-differences constraints such as
   `i - j <= k - l` are tracked across six updated locals together with pairwise
-  chain closure (`i - n <= 15`). Bool helpers
+  chain closure (`i - n <= 15`). The affine domain also tracks multi-term
+  linear facts with symbolic coefficient locals that resolve to exact values,
+  such as `coeff * i - 3 * j + k <= 4`; with `coeff = 2`, `i += 3` and
+  `j += 2`, the fact is preserved across the loop. Bool helpers
   can publish relational predicates: `fn at_least(a, b) -> bool { a >= b }`
   publishes `compare_params(left=0, right=1, op="ge")`, usable across modules.
 

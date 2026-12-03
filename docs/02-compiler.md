@@ -155,7 +155,12 @@ union-find-style table with occurs check.
   state also records difference-of-differences facts
   `(a - b) op (c - d) + offset`; offsets shift with each updated side, so
   `i - j <= k - l` survives six synchronous increments alongside the pairwise
-  chain `i - n <= 15`. Relational helper predicates use
+  chain `i - n <= 15`. A general affine fact stores a coefficient map plus an
+  inequality RHS; assignments substitute the assigned expression and shift the
+  RHS by the coefficient times the assigned constant. This handles
+  `coeff * i - 3 * j + k <= 4` with a symbolic coefficient local that resolves
+  to an exact constant, and preserves the fact under `i += 3; j += 2`.
+  Relational helper predicates use
   `compare_params` summaries across modules. Trait predicate collection follows
   associated-type parameters (`Self.Input`) and associated-type bool returns
   (`Self.Output = bool`); all implementations must agree before a trait-level

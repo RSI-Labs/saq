@@ -291,6 +291,13 @@ type Difference = (LocalId, InferredCompareOp, LocalId, i128);
 // means `(left_positive - left_negative) op (right_positive - right_negative) + offset`.
 type DifferenceOfDifferences = (LocalId, LocalId, InferredCompareOp, LocalId, LocalId, i128);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AffineFact {
+    coeffs: BTreeMap<LocalId, i128>,
+    op: InferredCompareOp,
+    rhs: i128,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SymbolicFacts {
     bools: BTreeMap<LocalId, bool>,
@@ -298,6 +305,7 @@ struct SymbolicFacts {
     relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
     differences: Vec<Difference>,
     diff2s: Vec<DifferenceOfDifferences>,
+    affines: Vec<AffineFact>,
 }
 
 impl SymbolicFacts {
@@ -329,6 +337,8 @@ impl SymbolicFacts {
                 .iter()
                 .any(|other| diff2_equiv(difference, other))
         });
+        self.affines
+            .retain(|fact| other.affines.iter().any(|other| affine_equiv(fact, other)));
     }
 
     fn add_relation(&mut self, left: LocalId, op: InferredCompareOp, right: LocalId) {
@@ -407,6 +417,36 @@ impl SymbolicFacts {
         let mut negated = query;
         negated.2 = negate_compare(op);
         if self.diff2s.iter().any(|fact| diff2_equiv(fact, &negated)) {
+            return Some(false);
+        }
+        None
+    }
+
+    fn add_affine(&mut self, fact: AffineFact) {
+        if !self
+            .affines
+            .iter()
+            .any(|existing| affine_equiv(existing, &fact))
+        {
+            self.affines.push(fact);
+        }
+    }
+
+    fn affine_holds(&self, fact: &AffineFact) -> Option<bool> {
+        if self
+            .affines
+            .iter()
+            .any(|existing| affine_equiv(existing, fact))
+        {
+            return Some(true);
+        }
+        let mut negated = fact.clone();
+        negated.op = negate_compare(fact.op);
+        if self
+            .affines
+            .iter()
+            .any(|existing| affine_equiv(existing, &negated))
+        {
             return Some(false);
         }
         None
@@ -496,6 +536,9 @@ impl SymbolicFacts {
                 difference.5,
             );
         }
+        for fact in &other.affines {
+            self.add_affine(fact.clone());
+        }
     }
 
     fn clear_local(&mut self, slot: LocalId) {
@@ -511,6 +554,7 @@ impl SymbolicFacts {
                 && difference.3 != slot
                 && difference.4 != slot
         });
+        self.affines.retain(|fact| !fact.coeffs.contains_key(&slot));
     }
 }
 
@@ -649,6 +693,174 @@ fn diff2_equiv(left: &DifferenceOfDifferences, right: &DifferenceOfDifferences) 
         && right.5 == left.5.checked_neg().unwrap_or(left.5)
 }
 
+fn affine_equiv(left: &AffineFact, right: &AffineFact) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.op != right.op {
+        return false;
+    }
+    let negated = right
+        .coeffs
+        .iter()
+        .map(|(slot, value)| (*slot, -*value))
+        .collect::<BTreeMap<_, _>>();
+    left.coeffs == negated && left.rhs == -right.rhs
+}
+
+fn affine_normalize(
+    mut coeffs: BTreeMap<LocalId, i128>,
+    op: InferredCompareOp,
+    rhs: i128,
+) -> AffineFact {
+    coeffs.retain(|_, value| *value != 0);
+    AffineFact { coeffs, op, rhs }
+}
+
+fn affine_scale(
+    coeffs: BTreeMap<LocalId, i128>,
+    constant: i128,
+    factor: i128,
+) -> Option<(BTreeMap<LocalId, i128>, i128)> {
+    let mut scaled = BTreeMap::new();
+    for (slot, value) in coeffs {
+        scaled.insert(slot, value.checked_mul(factor)?);
+    }
+    Some((scaled, constant.checked_mul(factor)?))
+}
+
+fn affine_expr(
+    expr: &HirExpr,
+    state: Option<&LoopValueState>,
+) -> Option<(BTreeMap<LocalId, i128>, i128)> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => Some((BTreeMap::new(), *value as i128)),
+        HirExprKind::Local(slot) => {
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(*slot, 1);
+            Some((coeffs, 0))
+        }
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => {
+            let (coeffs, constant) = affine_expr(expr, state)?;
+            Some((
+                coeffs
+                    .into_iter()
+                    .map(|(slot, value)| (slot, -value))
+                    .collect(),
+                -constant,
+            ))
+        }
+        HirExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::Mul {
+                let left_constant = affine_constant(lhs, state);
+                let right_constant = affine_constant(rhs, state);
+                if let Some(factor) = left_constant {
+                    let (coeffs, constant) = affine_expr(rhs, state)?;
+                    return affine_scale(coeffs, constant, factor);
+                }
+                if let Some(factor) = right_constant {
+                    let (coeffs, constant) = affine_expr(lhs, state)?;
+                    return affine_scale(coeffs, constant, factor);
+                }
+                return None;
+            }
+            let (left_coeffs, left_constant) = affine_expr(lhs, state)?;
+            let (right_coeffs, right_constant) = affine_expr(rhs, state)?;
+            let mut coeffs = left_coeffs;
+            match op {
+                BinaryOp::Add => {
+                    for (slot, value) in right_coeffs {
+                        *coeffs.entry(slot).or_insert(0) += value;
+                    }
+                    Some((coeffs, left_constant.checked_add(right_constant)?))
+                }
+                BinaryOp::Sub => {
+                    for (slot, value) in right_coeffs {
+                        *coeffs.entry(slot).or_insert(0) -= value;
+                    }
+                    Some((coeffs, left_constant.checked_sub(right_constant)?))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn affine_constant(expr: &HirExpr, state: Option<&LoopValueState>) -> Option<i128> {
+    match &expr.kind {
+        HirExprKind::Int { value, .. } => Some(*value as i128),
+        HirExprKind::Local(slot) => state.and_then(|state| loop_int_value(state, *slot)),
+        _ => None,
+    }
+}
+
+fn loop_affine_fact(
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    op: InferredCompareOp,
+    state: Option<&LoopValueState>,
+) -> Option<AffineFact> {
+    let (left_coeffs, left_constant) = affine_expr(lhs, state)?;
+    let (right_coeffs, right_constant) = affine_expr(rhs, state)?;
+    let mut coeffs = left_coeffs;
+    for (slot, value) in right_coeffs {
+        *coeffs.entry(slot).or_insert(0) -= value;
+    }
+    let constant = left_constant.checked_sub(right_constant)?;
+    Some(affine_normalize(coeffs, op, constant.checked_neg()?))
+}
+
+fn affine_add(state: &mut LoopValueState, fact: AffineFact) {
+    if !state
+        .affines
+        .iter()
+        .any(|existing| affine_equiv(existing, &fact))
+    {
+        state.affines.push(fact);
+    }
+}
+
+fn affine_holds(state: &LoopValueState, fact: &AffineFact) -> Option<bool> {
+    if state
+        .affines
+        .iter()
+        .any(|existing| affine_equiv(existing, fact))
+    {
+        return Some(true);
+    }
+    let mut negated = fact.clone();
+    negated.op = negate_compare(fact.op);
+    if state
+        .affines
+        .iter()
+        .any(|existing| affine_equiv(existing, &negated))
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn affine_substitute(
+    fact: &AffineFact,
+    slot: LocalId,
+    value: &(BTreeMap<LocalId, i128>, i128),
+) -> Option<AffineFact> {
+    let Some(coefficient) = fact.coeffs.get(&slot).copied() else {
+        return Some(fact.clone());
+    };
+    let mut coeffs = fact.coeffs.clone();
+    coeffs.remove(&slot);
+    for (local, value_coefficient) in &value.0 {
+        *coeffs.entry(*local).or_insert(0) += coefficient.checked_mul(*value_coefficient)?;
+    }
+    let rhs = fact.rhs.checked_sub(coefficient.checked_mul(value.1)?)?;
+    Some(affine_normalize(coeffs, fact.op, rhs))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LoopValueState {
     bools: BTreeMap<LocalId, bool>,
@@ -656,6 +868,7 @@ struct LoopValueState {
     relations: Vec<(LocalId, InferredCompareOp, LocalId)>,
     differences: Vec<Difference>,
     diff2s: Vec<DifferenceOfDifferences>,
+    affines: Vec<AffineFact>,
 }
 
 impl LoopValueState {
@@ -686,6 +899,7 @@ impl LoopValueState {
             relations: facts.relations.clone(),
             differences,
             diff2s: facts.diff2s.clone(),
+            affines: facts.affines.clone(),
         }
     }
 
@@ -696,6 +910,7 @@ impl LoopValueState {
             relations: Vec::new(),
             differences: Vec::new(),
             diff2s: Vec::new(),
+            affines: Vec::new(),
         };
         for (left, op, right) in &self.relations {
             facts.add_relation(*left, *op, *right);
@@ -726,6 +941,7 @@ impl LoopValueState {
                 *offset,
             );
         }
+        facts.affines = self.affines.clone();
         facts
     }
 
@@ -742,6 +958,7 @@ impl LoopValueState {
                 && difference.3 != slot
                 && difference.4 != slot
         });
+        self.affines.retain(|fact| !fact.coeffs.contains_key(&slot));
     }
 }
 
@@ -890,6 +1107,18 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
         HirExprKind::Local(source) => state.ints.get(source).cloned(),
         _ => None,
     };
+    let value_affine = affine_expr(value, Some(state));
+    if !state.affines.is_empty() {}
+    let mut derived_affines = Vec::new();
+    for fact in &state.affines {
+        if let Some(value_affine) = &value_affine {
+            if let Some(fact) = affine_substitute(fact, slot, value_affine) {
+                derived_affines.push(fact);
+            }
+        } else if !fact.coeffs.contains_key(&slot) {
+            derived_affines.push(fact.clone());
+        }
+    }
     let mut derived = Vec::new();
     let mut derived_differences = Vec::new();
     let mut derived_diff2s = Vec::new();
@@ -1072,6 +1301,9 @@ fn loop_assign_state(state: &mut LoopValueState, slot: LocalId, value: &HirExpr)
             right_negative,
             offset,
         );
+    }
+    for fact in derived_affines {
+        affine_add(state, fact);
     }
 }
 
@@ -1677,6 +1909,9 @@ fn loop_assume(condition: &HirExpr, truth: bool, state: &mut LoopValueState) {
                         offset,
                     );
                 }
+                if let Some(fact) = loop_affine_fact(lhs, rhs, relation, Some(state)) {
+                    affine_add(state, fact);
+                }
                 if let (HirExprKind::Local(left), HirExprKind::Local(right)) =
                     (&lhs.kind, &rhs.kind)
                 {
@@ -1761,6 +1996,11 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                         right_negative,
                         offset,
                     ) {
+                        return Some(value);
+                    }
+                }
+                if let Some(fact) = loop_affine_fact(lhs, rhs, relation, Some(state)) {
+                    if let Some(value) = affine_holds(state, &fact) {
                         return Some(value);
                     }
                 }
@@ -1891,6 +2131,12 @@ fn loop_intersect(left: &LoopValueState, right: &LoopValueState) -> LoopValueSta
             })
             .cloned()
             .collect(),
+        affines: left
+            .affines
+            .iter()
+            .filter(|fact| right.affines.iter().any(|other| affine_equiv(fact, other)))
+            .cloned()
+            .collect(),
     }
 }
 
@@ -1969,6 +2215,7 @@ enum CallerPredicate {
     CompareLocals(LocalId, InferredCompareOp, LocalId),
     CompareDifference(LocalId, InferredCompareOp, LocalId, i128),
     CompareDiff2(LocalId, LocalId, InferredCompareOp, LocalId, LocalId, i128),
+    CompareAffine(AffineFact),
     Not(Box<CallerPredicate>),
     And(Box<CallerPredicate>, Box<CallerPredicate>),
     Or(Box<CallerPredicate>, Box<CallerPredicate>),
@@ -3134,24 +3381,25 @@ impl<'a> BorrowChecker<'a> {
                                 left, op, right, offset,
                             ));
                         }
-                        loop_diff2_fact(lhs, rhs, op, Some(&symbolic_state)).map(
-                            |(
+                        if let Some((
+                            left_positive,
+                            left_negative,
+                            right_positive,
+                            right_negative,
+                            offset,
+                        )) = loop_diff2_fact(lhs, rhs, op, Some(&symbolic_state))
+                        {
+                            return Some(CallerPredicate::CompareDiff2(
                                 left_positive,
                                 left_negative,
+                                op,
                                 right_positive,
                                 right_negative,
                                 offset,
-                            )| {
-                                CallerPredicate::CompareDiff2(
-                                    left_positive,
-                                    left_negative,
-                                    op,
-                                    right_positive,
-                                    right_negative,
-                                    offset,
-                                )
-                            },
-                        )
+                            ));
+                        }
+                        loop_affine_fact(lhs, rhs, op, Some(&symbolic_state))
+                            .map(CallerPredicate::CompareAffine)
                     }
                 }
                 _ => None,
@@ -3307,6 +3555,7 @@ impl<'a> BorrowChecker<'a> {
                 *right_negative,
                 *offset,
             ),
+            CallerPredicate::CompareAffine(fact) => self.symbolic.affine_holds(fact),
             CallerPredicate::Not(expr) => Some(!self.caller_predicate_value(expr)?),
             CallerPredicate::And(left, right) => {
                 Some(self.caller_predicate_value(left)? && self.caller_predicate_value(right)?)
@@ -3356,6 +3605,13 @@ impl<'a> BorrowChecker<'a> {
                     *right_negative,
                     *offset,
                 );
+            }
+            CallerPredicate::CompareAffine(fact) => {
+                let mut fact = fact.clone();
+                if !truth {
+                    fact.op = negate_compare(fact.op);
+                }
+                self.symbolic.add_affine(fact);
             }
             CallerPredicate::Not(expr) => self.assume_predicate(expr, !truth),
             CallerPredicate::And(left, right) if truth => {
@@ -3463,6 +3719,11 @@ impl<'a> BorrowChecker<'a> {
                             right_negative,
                             offset,
                         ) {
+                            return Some(value);
+                        }
+                    }
+                    if let Some(fact) = loop_affine_fact(lhs, rhs, op, Some(&symbolic_state)) {
+                        if let Some(value) = self.symbolic.affine_holds(&fact) {
                             return Some(value);
                         }
                     }

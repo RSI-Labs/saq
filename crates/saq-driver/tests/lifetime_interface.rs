@@ -3912,3 +3912,68 @@ fn main() -> i64 { return run(0, 0, 0, 0, 0, 0, 3); }
         result.diagnostics
     );
 }
+
+#[test]
+fn general_affine_loop_invariant_reasoning() {
+    let library = r#"module lib.affineinv;
+export fn choose(flag: bool, first: &mut i64, second: &mut i64) -> &mut i64 effect pure {
+    if flag {
+        return first;
+    }
+    return second;
+}
+"#;
+    let positive = r#"module app.affine;
+import lib.affineinv;
+fn run(a: i64, b: i64, c: i64, bound: i64) -> i64 {
+    let mut i: i64 = a;
+    let mut j: i64 = b;
+    let mut k: i64 = c;
+    let coeff: i64 = 2;
+    let mut first: i64 = 1;
+    let mut second: i64 = 2;
+    if coeff * i - 3 * j + k <= 4 {
+        while i < bound {
+            i = i + 3;
+            j = j + 2;
+        }
+        let selected = lib.affineinv.choose(coeff * i - 3 * j + k <= 4, &mut first, &mut second);
+        *selected = 90;
+        second = 91;
+        print(second);
+        print("\n");
+        print(*selected);
+        print("\n");
+    }
+    return 0;
+}
+fn main() -> i64 { return run(0, 0, 0, 6); }
+"#;
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", positive),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let negative = positive
+        .replace(
+            "coeff * i - 3 * j + k <= 4, &mut first",
+            "coeff * i - 3 * j + k <= 3, &mut first",
+        )
+        .replace("app.affine", "app.affine_bad");
+    let result = compile_units(
+        vec![
+            SourceUnit::new("lib.saq", library),
+            SourceUnit::new("main.saq", negative),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "B004"),
+        "affine loop invariant was incorrectly strengthened: {:?}",
+        result.diagnostics
+    );
+}
