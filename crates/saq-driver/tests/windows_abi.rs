@@ -73,14 +73,23 @@ fn windows_msvc_x64_ir_uses_coff_abi() {
 }
 
 #[test]
-fn host_target_does_not_emit_windows_abi() {
+fn host_target_uses_host_abi() {
     let options = CompileOptions::default();
     let result = compile_source("winabi.saq", &source().source, &options);
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     let ir = result.ir.expect("ir");
-    assert!(!ir.contains("win64cc"), "{ir}");
-    assert!(!ir.contains("e-m:w-"), "{ir}");
-    assert!(!ir.contains("uwtable"), "{ir}");
+    let host_is_windows_msvc = options.target.triple.contains("windows")
+        && options.target.triple.contains("msvc")
+        && options.target.triple.starts_with("x86_64");
+    if host_is_windows_msvc {
+        assert!(ir.contains("win64cc"), "{ir}");
+        assert!(ir.contains("e-m:w-"), "{ir}");
+        assert!(ir.contains("uwtable"), "{ir}");
+    } else {
+        assert!(!ir.contains("win64cc"), "{ir}");
+        assert!(!ir.contains("e-m:w-"), "{ir}");
+        assert!(!ir.contains("uwtable"), "{ir}");
+    }
     assert!(ir.contains(&format!("target triple = \"{}\"", options.target.triple)));
 }
 
