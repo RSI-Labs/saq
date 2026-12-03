@@ -502,6 +502,19 @@ Built-ins: `pure`, `io`, `network`, `state`, `alloc`, `process`, `unsafe`,
   effect set is fixed by the trait signature/implementation.
 - `pure` means no effects.
 - Contracts and effect policy are included in interface metadata.
+- Source modules can declare:
+
+```saq
+effect_policy {
+    allow [io, network];
+    deny [process, unsafe];
+}
+```
+
+  The policy applies to functions in that module. An empty `allow` list means
+  all effects are allowed; `deny` always wins. Violations report `E007`
+  (not allowed) or `E006` (denied); unknown names report `S033`. Manifest
+  `allowed_effects`/`denied_effects` are an additional, independent layer.
 - Build manifests can allow/deny effects (`allowed_effects`, `denied_effects`).
 
 ### Custom Drop

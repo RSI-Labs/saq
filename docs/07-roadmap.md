@@ -68,6 +68,13 @@ that boundary and are rejected until an accessor ABI is defined; internal
 source builds still use the native declaration-order layout. Unknown policies
 are rejected with `S059`.
 
+### Source-level effect policy
+
+Modules may declare `effect_policy { allow [...] ; deny [...] ; }`. The policy
+is enforced per function/module with `E006`/`E007`; unknown effect names report
+`S033`. Manifest-level allow/deny settings remain an additional project-wide
+layer. Capability types and runtime sandboxing are not yet implemented.
+
 ### Custom Drop
 
 A restricted `Drop` trait is supported for concrete structs. Generated drop

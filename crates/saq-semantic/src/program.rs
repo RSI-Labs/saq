@@ -101,6 +101,11 @@ impl ProgramContext {
                 );
                 continue;
             }
+            if let Some(policy) = &module.effect_policy {
+                self.hir
+                    .effect_policies
+                    .insert(name.clone(), policy.clone());
+            }
             self.modules.insert(name, module);
         }
         self.hir.modules = self.modules.keys().cloned().collect();

@@ -210,6 +210,14 @@ releases; source/interface hashes and the remote interface check still apply.
 - Link step compiles/caches the C runtime and links all module objects in
   dependency order.
 
+## Source-level effect policy
+
+A module may include `effect_policy { allow [...] ; deny [...] ; }` next to its
+items. The semantic effect checker applies it to every function in that module;
+`E006`/`E007` report denied/not-allowed effects and `S033` reports unknown
+effects. The manifest `[build] allowed_effects`/`denied_effects` remain a
+separate project-wide layer.
+
 ## Source-less binary module packages
 
 A dependency may ship precompiled modules under `.saq/bin/`:

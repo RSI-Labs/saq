@@ -103,11 +103,20 @@ impl Attribute {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EffectPolicy {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Module {
     pub name: Path,
     pub items: Vec<Item>,
     pub span: Span,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_policy: Option<EffectPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<std::path::PathBuf>,
 }

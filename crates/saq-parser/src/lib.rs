@@ -131,11 +131,24 @@ impl Parser {
         }
 
         let mut items = Vec::new();
+        let mut effect_policy = None;
         loop {
             self.skip_docs();
             while self.eat(&TokenKind::Semicolon) {}
             if self.at(&TokenKind::Eof) {
                 break;
+            }
+            let is_effect_policy =
+                matches!(&self.peek().kind, TokenKind::Ident(name) if name == "effect_policy");
+            if is_effect_policy {
+                match self.parse_effect_policy() {
+                    Ok(policy) => effect_policy = Some(policy),
+                    Err(error) => {
+                        self.errors.push(error);
+                        self.recover_item();
+                    }
+                }
+                continue;
             }
             match self.parse_item() {
                 Ok(item) => items.push(item),
@@ -157,6 +170,7 @@ impl Parser {
                 self.tokens.get(start).map(|t| t.span.start).unwrap_or(0),
                 end,
             ),
+            effect_policy,
             path: self.path.clone(),
         })
     }
@@ -354,6 +368,40 @@ impl Parser {
 
     // ---------------------------------------------------------------------
     // items
+
+    fn parse_effect_policy(&mut self) -> PResult<EffectPolicy> {
+        let start = self.pos;
+        self.bump(); // effect_policy
+        self.expect(&TokenKind::LBrace, "`{` after effect_policy")?;
+        let mut policy = EffectPolicy::default();
+        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            let (kind, _) = self.parse_ident("`allow` or `deny`")?;
+            let target = match kind.as_str() {
+                "allow" => &mut policy.allow,
+                "deny" => &mut policy.deny,
+                other => {
+                    return self.error(
+                        "P026",
+                        format!("expected `allow` or `deny`, found `{other}`"),
+                    )
+                }
+            };
+            self.expect(&TokenKind::LBracket, "`[` after effect policy keyword")?;
+            while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+                target.push(self.bump().kind.spelling());
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBracket, "`]` after effect list")?;
+            if !self.eat(&TokenKind::Semicolon) && !self.at(&TokenKind::RBrace) {
+                return self.error("P027", "expected `;` after effect policy entry");
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` after effect_policy")?;
+        policy.span = self.span_since(start);
+        Ok(policy)
+    }
 
     fn parse_item(&mut self) -> PResult<Item> {
         let attrs = self.parse_attributes()?;
@@ -3015,6 +3063,16 @@ fn f(x: i64) -> i64 {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_effect_policy() {
+        let module = parse_ok(
+            "module m; effect_policy { allow [io, network]; deny [process, unsafe]; } fn main() -> i64 { return 0; }",
+        );
+        let policy = module.effect_policy.expect("effect policy");
+        assert_eq!(policy.allow, vec!["io", "network"]);
+        assert_eq!(policy.deny, vec!["process", "unsafe"]);
     }
 
     #[test]

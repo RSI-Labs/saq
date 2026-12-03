@@ -11,6 +11,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub fn check_effects(program: &mut HirProgram, options: &CompileOptions) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    for (module, policy) in &program.effect_policies {
+        for effect in policy.allow.iter().chain(&policy.deny) {
+            if !saq_ast::is_builtin_effect(effect) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "S033",
+                        format!("unknown effect `{effect}` in effect_policy of `{module}`"),
+                    )
+                    .at(policy.span),
+                );
+            }
+        }
+    }
 
     // Extern functions default to `[ffi]`; all other functions start with their
     // declared set (empty when inferred).
@@ -190,6 +203,29 @@ pub fn check_effects(program: &mut HirProgram, options: &CompileOptions) -> Vec<
                     .at(function.span),
                     &function,
                 ));
+            }
+            if let Some(policy) = program.effect_policies.get(&function.module) {
+                if policy.deny.iter().any(|denied| denied == effect) {
+                    diagnostics.push(with_path(
+                        Diagnostic::error(
+                            "E006",
+                            format!("effect `{effect}` is denied by the module effect_policy"),
+                        )
+                        .at(function.span),
+                        &function,
+                    ));
+                }
+                if !policy.allow.is_empty() && !policy.allow.iter().any(|allowed| allowed == effect)
+                {
+                    diagnostics.push(with_path(
+                        Diagnostic::error(
+                            "E007",
+                            format!("effect `{effect}` is not allowed by the module effect_policy"),
+                        )
+                        .at(function.span),
+                        &function,
+                    ));
+                }
             }
             if effect == "unsafe" && !function.effects_explicit && function.is_public {
                 diagnostics.push(with_path(

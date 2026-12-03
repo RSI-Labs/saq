@@ -54,6 +54,7 @@ pub struct HirProgram {
     pub traits: BTreeMap<TraitId, HirTrait>,
     pub impls: Vec<HirImpl>,
     pub consts: BTreeMap<ConstId, HirConst>,
+    pub effect_policies: BTreeMap<String, saq_ast::EffectPolicy>,
     pub entry: Option<FunctionId>,
 }
 
@@ -67,6 +68,7 @@ impl HirProgram {
             traits: BTreeMap::new(),
             impls: Vec::new(),
             consts: BTreeMap::new(),
+            effect_policies: BTreeMap::new(),
             entry: None,
         }
     }
