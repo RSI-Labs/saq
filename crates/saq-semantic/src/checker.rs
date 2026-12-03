@@ -3157,6 +3157,14 @@ impl<'a> FunctionChecker<'a> {
             "__channel_new" => Intrinsic::ChannelNew,
             "__channel_send" => Intrinsic::ChannelSend,
             "__channel_recv" => Intrinsic::ChannelRecv,
+            "__atomic_new" => Intrinsic::AtomicNew,
+            "__atomic_load" => Intrinsic::AtomicLoad,
+            "__atomic_store" => Intrinsic::AtomicStore,
+            "__atomic_add" => Intrinsic::AtomicAdd,
+            "__atomic_swap" => Intrinsic::AtomicSwap,
+            "__atomic_cas" => Intrinsic::AtomicCompareExchange,
+            "__process_id" => Intrinsic::ProcessId,
+            "__process_run" => Intrinsic::ProcessRun,
             "panic" => Intrinsic::Panic,
             "exit" => Intrinsic::Exit,
             "assert" => Intrinsic::Assert,
@@ -3404,6 +3412,123 @@ impl<'a> FunctionChecker<'a> {
                     HirExprKind::Call {
                         target: CallTarget::Intrinsic(Intrinsic::ChannelRecv),
                         args: vec![channel],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::AtomicNew => {
+                let value = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::AtomicNew),
+                        args: vec![value],
+                    },
+                    Ty::Ptr(Box::new(Ty::U8)),
+                    span,
+                ));
+            }
+            Intrinsic::AtomicLoad | Intrinsic::AtomicAdd | Intrinsic::AtomicSwap => {
+                let atomic = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                if !matches!(self.resolve_ty(&atomic.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T139", "atomic operation expects a pointer handle", span);
+                }
+                if intrinsic == Intrinsic::AtomicLoad {
+                    return Some(HirExpr::new(
+                        HirExprKind::Call {
+                            target: CallTarget::Intrinsic(intrinsic),
+                            args: vec![atomic],
+                        },
+                        Ty::I64,
+                        span,
+                    ));
+                }
+                let value = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(intrinsic),
+                        args: vec![atomic, value],
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::AtomicStore => {
+                let atomic = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let value = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                if !matches!(self.resolve_ty(&atomic.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T139", "atomic operation expects a pointer handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::AtomicStore),
+                        args: vec![atomic, value],
+                    },
+                    Ty::Void,
+                    span,
+                ));
+            }
+            Intrinsic::AtomicCompareExchange => {
+                let atomic = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                let expected = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                let desired = args
+                    .get(2)
+                    .map(|arg| self.check_expr(arg, Some(&Ty::I64)))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Int { value: 0 }, Ty::I64, span));
+                if !matches!(self.resolve_ty(&atomic.ty), Ty::Ptr(_) | Ty::Error) {
+                    self.error("T139", "atomic operation expects a pointer handle", span);
+                }
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::AtomicCompareExchange),
+                        args: vec![atomic, expected, desired],
+                    },
+                    Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::ProcessId => {
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ProcessId),
+                        args: Vec::new(),
+                    },
+                    Ty::I64,
+                    span,
+                ));
+            }
+            Intrinsic::ProcessRun => {
+                let command = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::ProcessRun),
+                        args: vec![command],
                     },
                     Ty::I64,
                     span,

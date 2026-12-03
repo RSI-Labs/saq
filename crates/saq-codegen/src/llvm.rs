@@ -212,6 +212,32 @@ impl<'a> Backend<'a> {
                 "saq_std_channel_recv",
                 "declare i64 @saq_std_channel_recv(ptr)",
             ),
+            ("saq_std_atomic_new", "declare ptr @saq_std_atomic_new(i64)"),
+            (
+                "saq_std_atomic_load",
+                "declare i64 @saq_std_atomic_load(ptr)",
+            ),
+            (
+                "saq_std_atomic_store",
+                "declare void @saq_std_atomic_store(ptr, i64)",
+            ),
+            (
+                "saq_std_atomic_add",
+                "declare i64 @saq_std_atomic_add(ptr, i64)",
+            ),
+            (
+                "saq_std_atomic_swap",
+                "declare i64 @saq_std_atomic_swap(ptr, i64)",
+            ),
+            (
+                "saq_std_atomic_cas",
+                "declare i32 @saq_std_atomic_cas(ptr, i64, i64)",
+            ),
+            ("saq_std_process_id", "declare i64 @saq_std_process_id()"),
+            (
+                "saq_std_process_run",
+                "declare i64 @saq_std_process_run(ptr, i64)",
+            ),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -5818,6 +5844,100 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     "{result} = call i64 @saq_std_channel_recv(ptr {})",
                     channel.repr
                 ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::AtomicNew => {
+                let value = self.gen_expr(&args[0])?;
+                let value = self.coerce_to_i64(&value)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call ptr @saq_std_atomic_new(i64 {value})"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::AtomicLoad => {
+                let atomic = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_atomic_load(ptr {})",
+                    atomic.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::AtomicStore => {
+                let atomic = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let value = self.coerce_to_i64(&value)?;
+                self.emit(&format!(
+                    "call void @saq_std_atomic_store(ptr {}, i64 {value})",
+                    atomic.repr
+                ));
+                Ok(Value::void())
+            }
+            Intrinsic::AtomicAdd | Intrinsic::AtomicSwap => {
+                let atomic = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let value = self.coerce_to_i64(&value)?;
+                let symbol = if intrinsic == Intrinsic::AtomicAdd {
+                    "saq_std_atomic_add"
+                } else {
+                    "saq_std_atomic_swap"
+                };
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @{symbol}(ptr {}, i64 {value})",
+                    atomic.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::AtomicCompareExchange => {
+                let atomic = self.gen_expr(&args[0])?;
+                let expected = self.gen_expr(&args[1])?;
+                let desired = self.gen_expr(&args[2])?;
+                let expected = self.coerce_to_i64(&expected)?;
+                let desired = self.coerce_to_i64(&desired)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_std_atomic_cas(ptr {}, i64 {expected}, i64 {desired})",
+                    atomic.repr
+                ));
+                let ok = self.temp();
+                self.emit(&format!("{ok} = icmp ne i32 {status}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = zext i1 {ok} to i8"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::ProcessId => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_std_process_id()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::ProcessRun => {
+                let command = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&command)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_process_run(ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&command)?;
                 Ok(Value {
                     repr: result,
                     ty: Ty::I64,

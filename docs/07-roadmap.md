@@ -90,7 +90,8 @@ propagated through implicit scope-exit drops.
 `spawn(fn() -> i64)`/`join`; `std.sync` provides unbounded channels and POSIX
 mutexes. File operations return empty strings/bools on failure. These APIs use
 the macOS/POSIX runtime and expose `[io]`, `[thread]` and `[sync]` effects.
-Atomic/shared-memory/process APIs and network access remain future work.
+Atomic `i64` operations and process id/run/exit are implemented on macOS;
+shared-memory and network APIs remain future work.
 
 ### Registry, lockfile, signatures and vendor
 

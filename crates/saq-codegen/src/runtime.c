@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <pthread.h>
+#include <sys/wait.h>
 #include <time.h>
 #endif
 
@@ -127,6 +128,14 @@ void saq_std_mutex_unlock(void *mutex) { (void)mutex; }
 void *saq_std_channel_new(void) { return NULL; }
 void saq_std_channel_send(void *channel, long long value) { (void)channel; (void)value; }
 long long saq_std_channel_recv(void *channel) { (void)channel; return 0; }
+void *saq_std_atomic_new(long long initial) { (void)initial; return NULL; }
+long long saq_std_atomic_load(void *atomic) { (void)atomic; return 0; }
+void saq_std_atomic_store(void *atomic, long long value) { (void)atomic; (void)value; }
+long long saq_std_atomic_add(void *atomic, long long value) { (void)atomic; (void)value; return 0; }
+long long saq_std_atomic_swap(void *atomic, long long value) { (void)atomic; (void)value; return 0; }
+int saq_std_atomic_cas(void *atomic, long long expected, long long desired) { (void)atomic; (void)expected; (void)desired; return 0; }
+long long saq_std_process_id(void) { return 0; }
+long long saq_std_process_run(const char *command, unsigned long long length) { (void)command; (void)length; return -1; }
 
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {
@@ -1455,6 +1464,61 @@ long long saq_std_channel_recv(void *raw) {
     long long value = node->value;
     free(node);
     return value;
+}
+
+typedef struct SaqAtomicI64 {
+    _Atomic long long value;
+} SaqAtomicI64;
+
+void *saq_std_atomic_new(long long initial) {
+    SaqAtomicI64 *atomic = (SaqAtomicI64 *)malloc(sizeof(SaqAtomicI64));
+    if (atomic == NULL) {
+        saq_process_abort();
+    }
+    atomic_init(&atomic->value, initial);
+    return atomic;
+}
+
+long long saq_std_atomic_load(void *raw) {
+    return atomic_load((_Atomic long long *)raw);
+}
+
+void saq_std_atomic_store(void *raw, long long value) {
+    atomic_store((_Atomic long long *)raw, value);
+}
+
+long long saq_std_atomic_add(void *raw, long long value) {
+    return atomic_fetch_add((_Atomic long long *)raw, value);
+}
+
+long long saq_std_atomic_swap(void *raw, long long value) {
+    return atomic_exchange((_Atomic long long *)raw, value);
+}
+
+int saq_std_atomic_cas(void *raw, long long expected, long long desired) {
+    long long current = expected;
+    return atomic_compare_exchange_strong(
+        (_Atomic long long *)raw, &current, desired);
+}
+
+long long saq_std_process_id(void) {
+    return (long long)getpid();
+}
+
+long long saq_std_process_run(const char *command, unsigned long long length) {
+    char *name = saq_path_copy(command, length);
+    if (name == NULL) {
+        return -1;
+    }
+    int status = system(name);
+    free(name);
+    if (status == -1) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return (long long)WEXITSTATUS(status);
+    }
+    return (long long)status;
 }
 #endif
 

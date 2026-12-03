@@ -1,0 +1,33 @@
+module std.atomic;
+
+export struct AtomicI64 {
+    raw: *u8;
+}
+
+export fn new(value: i64) -> AtomicI64 effect [sync] {
+    return AtomicI64 { raw: __atomic_new(value) };
+}
+
+export fn load(atomic: &AtomicI64) -> i64 effect [sync] {
+    return __atomic_load(atomic.raw);
+}
+
+export fn store(atomic: &AtomicI64, value: i64) -> void effect [sync] {
+    __atomic_store(atomic.raw, value);
+}
+
+export fn add(atomic: &AtomicI64, value: i64) -> i64 effect [sync] {
+    return __atomic_add(atomic.raw, value);
+}
+
+export fn swap(atomic: &AtomicI64, value: i64) -> i64 effect [sync] {
+    return __atomic_swap(atomic.raw, value);
+}
+
+export fn compare_exchange(
+    atomic: &AtomicI64,
+    expected: i64,
+    desired: i64,
+) -> bool effect [sync] {
+    return __atomic_cas(atomic.raw, expected, desired);
+}

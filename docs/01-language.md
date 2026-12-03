@@ -565,8 +565,24 @@ std.sync.lock(&mutex);
 std.sync.unlock(&mutex);
 ```
 
-`std.io.read_file` returns an empty string on failure; `write_file` and
-`file_exists` return `bool`. Threads use the macOS/POSIX runtime
+Atomic and process APIs are also available:
+
+```saq
+import std.atomic;
+import std.process;
+
+let counter = std.atomic.new(0);
+print(std.atomic.add(&counter, 5));
+print(std.atomic.compare_exchange(&counter, 5, 9));
+
+print(std.process.id() > 0);
+print(std.process.run("/usr/bin/true"));
+```
+
+`std.atomic` provides `i64` load/store/add/swap/compare-exchange with `[sync]`;
+`std.process` provides pid, shell command exit status and process exit with
+`[process]`. `std.io.read_file` returns an empty string on failure; `write_file`
+and `file_exists` return `bool`. Threads use the macOS/POSIX runtime
 (`pthread_create`/`pthread_join`); channels are unbounded and block on receive;
 mutexes are recursive-free POSIX mutexes. These APIs report `[io]`, `[thread]`
 and `[sync]` effects. The current runtime is macOS/POSIX-first; Windows symbols

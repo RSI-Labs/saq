@@ -1131,6 +1131,14 @@ pub enum Intrinsic {
     ChannelNew,
     ChannelSend,
     ChannelRecv,
+    AtomicNew,
+    AtomicLoad,
+    AtomicStore,
+    AtomicAdd,
+    AtomicSwap,
+    AtomicCompareExchange,
+    ProcessId,
+    ProcessRun,
 }
 
 impl Intrinsic {
@@ -1144,7 +1152,14 @@ impl Intrinsic {
             | Intrinsic::MutexUnlock
             | Intrinsic::ChannelNew
             | Intrinsic::ChannelSend
-            | Intrinsic::ChannelRecv => &["sync"],
+            | Intrinsic::ChannelRecv
+            | Intrinsic::AtomicNew
+            | Intrinsic::AtomicLoad
+            | Intrinsic::AtomicStore
+            | Intrinsic::AtomicAdd
+            | Intrinsic::AtomicSwap
+            | Intrinsic::AtomicCompareExchange => &["sync"],
+            Intrinsic::ProcessId | Intrinsic::ProcessRun => &["process"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

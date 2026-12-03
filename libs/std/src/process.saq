@@ -1,0 +1,13 @@
+module std.process;
+
+export fn id() -> i64 effect [process] {
+    return __process_id();
+}
+
+export fn run(command: string) -> i64 effect [process] {
+    return __process_run(command);
+}
+
+export fn exit(code: i32) -> void effect [process] {
+    exit(code);
+}

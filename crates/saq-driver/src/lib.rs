@@ -55,6 +55,20 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             ),
         ),
         (
+            "std.atomic".into(),
+            SourceUnit::new(
+                "<std>/atomic.saq",
+                include_str!("../../../libs/std/src/atomic.saq"),
+            ),
+        ),
+        (
+            "std.process".into(),
+            SourceUnit::new(
+                "<std>/process.saq",
+                include_str!("../../../libs/std/src/process.saq"),
+            ),
+        ),
+        (
             "std.math".into(),
             SourceUnit::new(
                 "<std>/math.saq",
