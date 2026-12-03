@@ -3466,6 +3466,16 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                         ty: value.ty,
                     })
                 }
+                UnaryOp::BitNot => {
+                    let value = self.gen_expr(inner)?;
+                    let ty = layout::llvm_ty(self.backend.program, &value.ty, &self.subst)?;
+                    let result = self.temp();
+                    self.emit(&format!("{result} = xor {ty} {}, -1", value.repr));
+                    Ok(Value {
+                        repr: result,
+                        ty: value.ty,
+                    })
+                }
                 UnaryOp::Deref => {
                     let pointer = self.gen_expr(inner)?;
                     self.load_value(&expr.ty, &pointer.repr)

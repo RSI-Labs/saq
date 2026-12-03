@@ -181,7 +181,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 
 - lexer/parser 单元测试与 2000+ 随机输入 fuzz（无 panic，始终产生 EOF）；
 - parser 恢复测试、关键字/属性/泛型/pattern/type 语法；
-- 62 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、parallel GC/mutator stress、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
+- 63 个端到端 conformance/测试程序（结构体、enum、match、泛型、trait/default method/associated type/supertrait、dyn、explicit lifetime bounds/type-param bounds/struct field lifetime substitution/higher-ranked function/trait bounds, lifetime-parameterized trait paths, dyn trait-object lifetime args, specialization and upcasting、NLL/reborrow/disjoint place、contract、async state machine/yield/cancel/control flow/nested await、async frame/result drop、parallel GC/mutator stress、closure、自动 drop glue/leak check、type alias、const generic、slice、unsafe、FFI、stdlib、invariant、失败路径）；
 - 99 个稳定错误诊断用例（类型、effect、borrow、move、边界、泛型推断、trait/associated type 等）；
 - 20 模块链、120 函数/40 struct 大型程序、80 层嵌套表达式、多泛型实例的 stress；
 - 构建系统：增量 cache hit、接口变更失效、force rebuild、path dependency、跨模块 drop specialization/generic drop dictionary、registry semver 解析/lockfile/Ed25519 签名/vendor/HTTPS/auth/mirror + region discovery/health failover/multi-region trusted key ring/key_id 分发、shared-ABI cross-version cache/remote reuse、4 线程并发构建、server-backed remote cache、remote worker 执行循环、HTTPS/bearer auth、capability/capacity 调度、denied effect policy；
@@ -197,8 +197,8 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 220 passed, 1 ignored
-./target/debug/saq test .                    # 62 passed
+cargo test --workspace -- --test-threads=1   # 222 passed, 1 ignored
+./target/debug/saq test .                    # 63 passed
 ```
 
 ## 7. 目录

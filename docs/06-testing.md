@@ -53,8 +53,8 @@ cases cover default methods calling overridden/default methods, default methods
 in generic impls, associated types in static/default calls, `T.Item` generic
 projections including supertrait-associated types and associated-type bounds,
 and `dyn` dispatch of default/supertrait methods that do not depend on an
-unresolved associated type. There are 61 `.saq` cases plus an `@test`-function
-file; `saq test .` reports 62 passing programs. The drop-glue case compares `alloc_balance()` before/after
+unresolved associated type. There are 62 `.saq` cases plus an `@test`-function
+file; `saq test .` reports 63 passing programs. The drop-glue case compares `alloc_balance()` before/after
 string, closure, task, struct/enum/array and match-binding scopes and requires
 zero net allocations.
 
@@ -407,8 +407,8 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 220 passed, 0 failed, 1 ignored
-./target/debug/saq test .                    -> 62 passed, 0 failed
+cargo test --workspace -- --test-threads=1  -> 221 passed, 0 failed, 1 ignored
+./target/debug/saq test .                    -> 63 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
 
@@ -432,17 +432,17 @@ This verifies the full pipeline instead of stopping at IR generation.
 | common | 7 |
 | lexer | 12 + 2 fuzz |
 | ast | 2 |
-| parser | 28 + 2 fuzz |
+| parser | 29 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 7 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (100 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 7 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
 | build | 3 unit + 55 integration + 1 cross-version integration |
 | server | 12 integration |
-| fmt | 5 (format/idempotence/doc-comment/all-case/options round-trip/line wrapping) |
+| fmt | 6 (format/idempotence/doc-comment/all-case/options round-trip/line wrapping/literal safety) |
 | lsp | 10 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols, formatting + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 6 (fmt, fmt options, fmt wrapping, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 221 Rust test functions (220 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 223 Rust test functions (222 passed, 1 native-conformance runner ignored) + 63 native conformance programs + 100 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert
@@ -451,7 +451,8 @@ Formatter options cover 1-8 space indentation, tab indentation, LF/CRLF line
 endings, suppressing the final newline, and `--max-width` layout wrapping at
 commas and spaced binary operators. Wrapping is disabled with `--max-width 0`,
 is idempotent, and is exercised on a long signature/expression plus invalid
-width rejection. The LSP `textDocument/formatting` request returns a
+width rejection; a separate case confirms wrapping never splits string or
+char literals. The LSP `textDocument/formatting` request returns a
 full-document `TextEdit` workspace edit, honors `tabSize`/`insertSpaces`,
 returns an empty edit list for already formatted documents, and null for an
 unknown URI. The LSP `textDocument/documentSymbol` request returns file symbols

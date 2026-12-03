@@ -1995,6 +1995,16 @@ impl Parser {
                 self.span_since(start),
             ));
         }
+        if self.eat(&TokenKind::Tilde) {
+            let expr = self.parse_unary()?;
+            return Ok(Expr::new(
+                ExprKind::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(expr),
+                },
+                self.span_since(start),
+            ));
+        }
         if self.eat(&TokenKind::Star) {
             let expr = self.parse_unary()?;
             return Ok(Expr::new(
@@ -2946,6 +2956,25 @@ fn f(x: i64) -> i64 {
             "module m; fn first<'a>(a: &'a i64) -> &'a i64 { return a; } fn use_it(value: dyn Drawable + Send) -> void {}",
         );
         assert_eq!(module.items.len(), 2);
+    }
+
+    #[test]
+    fn parses_bitwise_not() {
+        let module = parse_ok("module m; fn f() -> i64 { return ~0i64; }");
+        let Item::Fn(function) = &module.items[0] else {
+            panic!()
+        };
+        let StmtKind::Return(Some(expr)) = &function.body.as_ref().unwrap().statements[0].kind
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            expr.kind,
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                ..
+            }
+        ));
     }
 
     #[test]

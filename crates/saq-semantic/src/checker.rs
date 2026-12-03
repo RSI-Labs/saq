@@ -1843,6 +1843,21 @@ impl<'a> FunctionChecker<'a> {
                     span,
                 )
             }
+            UnaryOp::BitNot => {
+                let value = self.check_expr(expr, None);
+                let ty = self.resolve_ty(&value.ty);
+                if !ty.is_integer() && !ty.is_error() && !matches!(ty, Ty::Infer(_)) {
+                    self.error("T051", format!("cannot apply `~` to `{ty}`"), span);
+                }
+                HirExpr::new(
+                    HirExprKind::Unary {
+                        op: UnaryOp::BitNot,
+                        expr: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
             UnaryOp::Deref => {
                 let value = self.check_expr(expr, None);
                 let ty = self.resolve_ty(&value.ty);
@@ -5012,6 +5027,8 @@ fn eval_const_hir(expr: &HirExpr, ctx: &ProgramContext) -> Option<ConstValue> {
                 (UnaryOp::Not, ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
                 (UnaryOp::Not, ConstValue::Int(value)) => Some(ConstValue::Int(!value)),
                 (UnaryOp::Not, ConstValue::UInt(value)) => Some(ConstValue::UInt(!value)),
+                (UnaryOp::BitNot, ConstValue::Int(value)) => Some(ConstValue::Int(!value)),
+                (UnaryOp::BitNot, ConstValue::UInt(value)) => Some(ConstValue::UInt(!value)),
                 _ => None,
             }
         }

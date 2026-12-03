@@ -19,8 +19,9 @@
 - Visibility `export`/`pub`; attributes.
 - Generics with type/const/lifetime params and trait bounds.
 - Effects and contracts.
-- Expressions follow the draft precedence table; struct literals are
-  suppressed in `if`/`while`/`match`/`for` header positions.
+- Expressions follow the draft precedence table; unary operators include
+  `-`, `!`, `~`, `*`, `&` and `&mut`; struct literals are suppressed in
+  `if`/`while`/`match`/`for` header positions.
 - Every AST node has a source span.
 - Item-level recovery skips to a synchronisation point; parse errors never
   panic. Fuzz tests cover random token soup and truncated valid programs.

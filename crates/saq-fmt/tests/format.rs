@@ -118,3 +118,25 @@ fn wraps_long_lines_and_is_idempotent() {
     );
     assert!(!unwrapped.contains(",\n"), "{unwrapped}");
 }
+
+#[test]
+fn wrapping_never_splits_string_or_char_literals() {
+    let source = "module test.wrap_literals;\nfn main()->i64{print(\"alpha + beta + gamma + delta + epsilon + zeta + eta + theta + iota + kappa\", 1);let comma=',';return 0;}\n";
+    let options = FormatOptions {
+        max_width: 40,
+        ..Default::default()
+    };
+    let once = saq_fmt::format_source_with_options(source, &options).unwrap();
+    assert!(
+        once.contains(
+            "\"alpha + beta + gamma + delta + epsilon + zeta + eta + theta + iota + kappa\""
+        ),
+        "{once}"
+    );
+    assert!(once.contains("','"), "{once}");
+    assert_parses(&once);
+    assert_eq!(
+        once,
+        saq_fmt::format_source_with_options(&once, &options).unwrap()
+    );
+}

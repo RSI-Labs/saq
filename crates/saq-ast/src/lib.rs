@@ -628,6 +628,7 @@ pub enum LiteralPattern {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
     Deref,
     Ref,
     RefMut,

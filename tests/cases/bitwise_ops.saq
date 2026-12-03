@@ -1,0 +1,28 @@
+module test.bitwise;
+// expect: -1
+// expect: 0
+// expect: -6
+// expect: 2
+// expect: 7
+// expect: 5
+// expect: 16
+// expect: 4
+fn main() -> i64 {
+    print(~0i64);
+    print("\n");
+    print(~(-1i64));
+    print("\n");
+    print(~5i64);
+    print("\n");
+    print(6i64 & 3i64);
+    print("\n");
+    print(6i64 | 3i64);
+    print("\n");
+    print(6i64 ^ 3i64);
+    print("\n");
+    print(1i64 << 4);
+    print("\n");
+    print(16i64 >> 2);
+    print("\n");
+    return 0;
+}

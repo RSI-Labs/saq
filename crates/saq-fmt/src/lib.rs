@@ -268,7 +268,7 @@ impl<'a> Formatter<'a> {
                     self.write("-");
                     self.space();
                 }
-                TokenKind::Star | TokenKind::Minus | TokenKind::Bang => {
+                TokenKind::Star | TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
                     self.write(self.text(token));
                 }
                 kind if is_operator(kind) => {
