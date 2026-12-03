@@ -68,8 +68,8 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- Nonlinear affine terms (variable × variable), unknown/interval coefficient
-  symbols, and quantified heap predicates.
+- General nonlinear affine invariants, unknown/interval coefficient symbols
+  beyond bounded interval multiplication, and quantified heap predicates.
 - Advanced formatter layout (line wrapping/comment reflow) and LSP workspace edits.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
   and transparency-log gossip beyond the signed per-registry key manifest.

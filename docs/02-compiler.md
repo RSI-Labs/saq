@@ -307,7 +307,8 @@ lifetimes that are not tied to a matching parameter (`B014`).
   return path against `ensures` with `result`/`old` bindings (`T125` when a
   postcondition is not proved), and reuses the loop fixed-point solver for
   loop-exit invariants. Facts include boolean values, integer equalities,
-  interval bounds, local-local relations, and linear inequalities. A small
+  interval bounds (including sound mixed-sign interval multiplication),
+  local-local relations, and linear inequalities. A small
   Fourier-Motzkin decision procedure proves implications that need several
   facts to combine (for example `a <= b` and `b + 1 <= c` imply
   `a + 1 <= c`), including equalities derived from opposite inequalities and

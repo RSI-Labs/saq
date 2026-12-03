@@ -265,7 +265,10 @@ against `old(*a)`/`old(*b)` and rejects the wrong snapshot postcondition.
 Fourier-Motzkin linear solver through a cross-module `requires a + 1 <= c`
 check guarded by `a <= b && b + 1 <= c`, plus a negative unguarded call. The
 solver unit tests include a nine-local chain
-(`proves_chain_with_seven_plus_locals`).
+(`proves_chain_with_seven_plus_locals`). Interval-product coverage
+(`static_interval_product_contract_verification`) proves bounds for
+`result = k * x` with `k in [2,4]`, `x in [0,10]`, and rejects `result <= 39`;
+it also checks a mixed-sign `k in [-4,-2]` interval.
 Static-contract coverage (`static_precondition_verification`,
 `static_postcondition_verification`, `static_loop_invariant_contract_verification`)
 verifies non-constant cross-module preconditions at call sites (guarded dynamic
@@ -404,7 +407,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 216 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 217 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 62 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -432,14 +435,14 @@ This verifies the full pipeline instead of stopping at IR generation.
 | parser | 28 + 2 fuzz |
 | semantic | 5 + 4 inference |
 | codegen | 3 |
-| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 6 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
+| driver | native conformance (61 programs + @test file, via `saq test`) + errors (99 cases) + 4 stress/codegen + lifetime HIR/interface + 30 lifetime-interface cross-module tests + 7 static-contract cross-module tests + 4 Windows MSVC ABI/runtime tests + runtime-exit test + drop-specialization HIR/interface test |
 | build | 3 unit + 55 integration + 1 cross-version integration |
 | server | 12 integration |
 | fmt | 4 (format/idempotence/doc-comment/all-case/options round-trip) |
 | lsp | 9 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 5 (fmt, fmt options, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 217 Rust test functions (216 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
+| **Total test functions** | 218 Rust test functions (217 passed, 1 native-conformance runner ignored) + 62 native conformance programs + 99 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert

@@ -537,7 +537,9 @@ fn increment(value: &mut i64) -> i64
   procedure for conjunctions of linear inequalities (transitivity, strict
   bounds, and equality derived from opposite inequalities). Nonlinear terms,
   disjunctions, quantified invariants, and arbitrary alias graphs remain
-  outside the fragment and are rejected rather than assumed.
+  outside the fragment and are rejected rather than assumed. Bounded interval
+  multiplication is evaluated conservatively for integer products, so contracts
+  over `k * x` can be checked when both operands have known ranges.
 - Struct invariants run at construction and after field assignment.
 
 ## Async and closures

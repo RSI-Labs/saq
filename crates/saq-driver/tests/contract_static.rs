@@ -261,3 +261,64 @@ fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn static_interval_product_contract_verification() {
+    let library = r#"module lib.intervals;
+export fn scaled(x: i64, k: i64) -> i64 effect pure
+    contract {
+        requires x >= 0;
+        requires x <= 10;
+        requires k >= 2;
+        requires k <= 4;
+        ensures result >= 0;
+        ensures result <= 40;
+    }
+{
+    return k * x;
+}
+"#;
+    let main = r#"module app.intervals;
+import lib.intervals;
+fn main() -> i64 { return lib.intervals.scaled(3, 2); }
+"#;
+    let result = compile(library, main);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad = library.replace("ensures result <= 40", "ensures result <= 39");
+    let result = compile(&bad, main);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T125"),
+        "out-of-range interval product was accepted: {:?}",
+        result.diagnostics
+    );
+
+    let negative = r#"module lib.intervals;
+export fn scaled(x: i64, k: i64) -> i64 effect pure
+    contract {
+        requires x >= 0;
+        requires x <= 10;
+        requires k >= -4;
+        requires k <= -2;
+        ensures result <= 0;
+        ensures result >= -40;
+    }
+{
+    return k * x;
+}
+"#;
+    let negative_main = r#"module app.intervals;
+import lib.intervals;
+fn main() -> i64 { return lib.intervals.scaled(3, -3); }
+"#;
+    let result = compile(negative, negative_main);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+    let bad_negative = negative.replace("ensures result >= -40", "ensures result >= -39");
+    let result = compile(&bad_negative, negative_main);
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "T125"),
+        "mixed-sign interval product was accepted: {:?}",
+        result.diagnostics
+    );
+}

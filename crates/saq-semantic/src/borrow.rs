@@ -1847,11 +1847,43 @@ fn loop_eval_int_bounds(expr: &HirExpr, state: &LoopValueState) -> (Option<i128>
                     loop_bound_sub(left_lower, right_upper),
                     loop_bound_sub(left_upper, right_lower),
                 ),
+                BinaryOp::Mul => loop_bound_mul(left_lower, left_upper, right_lower, right_upper),
                 _ => (None, None),
             }
         }
         _ => (None, None),
     }
+}
+
+/// Interval multiplication. Every corner is considered, so the result is
+/// sound for mixed-sign intervals; overflow makes the whole product unknown
+/// rather than silently wrapping.
+fn loop_bound_mul(
+    left_lower: Option<i128>,
+    left_upper: Option<i128>,
+    right_lower: Option<i128>,
+    right_upper: Option<i128>,
+) -> (Option<i128>, Option<i128>) {
+    let (Some(left_lower), Some(left_upper), Some(right_lower), Some(right_upper)) =
+        (left_lower, left_upper, right_lower, right_upper)
+    else {
+        return (None, None);
+    };
+    let mut lower = i128::MAX;
+    let mut upper = i128::MIN;
+    for (left, right) in [
+        (left_lower, right_lower),
+        (left_lower, right_upper),
+        (left_upper, right_lower),
+        (left_upper, right_upper),
+    ] {
+        let Some(product) = left.checked_mul(right) else {
+            return (None, None);
+        };
+        lower = lower.min(product);
+        upper = upper.max(product);
+    }
+    (Some(lower), Some(upper))
 }
 
 fn loop_bound_add(left: Option<i128>, right: Option<i128>) -> Option<i128> {
@@ -2231,14 +2263,14 @@ fn loop_assume(condition: &HirExpr, truth: bool, state: &mut LoopValueState) {
                     (&lhs.kind, &rhs.kind)
                 {
                     loop_add_relation(state, *left, relation, *right);
-                } else if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
-                    (&lhs.kind, &rhs.kind)
-                {
-                    loop_add_int_fact(state, *slot, relation, *value as i128);
-                } else if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
-                    (&lhs.kind, &rhs.kind)
-                {
-                    loop_add_int_fact(state, *slot, flip_compare(relation), *value as i128);
+                } else if let HirExprKind::Local(slot) = &lhs.kind {
+                    if let Some(value) = loop_eval_int(rhs, state) {
+                        loop_add_int_fact(state, *slot, relation, value);
+                    }
+                } else if let HirExprKind::Local(slot) = &rhs.kind {
+                    if let Some(value) = loop_eval_int(lhs, state) {
+                        loop_add_int_fact(state, *slot, flip_compare(relation), value);
+                    }
                 }
             }
             _ => {}
@@ -2331,17 +2363,21 @@ fn loop_eval_bool(expr: &HirExpr, state: &LoopValueState) -> Option<bool> {
                         loop_eval_int_bounds(rhs, state),
                     );
                 }
-                if let (HirExprKind::Local(slot), HirExprKind::Int { value, .. }) =
-                    (&lhs.kind, &rhs.kind)
-                {
-                    return loop_int_compare(state, *slot, relation, *value as i128);
+                if let HirExprKind::Local(slot) = &lhs.kind {
+                    if let Some(value) = loop_eval_int(rhs, state) {
+                        return loop_int_compare(state, *slot, relation, value);
+                    }
                 }
-                if let (HirExprKind::Int { value, .. }, HirExprKind::Local(slot)) =
-                    (&lhs.kind, &rhs.kind)
-                {
-                    return loop_int_compare(state, *slot, flip_compare(relation), *value as i128);
+                if let HirExprKind::Local(slot) = &rhs.kind {
+                    if let Some(value) = loop_eval_int(lhs, state) {
+                        return loop_int_compare(state, *slot, flip_compare(relation), value);
+                    }
                 }
-                None
+                loop_bounds_compare(
+                    relation,
+                    loop_eval_int_bounds(lhs, state),
+                    loop_eval_int_bounds(rhs, state),
+                )
             }
             _ => None,
         },
