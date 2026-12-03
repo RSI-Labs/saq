@@ -106,7 +106,8 @@ TCP client/server connect/send/recv/close/listen/accept, blocking UDP
 socket/bind/send/recv/close, nonblocking readiness helpers and TLS
 client/server sessions (Network.framework, PKCS#12 server identities, system
 trust verification, handshake timeouts) are implemented on macOS. OS-level
-network sandboxing remains future work.
+sandboxing is available through `std.sandbox.run(profile, task)`, which applies
+a Seatbelt profile in a forked child before running a Saq task.
 
 ### Registry, lockfile, signatures and vendor
 

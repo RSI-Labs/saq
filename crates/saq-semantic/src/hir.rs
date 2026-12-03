@@ -1129,6 +1129,7 @@ pub enum Intrinsic {
     FileExists,
     ThreadSpawn,
     ThreadJoin,
+    SandboxRun,
     MutexNew,
     MutexLock,
     MutexUnlock,
@@ -1201,6 +1202,7 @@ impl Intrinsic {
             | Intrinsic::AtomicCompareExchange => &["sync"],
             Intrinsic::ProcessId
             | Intrinsic::ProcessRun
+            | Intrinsic::SandboxRun
             | Intrinsic::SharedCreate
             | Intrinsic::SharedOpen
             | Intrinsic::SharedRead

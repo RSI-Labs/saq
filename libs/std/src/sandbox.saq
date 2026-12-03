@@ -1,0 +1,5 @@
+module std.sandbox;
+
+export fn run(profile: string, task: fn() -> i64) -> i64 effect [process] {
+    return __sandbox_run(profile, task);
+}

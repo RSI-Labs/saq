@@ -269,6 +269,10 @@ impl<'a> Backend<'a> {
                 "saq_std_thread_join",
                 "declare i64 @saq_std_thread_join(ptr)",
             ),
+            (
+                "saq_std_sandbox_run",
+                "declare i64 @saq_std_sandbox_run(ptr, i64, ptr)",
+            ),
             ("saq_std_mutex_new", "declare ptr @saq_std_mutex_new()"),
             (
                 "saq_std_mutex_lock",
@@ -6231,6 +6235,21 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 Ok(Value {
                     repr: result,
                     ty: Ty::Bool,
+                })
+            }
+            Intrinsic::SandboxRun => {
+                let profile = self.gen_expr(&args[0])?;
+                let task = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&profile)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_sandbox_run(ptr {ptr}, i64 {len}, ptr {})",
+                    task.repr
+                ));
+                self.drop_string_value(&profile)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
                 })
             }
             Intrinsic::ProcessId => {

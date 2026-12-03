@@ -631,6 +631,10 @@ std.net.close(client);
 std.net.close(listener);
 ```
 
+`std.sandbox.run(profile, task)` forks a child, applies a macOS Seatbelt
+profile with `sandbox_init`, then executes the zero-argument Saq task and
+returns its exit code. This gives untrusted work an OS-enforced boundary for
+file writes, network access and other seatbelt-controlled resources.
 `std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
 slots; `std.net` provides blocking TCP client connect/send/recv/close and
 server listen/accept, UDP socket/bind/send/recv/close using `getaddrinfo` and

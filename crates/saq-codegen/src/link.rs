@@ -91,7 +91,8 @@ pub fn link_executable(
         command
             .args(["-framework", "Network"])
             .args(["-framework", "Security"])
-            .args(["-framework", "CoreFoundation"]);
+            .args(["-framework", "CoreFoundation"])
+            .arg("-lsandbox");
     }
     // pthread is part of libSystem on macOS but explicit on Linux.
     if cfg!(target_os = "linux") {

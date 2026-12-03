@@ -103,6 +103,7 @@ local = { path = "../local", version = "0.1.0" }
 - 支持受限的自定义 `Drop` 接口：`trait Drop { fn drop(self: &mut Self) -> void; }` + concrete struct impl，custom drop 在字段析构前执行，locals 按声明逆序析构；generic/enum Drop impl 和错误签名分别报告 `S061`/`S060`；`Drop::drop` 的 effects 会传播到包含该类型值的函数（缺失时 `E008`）；
 - static contract verifier 支持 bounded `forall` / `exists`（N 必须为编译期常量，展开上限 64），可跨模块证明 scalar、`*ref` heap cell、数组元素、struct 字段和 nested 量化谓词；非静态边界报 T141，false 后置条件报 T125；
 - 支持 `std.fs.FileSystem` capability：`std.fs.open(root)` 创建受限 capability，`read_file/write_file/is_allowed` 强制路径在 root 下，`../` 和 root 外绝对路径被拒绝；api 必须传入 `&FileSystem`，配合 source-level effect policy；
+- 支持 `std.sandbox.run(profile, task)`：在 fork 出的子进程中应用 macOS Seatbelt profile 后执行 Saq 任务，可限制文件写入/网络等 OS 资源，exit code 回传；
 - stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）、process（`std.process.id/run/exit`）、shared memory（`std.shared.create/open/read/write/close/unlink`）和 network API：阻塞 TCP/UDP、nonblocking `set_nonblocking/wait_readable/wait_writable/try_send/try_recv/connect_timeout`，以及基于 Network.framework 的 TLS `tls_server/tls_accept/tls_connect/tls_connect_insecure/tls_send/tls_recv/tls_close`（PKCS#12 证书、系统信任链校验、握手超时）；使用 C11 atomics / POSIX shm / getaddrinfo+socket，effects 为 `[sync]`/`[process]`/`[network]`；
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
@@ -205,7 +206,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 266 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 267 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

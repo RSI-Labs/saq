@@ -77,3 +77,45 @@ fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn os_sandbox_profile_enforces_file_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let allowed_dir = root.join("allowed");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    let allowed = allowed_dir.join("ok.txt");
+    let denied = root.join("denied.txt");
+    let executable = directory.path().join("sandbox");
+    let source = format!(
+        r#"module test.sandbox;
+import std.sandbox;
+import std.io;
+fn worker() -> i64 {{
+    print(std.io.write_file("{}", "ok")); print("\n");
+    print(std.io.write_file("{}", "no")); print("\n");
+    return 7;
+}}
+fn main() -> i64 {{
+    let profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"{}\"))";
+    print(std.sandbox.run(profile, worker)); print("\n");
+    return 0;
+}}
+"#,
+        allowed.display(),
+        denied.display(),
+        allowed_dir.display()
+    );
+    let result = build_executable(
+        vec![SourceUnit::new("sandbox.saq", source)],
+        &executable,
+        &CompileOptions::default(),
+        &root,
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let output = Command::new(&executable).output().expect("run sandbox");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\nfalse\n7\n");
+    assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "ok");
+    assert!(!denied.exists(), "sandbox allowed a denied write");
+}

@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <time.h>
 #if defined(__APPLE__)
+#include <sandbox.h>
 #include <Security/SecImportExport.h>
 #include <Security/SecProtocolTypes.h>
 #include <Security/SecTrust.h>
@@ -1483,6 +1484,61 @@ long long saq_std_thread_join(void *raw) {
     free(handle);
     return result;
 }
+
+#if defined(__APPLE__)
+long long saq_std_sandbox_run(
+    const char *profile,
+    unsigned long long length,
+    void *task
+) {
+    if (task == NULL) {
+        return -1;
+    }
+    char *text = saq_path_copy(profile, length);
+    if (text == NULL) {
+        return -1;
+    }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(text);
+        return -1;
+    }
+    if (pid == 0) {
+        char *error = NULL;
+        if (sandbox_init(text, 0, &error) != 0) {
+            if (error != NULL) {
+                fputs(error, stderr);
+                sandbox_free_error(error);
+            }
+            _exit(125);
+        }
+        long long result = ((long long (*)(void))task)();
+        fflush(NULL);
+        _exit((int)(result & 0xff));
+    }
+    free(text);
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return -1;
+}
+#else
+long long saq_std_sandbox_run(
+    const char *profile,
+    unsigned long long length,
+    void *task
+) {
+    (void)profile;
+    (void)length;
+    (void)task;
+    return -1;
+}
+#endif
 
 void *saq_std_mutex_new(void) {
     pthread_mutex_t *mutex = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));

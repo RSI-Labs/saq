@@ -3240,6 +3240,7 @@ impl<'a> FunctionChecker<'a> {
             "__file_exists" => Intrinsic::FileExists,
             "__thread_spawn" => Intrinsic::ThreadSpawn,
             "__thread_join" => Intrinsic::ThreadJoin,
+            "__sandbox_run" => Intrinsic::SandboxRun,
             "__mutex_new" => Intrinsic::MutexNew,
             "__mutex_lock" => Intrinsic::MutexLock,
             "__mutex_unlock" => Intrinsic::MutexUnlock,
@@ -3630,6 +3631,26 @@ impl<'a> FunctionChecker<'a> {
                         args: vec![atomic, expected, desired],
                     },
                     Ty::Bool,
+                    span,
+                ));
+            }
+            Intrinsic::SandboxRun => {
+                let profile = args
+                    .first()
+                    .map(|arg| self.check_expr(arg, Some(&Ty::String)))
+                    .unwrap_or_else(|| {
+                        HirExpr::new(HirExprKind::Str(String::new()), Ty::String, span)
+                    });
+                let task = args
+                    .get(1)
+                    .map(|arg| self.check_expr(arg, None))
+                    .unwrap_or_else(|| HirExpr::new(HirExprKind::Unit, Ty::Error, span));
+                return Some(HirExpr::new(
+                    HirExprKind::Call {
+                        target: CallTarget::Intrinsic(Intrinsic::SandboxRun),
+                        args: vec![profile, task],
+                    },
+                    Ty::I64,
                     span,
                 ));
             }

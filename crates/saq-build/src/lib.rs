@@ -1243,7 +1243,8 @@ fn link_project(
         command
             .args(["-framework", "Network"])
             .args(["-framework", "Security"])
-            .args(["-framework", "CoreFoundation"]);
+            .args(["-framework", "CoreFoundation"])
+            .arg("-lsandbox");
     }
     if cfg!(target_os = "linux") {
         command.arg("-lpthread");
