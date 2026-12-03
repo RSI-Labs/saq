@@ -806,6 +806,50 @@ impl<'a> FunctionChecker<'a> {
                 }
                 result.unwrap_or_else(|| HirExpr::new(HirExprKind::Bool(true), Ty::Bool, span))
             }
+            ExprKind::Exists {
+                variable,
+                start,
+                end,
+                body,
+            } => {
+                let module = self.module().to_string();
+                let lower = eval_const_int(self.ctx, &module, start);
+                let upper = eval_const_int(self.ctx, &module, end);
+                let (Some(lower), Some(upper)) = (lower, upper) else {
+                    self.error(
+                        "T141",
+                        "quantifier bounds must be compile-time integers",
+                        start.span,
+                    );
+                    return HirExpr::new(HirExprKind::Bool(false), Ty::Bool, span);
+                };
+                if upper <= lower {
+                    return HirExpr::new(HirExprKind::Bool(false), Ty::Bool, span);
+                }
+                if upper - lower > 64 {
+                    self.error("T141", "quantifier range is limited to 64 elements", span);
+                    return HirExpr::new(HirExprKind::Bool(false), Ty::Bool, span);
+                }
+                let mut result = None;
+                for value in lower..upper {
+                    let substituted = substitute_quantified_expr(body, variable, value as u128);
+                    let hir = self.check_expr(&substituted, Some(&Ty::Bool));
+                    let hir = self.expect_bool(hir, substituted.span);
+                    result = Some(match result {
+                        None => hir,
+                        Some(previous) => HirExpr::new(
+                            HirExprKind::Binary {
+                                op: BinaryOp::Or,
+                                lhs: Box::new(previous),
+                                rhs: Box::new(hir),
+                            },
+                            Ty::Bool,
+                            span,
+                        ),
+                    });
+                }
+                result.unwrap_or_else(|| HirExpr::new(HirExprKind::Bool(false), Ty::Bool, span))
+            }
             ExprKind::Block(block) => {
                 let hir = self.check_block(block, expected);
                 let ty = if hir.tail.is_none() && block_always_returns(&hir) {
@@ -7589,6 +7633,17 @@ fn substitute_quantified_expr(expr: &Expr, variable: &str, value: u128) -> Expr 
             end,
             body,
         } => ExprKind::Forall {
+            variable: nested.clone(),
+            start: Box::new(substitute_quantified_expr(start, variable, value)),
+            end: Box::new(substitute_quantified_expr(end, variable, value)),
+            body: Box::new(substitute_quantified_expr(body, variable, value)),
+        },
+        ExprKind::Exists {
+            variable: nested,
+            start,
+            end,
+            body,
+        } => ExprKind::Exists {
             variable: nested.clone(),
             start: Box::new(substitute_quantified_expr(start, variable, value)),
             end: Box::new(substitute_quantified_expr(end, variable, value)),

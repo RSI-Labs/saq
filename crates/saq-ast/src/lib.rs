@@ -586,6 +586,12 @@ pub enum ExprKind {
         end: Box<Expr>,
         body: Box<Expr>,
     },
+    Exists {
+        variable: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
     Unit,
 }
 

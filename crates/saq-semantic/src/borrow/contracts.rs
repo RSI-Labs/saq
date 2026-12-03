@@ -14,6 +14,7 @@ use crate::hir::*;
 use crate::ty::Ty;
 use saq_ast::{BinaryOp, UnaryOp};
 use saq_common::{CompileOptions, ContractMode, Diagnostic};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn check_program(program: &HirProgram, options: &CompileOptions) -> Vec<Diagnostic> {
@@ -423,6 +424,35 @@ impl<'a> ContractVerifier<'a> {
     }
 }
 
+/// Heap, array-element and struct-field accesses are lifted to synthetic
+/// locals so the linear contract solver can reason about them. Element/field
+/// cells are allocated lazily and shared across requires, ensures and the
+/// function body.
+struct HeapRewrite {
+    heap: BTreeMap<LocalId, (LocalId, LocalId)>,
+    cells: RefCell<BTreeMap<(LocalId, i128), LocalId>>,
+    next_cell: Cell<LocalId>,
+}
+
+impl HeapRewrite {
+    fn cell(&self, base: LocalId, index: i128) -> LocalId {
+        if let Some(slot) = self.cells.borrow().get(&(base, index)) {
+            return *slot;
+        }
+        let slot = self.next_cell.get();
+        self.next_cell.set(slot + 1);
+        self.cells.borrow_mut().insert((base, index), slot);
+        slot
+    }
+}
+
+fn rewritten_local(expr: &HirExpr) -> Option<LocalId> {
+    match &expr.kind {
+        HirExprKind::Local(slot) => Some(*slot),
+        _ => None,
+    }
+}
+
 fn rewrite_heap_function(
     function: &HirFunction,
     next_slot: &mut LocalId,
@@ -439,26 +469,32 @@ fn rewrite_heap_function(
             pairs.push((current, old));
         }
     }
+    let rewrite = HeapRewrite {
+        heap,
+        cells: RefCell::new(BTreeMap::new()),
+        next_cell: Cell::new(*next_slot),
+    };
     let mut rewritten = function.clone();
     if let Some(body) = &function.body {
-        rewritten.body = Some(rewrite_heap_block(body, &heap));
+        rewritten.body = Some(rewrite_heap_block(body, &rewrite));
     }
     rewritten.contract.requires = function
         .contract
         .requires
         .iter()
-        .map(|expr| rewrite_heap_expr(expr, &heap, false))
+        .map(|expr| rewrite_heap_expr(expr, &rewrite, false))
         .collect();
     rewritten.contract.ensures = function
         .contract
         .ensures
         .iter()
-        .map(|expr| rewrite_heap_expr(expr, &heap, false))
+        .map(|expr| rewrite_heap_expr(expr, &rewrite, false))
         .collect();
+    *next_slot = rewrite.next_cell.get();
     (rewritten, pairs)
 }
 
-fn rewrite_heap_block(block: &HirBlock, heap: &BTreeMap<LocalId, (LocalId, LocalId)>) -> HirBlock {
+fn rewrite_heap_block(block: &HirBlock, heap: &HeapRewrite) -> HirBlock {
     HirBlock {
         statements: block
             .statements
@@ -526,11 +562,7 @@ fn rewrite_heap_block(block: &HirBlock, heap: &BTreeMap<LocalId, (LocalId, Local
     }
 }
 
-fn rewrite_heap_expr(
-    expr: &HirExpr,
-    heap: &BTreeMap<LocalId, (LocalId, LocalId)>,
-    old: bool,
-) -> HirExpr {
+fn rewrite_heap_expr(expr: &HirExpr, heap: &HeapRewrite, old: bool) -> HirExpr {
     let kind = match &expr.kind {
         HirExprKind::Int { value } => HirExprKind::Int { value: *value },
         HirExprKind::Float { value } => HirExprKind::Float { value: *value },
@@ -547,15 +579,40 @@ fn rewrite_heap_expr(
         ),
         HirExprKind::Local(slot) => HirExprKind::Local(*slot),
         HirExprKind::Const(id) => HirExprKind::Const(id.clone()),
-        HirExprKind::Field { base, index, name } => HirExprKind::Field {
-            base: Box::new(rewrite_heap_expr(base, heap, old)),
-            index: *index,
-            name: name.clone(),
-        },
-        HirExprKind::Index { base, index } => HirExprKind::Index {
-            base: Box::new(rewrite_heap_expr(base, heap, old)),
-            index: Box::new(rewrite_heap_expr(index, heap, old)),
-        },
+        HirExprKind::Field { base, index, name } => {
+            let base = rewrite_heap_expr(base, heap, old);
+            if let Some(root) = rewritten_local(&base) {
+                return HirExpr::new(
+                    HirExprKind::Local(heap.cell(root, *index as i128)),
+                    expr.ty.clone(),
+                    expr.span,
+                );
+            }
+            HirExprKind::Field {
+                base: Box::new(base),
+                index: *index,
+                name: name.clone(),
+            }
+        }
+        HirExprKind::Index { base, index } => {
+            let base = rewrite_heap_expr(base, heap, old);
+            let index = rewrite_heap_expr(index, heap, old);
+            if let (Some(root), HirExprKind::Int { value, .. }) =
+                (rewritten_local(&base), &index.kind)
+            {
+                if let Ok(index) = i128::try_from(*value) {
+                    return HirExpr::new(
+                        HirExprKind::Local(heap.cell(root, index)),
+                        expr.ty.clone(),
+                        expr.span,
+                    );
+                }
+            }
+            HirExprKind::Index {
+                base: Box::new(base),
+                index: Box::new(index),
+            }
+        }
         HirExprKind::Unary { op, expr } => HirExprKind::Unary {
             op: *op,
             expr: Box::new(rewrite_heap_expr(expr, heap, old)),
@@ -632,7 +689,7 @@ fn rewrite_heap_expr(
         },
         HirExprKind::Deref(inner) => {
             if let HirExprKind::Local(slot) = &inner.kind {
-                if let Some((current, old_slot)) = heap.get(slot) {
+                if let Some((current, old_slot)) = heap.heap.get(slot) {
                     HirExprKind::Local(if old { *old_slot } else { *current })
                 } else {
                     HirExprKind::Deref(Box::new(rewrite_heap_expr(inner, heap, old)))
@@ -683,11 +740,7 @@ fn rewrite_heap_expr(
     HirExpr::new(kind, expr.ty.clone(), expr.span)
 }
 
-fn rewrite_heap_target(
-    target: &CallTarget,
-    heap: &BTreeMap<LocalId, (LocalId, LocalId)>,
-    old: bool,
-) -> CallTarget {
+fn rewrite_heap_target(target: &CallTarget, heap: &HeapRewrite, old: bool) -> CallTarget {
     match target {
         CallTarget::Function {
             id,
@@ -721,20 +774,35 @@ fn rewrite_heap_target(
     }
 }
 
-fn rewrite_heap_place(place: &HirPlace, heap: &BTreeMap<LocalId, (LocalId, LocalId)>) -> HirPlace {
+fn rewrite_heap_place(place: &HirPlace, heap: &HeapRewrite) -> HirPlace {
     match place {
         HirPlace::Local(slot) => HirPlace::Local(*slot),
-        HirPlace::Field { base, index } => HirPlace::Field {
-            base: Box::new(rewrite_heap_place(base, heap)),
-            index: *index,
-        },
-        HirPlace::Index { base, index } => HirPlace::Index {
-            base: Box::new(rewrite_heap_place(base, heap)),
-            index: Box::new(rewrite_heap_expr(index, heap, false)),
-        },
+        HirPlace::Field { base, index } => {
+            let base = rewrite_heap_place(base, heap);
+            if let HirPlace::Local(root) = base {
+                return HirPlace::Local(heap.cell(root, *index as i128));
+            }
+            HirPlace::Field {
+                base: Box::new(base),
+                index: *index,
+            }
+        }
+        HirPlace::Index { base, index } => {
+            let base = rewrite_heap_place(base, heap);
+            let index = rewrite_heap_expr(index, heap, false);
+            if let (HirPlace::Local(root), HirExprKind::Int { value, .. }) = (&base, &index.kind) {
+                if let Ok(index) = i128::try_from(*value) {
+                    return HirPlace::Local(heap.cell(*root, index));
+                }
+            }
+            HirPlace::Index {
+                base: Box::new(base),
+                index: Box::new(index),
+            }
+        }
         HirPlace::Deref(inner) => {
             if let HirExprKind::Local(slot) = &inner.kind {
-                if let Some((current, _)) = heap.get(slot) {
+                if let Some((current, _)) = heap.heap.get(slot) {
                     return HirPlace::Local(*current);
                 }
             }

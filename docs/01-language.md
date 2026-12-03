@@ -524,7 +524,7 @@ effect_policy {
 
 ### Bounded quantified contracts
 
-Static contracts support a bounded universal quantifier:
+Static contracts support bounded universal and existential quantifiers:
 
 ```saq
 fn bounded(value: i64) -> i64
@@ -535,11 +535,13 @@ fn bounded(value: i64) -> i64
 { return value; }
 ```
 
-`forall i in a..b: P(i)` requires compile-time integer bounds, is expanded up
-to 64 elements, and can range over scalar locals and symbolic heap cells such
-as `forall i in 0..3: *value >= i`. Non-static bounds report `T141`; an
-unprovable quantified postcondition reports `T125`. Array-element and nested
-quantifiers are not covered.
+`forall i in a..b: P(i)` and `exists i in a..b: P(i)` require compile-time
+integer bounds, expand up to 64 elements, and can range over scalar locals,
+symbolic heap cells (`forall i in 0..3: *value >= i`), array elements
+(`values[i] >= i`), struct fields (`items[i].value >= i`) and nested
+quantifiers. An empty `forall` is true and an empty `exists` is false.
+Non-static bounds report `T141`; an unprovable quantified postcondition
+reports `T125`.
 
 ### Custom Drop
 

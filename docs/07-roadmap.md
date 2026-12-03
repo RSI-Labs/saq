@@ -127,9 +127,10 @@ policy, not the local resolution/download/vendor path.
 
 - Tuples, classes, inheritance, operator overloading, implicit conversions,
   implicit imports (excluded by the draft).
-- General nonlinear affine invariants, unknown/interval coefficient symbols
-  beyond bounded interval multiplication, and quantified aggregate/array
-  predicates. Bounded `forall` over scalar and symbolic heap cells is covered.
+- General nonlinear affine invariants and unknown/interval coefficient
+  symbols beyond bounded interval multiplication. Bounded `forall`/`exists`
+  over scalar locals, symbolic heap cells, array elements, struct fields and
+  nested quantifiers is covered.
 - Comment reflow (ordinary comments are skipped by the lexer) and LSP code
   actions/workspace-wide refactors beyond rename and formatting.
 - Public hosted registry deployment operations, multi-tenant key ceremonies,
@@ -138,12 +139,12 @@ policy, not the local resolution/download/vendor path.
   x86-64 Windows CI is green (run 47028609413): full Rust tests, `saq test .`
   (62/62), runtime smoke filters, and `hello.exe`. See `docs/windows-ci.md`.
 - Full SMT/theorem-prover contract verification beyond the built-in linear
-  Fourier-Motzkin fragment and symbolic heap cells (nonlinear arithmetic,
-  disjunctive or quantified invariants, arbitrary alias graphs, and quantified
-  heap predicates). The language has no quantifier syntax yet; adding one is a
-  language-extension decision. Linear inequality combination, cross-module
-  affine call-site checks, scalar heap cells, and two-reference swap contracts
-  are covered by the static verifier and cross-module tests.
+  Fourier-Motzkin fragment and symbolic cells (nonlinear arithmetic,
+  disjunctive loop invariants and arbitrary alias graphs). Bounded
+  `forall`/`exists` over scalars, heap cells, array elements, struct fields
+  and nested quantifiers is covered, together with linear inequality
+  combination, cross-module affine call-site checks and two-reference swap
+  contracts.
 - Cross-version sharing beyond the stable interface/ABI boundary (e.g. generic
   layout or async-state-machine changes).
 

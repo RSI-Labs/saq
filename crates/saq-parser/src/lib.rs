@@ -1331,7 +1331,12 @@ impl Parser {
 
     fn parse_contract_expr(&mut self) -> PResult<Expr> {
         let start = self.pos;
-        if self.ident_text() == Some("forall") {
+        let quantifier = match self.ident_text() {
+            Some("forall") => Some(false),
+            Some("exists") => Some(true),
+            _ => None,
+        };
+        if let Some(exists) = quantifier {
             self.bump();
             let (variable, _) = self.parse_ident("quantifier variable")?;
             self.expect(&TokenKind::In, "`in` after quantifier variable")?;
@@ -1363,15 +1368,22 @@ impl Parser {
             } else {
                 upper
             };
-            return Ok(Expr::new(
+            let kind = if exists {
+                ExprKind::Exists {
+                    variable,
+                    start: Box::new(lower),
+                    end: Box::new(upper),
+                    body: Box::new(body),
+                }
+            } else {
                 ExprKind::Forall {
                     variable,
                     start: Box::new(lower),
                     end: Box::new(upper),
                     body: Box::new(body),
-                },
-                self.span_since(start),
-            ));
+                }
+            };
+            return Ok(Expr::new(kind, self.span_since(start)));
         }
         self.no_struct_init += 1;
         let result = self.parse_expr();
@@ -3119,6 +3131,20 @@ fn f(x: i64) -> i64 {
         assert!(matches!(
             function.contract.ensures[0].kind,
             ExprKind::Forall { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_bounded_exists_contract() {
+        let module = parse_ok(
+            "module m; fn f(value: i64) -> i64 contract { ensures exists i in 0..3: value >= i; } { return value; }",
+        );
+        let Item::Fn(function) = &module.items[0] else {
+            panic!()
+        };
+        assert!(matches!(
+            function.contract.ensures[0].kind,
+            ExprKind::Exists { .. }
         ));
     }
 
