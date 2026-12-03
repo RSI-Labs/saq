@@ -581,7 +581,25 @@ print(std.process.run("/usr/bin/true"));
 
 `std.atomic` provides `i64` load/store/add/swap/compare-exchange with `[sync]`;
 `std.process` provides pid, shell command exit status and process exit with
-`[process]`. `std.io.read_file` returns an empty string on failure; `write_file`
+`[process]`. Shared memory and TCP client APIs are available too:
+
+```saq
+import std.shared;
+import std.net;
+
+let memory = std.shared.create("/demo", 64);
+std.shared.write(&memory, 0, 42);
+std.shared.close(memory);
+
+let socket = std.net.connect("127.0.0.1", 9000);
+std.net.send(socket, "ping");
+print(std.net.recv(socket, 16));
+std.net.close(socket);
+```
+
+`std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
+slots; `std.net` provides blocking client connect/send/recv/close using
+`getaddrinfo` and TCP sockets with `[network]`. `std.io.read_file` returns an empty string on failure; `write_file`
 and `file_exists` return `bool`. Threads use the macOS/POSIX runtime
 (`pthread_create`/`pthread_join`); channels are unbounded and block on receive;
 mutexes are recursive-free POSIX mutexes. These APIs report `[io]`, `[thread]`

@@ -1139,6 +1139,16 @@ pub enum Intrinsic {
     AtomicCompareExchange,
     ProcessId,
     ProcessRun,
+    SharedCreate,
+    SharedOpen,
+    SharedRead,
+    SharedWrite,
+    SharedClose,
+    SharedUnlink,
+    NetConnect,
+    NetSend,
+    NetRecv,
+    NetClose,
 }
 
 impl Intrinsic {
@@ -1159,7 +1169,18 @@ impl Intrinsic {
             | Intrinsic::AtomicAdd
             | Intrinsic::AtomicSwap
             | Intrinsic::AtomicCompareExchange => &["sync"],
-            Intrinsic::ProcessId | Intrinsic::ProcessRun => &["process"],
+            Intrinsic::ProcessId
+            | Intrinsic::ProcessRun
+            | Intrinsic::SharedCreate
+            | Intrinsic::SharedOpen
+            | Intrinsic::SharedRead
+            | Intrinsic::SharedWrite
+            | Intrinsic::SharedClose
+            | Intrinsic::SharedUnlink => &["process"],
+            Intrinsic::NetConnect
+            | Intrinsic::NetSend
+            | Intrinsic::NetRecv
+            | Intrinsic::NetClose => &["network"],
             Intrinsic::Alloc => &["alloc"],
             Intrinsic::Free => &["alloc"],
             Intrinsic::Panic => &["process"],

@@ -101,7 +101,7 @@ local = { path = "../local", version = "0.1.0" }
 - 只改动 main 时，未变模块 object 直接复用；
 - 支持 source-level `effect_policy { allow [...] ; deny [...] ; }`，按 module 静态检查 effects（allow 违例 `E007`、deny 违例 `E006`、未知 effect `S033`），并与 manifest 的 `allowed_effects`/`denied_effects` 独立叠加；
 - 支持受限的自定义 `Drop` 接口：`trait Drop { fn drop(self: &mut Self) -> void; }` + concrete struct impl，custom drop 在字段析构前执行，locals 按声明逆序析构；generic/enum Drop impl 和错误签名分别报告 `S061`/`S060`；
-- stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）和 process（`std.process.id/run/exit`）API，使用 C11 atomics / `system()`，effects 为 `[sync]`/`[process]`；
+- stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）、process（`std.process.id/run/exit`）、shared memory（`std.shared.create/open/read/write/close/unlink`）和 network（`std.net.connect/send/recv/close`）API，使用 C11 atomics / POSIX shm / getaddrinfo+socket，effects 为 `[sync]`/`[process]`/`[network]`；
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
 - 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；struct 需显式 `@abi(frozen)` 才能在 binary boundary 暴露 layout，默认 `resilient` 会以 B131 拒绝；
@@ -202,7 +202,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 241 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 244 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

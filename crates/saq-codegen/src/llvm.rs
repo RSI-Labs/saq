@@ -238,6 +238,43 @@ impl<'a> Backend<'a> {
                 "saq_std_process_run",
                 "declare i64 @saq_std_process_run(ptr, i64)",
             ),
+            (
+                "saq_std_shm_create",
+                "declare ptr @saq_std_shm_create(ptr, i64, i64)",
+            ),
+            (
+                "saq_std_shm_open",
+                "declare ptr @saq_std_shm_open(ptr, i64, i64)",
+            ),
+            (
+                "saq_std_shm_read",
+                "declare i64 @saq_std_shm_read(ptr, i64)",
+            ),
+            (
+                "saq_std_shm_write",
+                "declare void @saq_std_shm_write(ptr, i64, i64)",
+            ),
+            (
+                "saq_std_shm_close",
+                "declare void @saq_std_shm_close(ptr, i64)",
+            ),
+            (
+                "saq_std_shm_unlink",
+                "declare void @saq_std_shm_unlink(ptr, i64)",
+            ),
+            (
+                "saq_std_net_connect",
+                "declare i64 @saq_std_net_connect(ptr, i64, i64)",
+            ),
+            (
+                "saq_std_net_send",
+                "declare i64 @saq_std_net_send(i64, ptr, i64)",
+            ),
+            (
+                "saq_std_net_recv",
+                "declare ptr @saq_std_net_recv(i64, i64, ptr)",
+            ),
+            ("saq_std_net_close", "declare void @saq_std_net_close(i64)"),
             ("saq_print_u64", "declare void @saq_print_u64(i64)"),
             ("saq_print_f64", "declare void @saq_print_f64(double)"),
             ("saq_print_bool", "declare void @saq_print_bool(i64)"),
@@ -5942,6 +5979,132 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     repr: result,
                     ty: Ty::I64,
                 })
+            }
+            Intrinsic::SharedCreate | Intrinsic::SharedOpen => {
+                let name = self.gen_expr(&args[0])?;
+                let size = self.gen_expr(&args[1])?;
+                let size = self.coerce_to_i64(&size)?;
+                let (ptr, len) = self.string_parts(&name)?;
+                let symbol = if intrinsic == Intrinsic::SharedCreate {
+                    "saq_std_shm_create"
+                } else {
+                    "saq_std_shm_open"
+                };
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call ptr @{symbol}(ptr {ptr}, i64 {len}, i64 {size})"
+                ));
+                self.drop_string_value(&name)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::SharedRead => {
+                let handle = self.gen_expr(&args[0])?;
+                let index = self.gen_expr(&args[1])?;
+                let index = self.coerce_to_i64(&index)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_shm_read(ptr {}, i64 {index})",
+                    handle.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::SharedWrite => {
+                let handle = self.gen_expr(&args[0])?;
+                let index = self.gen_expr(&args[1])?;
+                let value = self.gen_expr(&args[2])?;
+                let index = self.coerce_to_i64(&index)?;
+                let value = self.coerce_to_i64(&value)?;
+                self.emit(&format!(
+                    "call void @saq_std_shm_write(ptr {}, i64 {index}, i64 {value})",
+                    handle.repr
+                ));
+                Ok(Value::void())
+            }
+            Intrinsic::SharedClose => {
+                let handle = self.gen_expr(&args[0])?;
+                let size = self.gen_expr(&args[1])?;
+                let size = self.coerce_to_i64(&size)?;
+                self.emit(&format!(
+                    "call void @saq_std_shm_close(ptr {}, i64 {size})",
+                    handle.repr
+                ));
+                Ok(Value::void())
+            }
+            Intrinsic::SharedUnlink => {
+                let name = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&name)?;
+                self.emit(&format!(
+                    "call void @saq_std_shm_unlink(ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&name)?;
+                Ok(Value::void())
+            }
+            Intrinsic::NetConnect => {
+                let host = self.gen_expr(&args[0])?;
+                let port = self.gen_expr(&args[1])?;
+                let port = self.coerce_to_i64(&port)?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_connect(ptr {ptr}, i64 {len}, i64 {port})"
+                ));
+                self.drop_string_value(&host)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::NetSend => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let data = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&data)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_std_net_send(i64 {socket}, ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&data)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::NetRecv => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                let max = self.gen_expr(&args[1])?;
+                let max = self.coerce_to_i64(&max)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_net_recv(i64 {socket}, i64 {max}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::NetClose => {
+                let socket = self.gen_expr(&args[0])?;
+                let socket = self.coerce_to_i64(&socket)?;
+                self.emit(&format!("call void @saq_std_net_close(i64 {socket})"));
+                Ok(Value::void())
             }
             Intrinsic::Panic => {
                 let value = self.gen_expr(&args[0])?;

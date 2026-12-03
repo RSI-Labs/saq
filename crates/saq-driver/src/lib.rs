@@ -69,6 +69,20 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             ),
         ),
         (
+            "std.shared".into(),
+            SourceUnit::new(
+                "<std>/shared.saq",
+                include_str!("../../../libs/std/src/shared.saq"),
+            ),
+        ),
+        (
+            "std.net".into(),
+            SourceUnit::new(
+                "<std>/net.saq",
+                include_str!("../../../libs/std/src/net.saq"),
+            ),
+        ),
+        (
             "std.math".into(),
             SourceUnit::new(
                 "<std>/math.saq",

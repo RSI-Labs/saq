@@ -1,0 +1,123 @@
+#![cfg(target_os = "macos")]
+
+use saq_common::CompileOptions;
+use saq_driver::{build_executable, SourceUnit};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+
+fn build(directory: &std::path::Path, name: &str, source: &str) -> std::path::PathBuf {
+    let executable = directory.join(name);
+    let result = build_executable(
+        vec![SourceUnit::new(format!("{name}.saq"), source)],
+        &executable,
+        &CompileOptions::default(),
+        directory,
+    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    executable
+}
+
+#[test]
+fn shared_memory_is_visible_across_processes() {
+    let directory = tempfile::tempdir().unwrap();
+    let name = format!("saq-shared-{}", std::process::id());
+    let writer = build(
+        directory.path(),
+        "writer",
+        &format!(
+            r#"module test.shm_writer;
+import std.shared;
+fn main() -> i64 {{
+    let memory = std.shared.create("{name}", 64);
+    std.shared.write(&memory, 0, 42);
+    std.shared.close(memory);
+    return 0;
+}}
+"#
+        ),
+    );
+    let reader = build(
+        directory.path(),
+        "reader",
+        &format!(
+            r#"module test.shm_reader;
+import std.shared;
+fn main() -> i64 {{
+    let memory = std.shared.open("{name}", 64);
+    print(std.shared.read(&memory, 0));
+    print("\n");
+    std.shared.close(memory);
+    std.shared.unlink("{name}");
+    return 0;
+}}
+"#
+        ),
+    );
+    let status = Command::new(&writer).status().expect("run writer");
+    assert!(status.success(), "{status:?}");
+    let output = Command::new(&reader).output().expect("run reader");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "42\n");
+}
+
+#[test]
+fn network_client_connects_sends_and_receives() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"ping");
+        stream.write_all(b"pong").unwrap();
+    });
+    let client = build(
+        directory.path(),
+        "client",
+        &format!(
+            r#"module test.net_client;
+import std.net;
+fn main() -> i64 {{
+    let socket = std.net.connect("127.0.0.1", {port});
+    print(socket >= 0); print("\n");
+    print(std.net.send(socket, "ping")); print("\n");
+    print(std.net.recv(socket, 16)); print("\n");
+    std.net.close(socket);
+    return 0;
+}}
+"#
+        ),
+    );
+    let output = Command::new(&client).output().expect("run client");
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n4\npong\n");
+}
+
+#[test]
+fn network_connect_failure_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let client = build(
+        directory.path(),
+        "failed_client",
+        &format!(
+            r#"module test.net_fail;
+import std.net;
+fn main() -> i64 {{
+    let socket = std.net.connect("127.0.0.1", {port});
+    print(socket < 0);
+    print("\n");
+    return 0;
+}}
+"#
+        ),
+    );
+    let output = Command::new(&client).output().expect("run failed client");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n");
+}

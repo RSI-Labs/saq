@@ -17,6 +17,11 @@
 #include <sched.h>
 #include <pthread.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <fcntl.h>
 #include <time.h>
 #endif
 
@@ -136,6 +141,16 @@ long long saq_std_atomic_swap(void *atomic, long long value) { (void)atomic; (vo
 int saq_std_atomic_cas(void *atomic, long long expected, long long desired) { (void)atomic; (void)expected; (void)desired; return 0; }
 long long saq_std_process_id(void) { return 0; }
 long long saq_std_process_run(const char *command, unsigned long long length) { (void)command; (void)length; return -1; }
+void *saq_std_shm_create(const char *name, unsigned long long length, long long size) { (void)name; (void)length; (void)size; return NULL; }
+void *saq_std_shm_open(const char *name, unsigned long long length, long long size) { (void)name; (void)length; (void)size; return NULL; }
+long long saq_std_shm_read(void *base, long long index) { (void)base; (void)index; return 0; }
+void saq_std_shm_write(void *base, long long index, long long value) { (void)base; (void)index; (void)value; }
+void saq_std_shm_close(void *base, long long size) { (void)base; (void)size; }
+void saq_std_shm_unlink(const char *name, unsigned long long length) { (void)name; (void)length; }
+long long saq_std_net_connect(const char *host, unsigned long long length, long long port) { (void)host; (void)length; (void)port; return -1; }
+long long saq_std_net_send(long long socket, const char *data, unsigned long long length) { (void)socket; (void)data; (void)length; return -1; }
+char *saq_std_net_recv(long long socket, long long max, unsigned long long *out_len) { (void)socket; (void)max; (void)out_len; return NULL; }
+void saq_std_net_close(long long socket) { (void)socket; }
 
 #else
 static void saq_mutex_lock(saq_mutex_t *mutex) {
@@ -1519,6 +1534,160 @@ long long saq_std_process_run(const char *command, unsigned long long length) {
         return (long long)WEXITSTATUS(status);
     }
     return (long long)status;
+}
+
+static char *saq_shm_name(const char *name, unsigned long long length) {
+    if (length > 0 && name[0] == '/') {
+        return saq_path_copy(name, length);
+    }
+    char *prefixed = (char *)malloc((size_t)length + 6);
+    if (prefixed == NULL) {
+        return NULL;
+    }
+    memcpy(prefixed, "/saq_", 5);
+    if (length > 0) {
+        memcpy(prefixed + 5, name, (size_t)length);
+    }
+    prefixed[length + 5] = '\0';
+    return prefixed;
+}
+
+void *saq_std_shm_create(const char *name, unsigned long long length, long long size) {
+    char *path = saq_shm_name(name, length);
+    if (path == NULL) {
+        return NULL;
+    }
+    int fd = shm_open(path, O_CREAT | O_RDWR, 0600);
+    free(path);
+    if (fd < 0) {
+        return NULL;
+    }
+    if (ftruncate(fd, (off_t)size) != 0) {
+        close(fd);
+        return NULL;
+    }
+    void *base = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) {
+        return NULL;
+    }
+    memset(base, 0, (size_t)size);
+    return base;
+}
+
+void *saq_std_shm_open(const char *name, unsigned long long length, long long size) {
+    char *path = saq_shm_name(name, length);
+    if (path == NULL) {
+        return NULL;
+    }
+    int fd = shm_open(path, O_RDWR, 0600);
+    free(path);
+    if (fd < 0) {
+        return NULL;
+    }
+    void *base = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) {
+        return NULL;
+    }
+    return base;
+}
+
+long long saq_std_shm_read(void *base, long long index) {
+    if (base == NULL || index < 0) {
+        return 0;
+    }
+    return ((long long *)base)[index];
+}
+
+void saq_std_shm_write(void *base, long long index, long long value) {
+    if (base == NULL || index < 0) {
+        return;
+    }
+    ((long long *)base)[index] = value;
+}
+
+void saq_std_shm_close(void *base, long long size) {
+    if (base != NULL && size >= 0) {
+        munmap(base, (size_t)size);
+    }
+}
+
+void saq_std_shm_unlink(const char *name, unsigned long long length) {
+    char *path = saq_shm_name(name, length);
+    if (path != NULL) {
+        shm_unlink(path);
+        free(path);
+    }
+}
+
+long long saq_std_net_connect(const char *host, unsigned long long length, long long port) {
+    char *host_name = saq_path_copy(host, length);
+    if (host_name == NULL) {
+        return -1;
+    }
+    char service[16];
+    snprintf(service, sizeof(service), "%lld", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host_name, service, &hints, &addresses) != 0) {
+        free(host_name);
+        return -1;
+    }
+    free(host_name);
+    long long result = -1;
+    for (struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
+        int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
+            result = fd;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(addresses);
+    return result;
+}
+
+long long saq_std_net_send(long long socket, const char *data, unsigned long long length) {
+    if (socket < 0) {
+        return -1;
+    }
+    unsigned long long sent = 0;
+    while (sent < length) {
+        ssize_t result = send((int)socket, data + sent, (size_t)(length - sent), 0);
+        if (result <= 0) {
+            return -1;
+        }
+        sent += (unsigned long long)result;
+    }
+    return (long long)sent;
+}
+
+char *saq_std_net_recv(long long socket, long long max, unsigned long long *out_len) {
+    *out_len = 0;
+    if (socket < 0 || max <= 0) {
+        return NULL;
+    }
+    char *buffer = (char *)saq_alloc((unsigned long long)max);
+    ssize_t received = recv((int)socket, buffer, (size_t)max, 0);
+    if (received < 0) {
+        saq_free(buffer);
+        return NULL;
+    }
+    *out_len = (unsigned long long)received;
+    return buffer;
+}
+
+void saq_std_net_close(long long socket) {
+    if (socket >= 0) {
+        close((int)socket);
+    }
 }
 #endif
 

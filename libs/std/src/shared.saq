@@ -1,0 +1,30 @@
+module std.shared;
+
+export struct SharedMemory {
+    raw: *u8;
+    size: i64;
+}
+
+export fn create(name: string, size: i64) -> SharedMemory effect [process] {
+    return SharedMemory { raw: __shared_create(name, size), size: size };
+}
+
+export fn open(name: string, size: i64) -> SharedMemory effect [process] {
+    return SharedMemory { raw: __shared_open(name, size), size: size };
+}
+
+export fn read(shared: &SharedMemory, index: i64) -> i64 effect [process] {
+    return __shared_read(shared.raw, index);
+}
+
+export fn write(shared: &SharedMemory, index: i64, value: i64) -> void effect [process] {
+    __shared_write(shared.raw, index, value);
+}
+
+export fn close(shared: SharedMemory) -> void effect [process] {
+    __shared_close(shared.raw, shared.size);
+}
+
+export fn unlink(name: string) -> void effect [process] {
+    __shared_unlink(name);
+}

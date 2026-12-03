@@ -1,0 +1,17 @@
+module std.net;
+
+export fn connect(host: string, port: i64) -> i64 effect [network] {
+    return __net_connect(host, port);
+}
+
+export fn send(socket: i64, data: string) -> i64 effect [network] {
+    return __net_send(socket, data);
+}
+
+export fn recv(socket: i64, max: i64) -> string effect [network] {
+    return __net_recv(socket, max);
+}
+
+export fn close(socket: i64) -> void effect [network] {
+    __net_close(socket);
+}
