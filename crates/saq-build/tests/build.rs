@@ -266,6 +266,53 @@ fn server_backed_cache_hit_after_local_cache_is_cleared() {
 }
 
 #[test]
+fn client_reports_removed_module_dependencies() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = saq_server::ServerConfig::default();
+    config.bind = "127.0.0.1:0".into();
+    config.root = root.path().join("server").to_string_lossy().to_string();
+    let server = saq_server::Server::bind(config).unwrap();
+    let addr = server.addr;
+    let handle = server.serve().unwrap();
+
+    let project_dir = make_project();
+    let project_root = project_dir.path();
+    let mut options = local_options(project_root);
+    options.server = Some(format!("http://{addr}"));
+    let mut project = Project::load(project_root).unwrap();
+    let first = project.build(Some(project_root.join("demo")), &options);
+    assert!(!first.has_errors(), "{:?}", first.diagnostics);
+
+    let client = ServerClient::new(format!("http://{addr}"));
+    let references = client.references().unwrap();
+    let clients = references["clients"].as_object().unwrap();
+    let (client_id, info) = clients.iter().next().expect("registered client");
+    let dependencies = info["dependencies"].as_object().unwrap();
+    assert!(dependencies.contains_key("app.main"), "{dependencies:?}");
+    assert!(dependencies.contains_key("app.math"), "{dependencies:?}");
+
+    fs::remove_file(project_root.join("src/math.saq")).unwrap();
+    write(
+        &project_root.join("src/main.saq"),
+        "module app.main;\nexport fn main() -> i64 { print(42); print(\"\\n\"); return 0; }\n",
+    );
+    let mut project = Project::load(project_root).unwrap();
+    let second = project.build(Some(project_root.join("demo")), &options);
+    assert!(!second.has_errors(), "{:?}", second.diagnostics);
+
+    let references = client.references().unwrap();
+    let dependencies = references["clients"][client_id.as_str()]["dependencies"]
+        .as_object()
+        .unwrap();
+    assert!(dependencies.contains_key("app.main"), "{dependencies:?}");
+    assert!(
+        !dependencies.contains_key("app.math"),
+        "stale dependency survived: {dependencies:?}"
+    );
+    handle.stop();
+}
+
+#[test]
 fn many_module_chain_builds_and_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

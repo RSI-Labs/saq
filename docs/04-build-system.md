@@ -222,6 +222,11 @@ project and verify a single shared action cache.
 - `GET /v1/artifacts/<key>/data` to populate the local object on a remote hit;
 - `PUT /v1/artifacts/<key>` with `X-Saq-Deps` after compiling;
 - `POST /v1/clients/<id>/dependencies` for the reference graph;
+- `DELETE /v1/clients/<id>/dependencies/<name>` for modules removed since the
+  previous successful build (the current module set is persisted in
+  `.saq/client-deps`);
+- registers the client as `remote` when `--remote` is active, otherwise
+  `native`;
 - heartbeat at the end.
 
 Test evidence: after clearing the local cache, rebuilding the same project

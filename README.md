@@ -197,7 +197,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 224 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 225 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

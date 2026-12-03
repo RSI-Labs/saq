@@ -580,11 +580,12 @@ impl Project {
         );
         let mut action_keys: BTreeMap<String, String> = BTreeMap::new();
         if let Some(server) = &server_client {
+            let mode = if options.remote { "remote" } else { "native" };
             if let Ok(response) = server.register_client(
                 &client_id,
                 &self.root.to_string_lossy(),
                 &self.root.to_string_lossy(),
-                "native",
+                mode,
             ) {
                 let _ = response;
             }
@@ -822,6 +823,12 @@ impl Project {
         }
 
         if let Some(server) = &server_client {
+            let current = self.order.iter().cloned().collect::<BTreeSet<_>>();
+            let previous = read_client_dependencies(&self.root);
+            for stale in previous.difference(&current) {
+                let _ = server.remove_dependency(&client_id, stale);
+            }
+            write_client_dependencies(&self.root, &current);
             let _ = server.heartbeat(&client_id);
         }
 
@@ -1156,4 +1163,33 @@ mod unit_tests {
         let b = module_action_key("m", "a", "i", &[], &options);
         assert_ne!(a, b);
     }
+}
+
+fn client_dependency_path(root: &Path) -> PathBuf {
+    root.join(".saq").join("client-deps")
+}
+
+fn read_client_dependencies(root: &Path) -> BTreeSet<String> {
+    fs::read_to_string(client_dependency_path(root))
+        .ok()
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_client_dependencies(root: &Path, dependencies: &BTreeSet<String>) {
+    let path = client_dependency_path(root);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut text = dependencies.iter().cloned().collect::<Vec<_>>().join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let _ = fs::write(path, text);
 }

@@ -145,6 +145,24 @@ impl ServerClient {
         }
     }
 
+    pub fn remove_dependency(&self, client: &str, name: &str) -> Result<(), String> {
+        let name = percent_encode(name);
+        let response = self.request(
+            "DELETE",
+            &format!("/v1/clients/{client}/dependencies/{name}"),
+            None,
+        )?;
+        if response.contains("\"error\"") {
+            Err(response)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn references(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/v1/references")
+    }
+
     pub fn add_dependency(&self, client: &str, name: &str, checksum: &str) -> Result<(), String> {
         let body = serde_json::json!({
             "name": name,
@@ -294,6 +312,18 @@ impl ServerClient {
     pub fn get(&self, key: &str) -> Result<Vec<u8>, String> {
         self.request_bytes("GET", &format!("/v1/artifacts/{key}/data"), &[], &[])
     }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn parse_endpoint(base: &str) -> Result<Endpoint, String> {

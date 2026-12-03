@@ -39,6 +39,10 @@ saq server --config ~/.saq/server.toml
 
 Clients have `mode` (`native`, `local_docker`, `remote`), repo path, host and
 capabilities. Expired leases release references and pins owned by that client.
+The build client reconciles its module references after each successful build:
+dependencies that disappeared are removed with
+`DELETE /v1/clients/<id>/dependencies/<name>`, allowing GC to trash the
+artifact immediately instead of waiting for lease expiry.
 
 ### Artifacts and references
 
