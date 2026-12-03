@@ -939,6 +939,10 @@ impl Parser {
             contract,
             body,
             attrs,
+            value_constraints: where_clause
+                .as_ref()
+                .map(|clause| clause.value_constraints.clone())
+                .unwrap_or_default(),
             span: self.span_since(start),
         })
     }
@@ -2064,6 +2068,7 @@ impl Parser {
                         callee: Box::new(expr),
                         args,
                         type_args: Vec::new(),
+                        const_args: Vec::new(),
                     },
                     span,
                 );
@@ -2206,6 +2211,7 @@ impl Parser {
                     ExprKind::Name {
                         path: Path::single(name, token.span),
                         type_args: Vec::new(),
+                        const_args: Vec::new(),
                     },
                     token.span,
                 ))
@@ -2533,7 +2539,7 @@ impl Parser {
     fn parse_name_or_struct_literal(&mut self) -> PResult<Expr> {
         let start = self.pos;
         let path = self.parse_path()?;
-        let type_args = self.try_parse_call_type_args()?;
+        let (type_args, const_args) = self.try_parse_call_type_args()?;
         if self.at(&TokenKind::LBrace) && self.no_struct_init == 0 {
             self.bump();
             let mut fields = Vec::new();
@@ -2556,58 +2562,72 @@ impl Parser {
                 ExprKind::StructLit {
                     path,
                     type_args,
+                    const_args,
                     fields,
                 },
                 self.span_since(start),
             ));
         }
         Ok(Expr::new(
-            ExprKind::Name { path, type_args },
+            ExprKind::Name {
+                path,
+                type_args,
+                const_args,
+            },
             self.span_since(start),
         ))
     }
 
-    fn try_parse_call_type_args(&mut self) -> PResult<Vec<Type>> {
+    fn try_parse_call_type_args(&mut self) -> PResult<(Vec<Type>, Vec<u64>)> {
         if !self.at(&TokenKind::Lt) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         // A generic call must be written without spaces: `identity<i64>(x)`.
         // This keeps `a < b` unambiguous in expression position.
         let lt = self.peek().span;
         let next = self.peek_at(1).span;
         if lt.end != next.start {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let save = self.pos;
         self.bump();
         let mut args = Vec::new();
+        let mut const_args = Vec::new();
         let parsed = (|| -> PResult<()> {
             while !self.at_gt() && !self.at(&TokenKind::Eof) {
-                if let TokenKind::Lifetime(_) = self.peek().kind {
-                    self.bump();
-                } else {
-                    args.push(self.parse_type()?);
+                match &self.peek().kind {
+                    TokenKind::Lifetime(_) => {
+                        self.bump();
+                    }
+                    TokenKind::Int { value, .. } => {
+                        if *value > u64::MAX as u128 {
+                            return self.error("P023", "const generic argument is too large");
+                        }
+                        const_args.push(*value as u64);
+                        self.bump();
+                    }
+                    _ => args.push(self.parse_type()?),
                 }
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
             }
-            self.expect_gt("`>` after type arguments")?;
+            self.expect_gt("`>` after generic arguments")?;
             Ok(())
         })();
         if parsed.is_err() {
             self.pos = save;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if self.at(&TokenKind::LParen)
             || self.at(&TokenKind::LBrace)
             || self.at(&TokenKind::ColonColon)
             || self.at(&TokenKind::Dot)
         {
-            Ok(args)
+            Ok((args, const_args))
         } else {
             self.pos = save;
-            Ok(Vec::new())
+            Ok((Vec::new(), Vec::new()))
         }
     }
 
@@ -2956,6 +2976,26 @@ fn f(x: i64) -> i64 {
             "module m; fn first<'a>(a: &'a i64) -> &'a i64 { return a; } fn use_it(value: dyn Drawable + Send) -> void {}",
         );
         assert_eq!(module.items.len(), 2);
+    }
+
+    #[test]
+    fn parses_explicit_const_generic_call() {
+        let module =
+            parse_ok("module m; fn f(values: [i64; 4]) -> i64 { return first<4>(values); }");
+        let Item::Fn(function) = &module.items[0] else {
+            panic!()
+        };
+        let StmtKind::Return(Some(expr)) = &function.body.as_ref().unwrap().statements[0].kind
+        else {
+            panic!()
+        };
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            panic!()
+        };
+        let ExprKind::Name { const_args, .. } = &callee.kind else {
+            panic!()
+        };
+        assert_eq!(const_args, &[4]);
     }
 
     #[test]

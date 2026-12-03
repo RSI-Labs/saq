@@ -276,6 +276,9 @@ pub struct FnDecl {
     pub contract: Contract,
     pub body: Option<Block>,
     pub attrs: Vec<Attribute>,
+    /// Statically evaluated `where` constraints, e.g. `where N > 0`.
+    #[serde(default)]
+    pub value_constraints: Vec<Expr>,
     pub span: Span,
 }
 
@@ -494,10 +497,14 @@ pub enum ExprKind {
     Name {
         path: Path,
         type_args: Vec<Type>,
+        #[serde(default)]
+        const_args: Vec<u64>,
     },
     StructLit {
         path: Path,
         type_args: Vec<Type>,
+        #[serde(default)]
+        const_args: Vec<u64>,
         fields: Vec<FieldInit>,
     },
     Array(Vec<Expr>),
@@ -523,6 +530,8 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<Expr>,
         type_args: Vec<Type>,
+        #[serde(default)]
+        const_args: Vec<u64>,
     },
     Field {
         base: Box<Expr>,

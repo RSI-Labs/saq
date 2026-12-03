@@ -17,7 +17,11 @@
 - Hand-written recursive descent; no parser generator dependency.
 - Declarations: module/import/const/struct/enum/trait/impl/fn/type alias/extern.
 - Visibility `export`/`pub`; attributes.
-- Generics with type/const/lifetime params and trait bounds.
+- Generics with type/const/lifetime params and trait bounds; call-site
+  `<...>` arguments accept both types and integer const values, e.g.
+  `first<4>(values)`.
+- `where` value constraints (`where N > 0`) are retained on the declaration
+  and evaluated at each call site after const substitution.
 - Effects and contracts.
 - Expressions follow the draft precedence table; unary operators include
   `-`, `!`, `~`, `*`, `&` and `&mut`; struct literals are suppressed in

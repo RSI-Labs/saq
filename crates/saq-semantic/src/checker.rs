@@ -705,12 +705,23 @@ impl<'a> FunctionChecker<'a> {
             ExprKind::Str(value) => HirExpr::new(HirExprKind::Str(value.clone()), Ty::String, span),
             ExprKind::Char(value) => HirExpr::new(HirExprKind::Char(*value), Ty::Char, span),
             ExprKind::Unit => HirExpr::new(HirExprKind::Unit, Ty::Void, span),
-            ExprKind::Name { path, type_args } => self.check_name(path, type_args, expected, span),
+            ExprKind::Name {
+                path,
+                type_args,
+                const_args,
+            } => {
+                let _ = const_args;
+                self.check_name(path, type_args, expected, span)
+            }
             ExprKind::StructLit {
                 path,
                 type_args,
+                const_args,
                 fields,
-            } => self.check_struct_lit(path, type_args, fields, expected, span),
+            } => {
+                let _ = const_args;
+                self.check_struct_lit(path, type_args, fields, expected, span)
+            }
             ExprKind::Array(values) => self.check_array(values, None, expected, span),
             ExprKind::RepeatArray { value, count } => {
                 self.check_repeat_array(value, count, expected, span)
@@ -722,7 +733,8 @@ impl<'a> FunctionChecker<'a> {
                 callee,
                 args,
                 type_args,
-            } => self.check_call(callee, args, type_args, expected, span),
+                const_args,
+            } => self.check_call(callee, args, type_args, const_args, expected, span),
             ExprKind::Field { base, name } => {
                 let base = self.check_expr(base, None);
                 self.check_field(base, name, span)
@@ -2753,6 +2765,7 @@ impl<'a> FunctionChecker<'a> {
                 span: None,
             },
             attrs: Vec::new(),
+            value_constraints: Vec::new(),
             span,
             path: self
                 .ctx
@@ -2843,14 +2856,25 @@ impl<'a> FunctionChecker<'a> {
         callee: &Expr,
         args: &[Expr],
         call_type_args: &[Type],
+        call_const_args: &[u64],
         expected: Option<&Ty>,
         span: Span,
     ) -> HirExpr {
-        if let ExprKind::Name { path, type_args } = &callee.kind {
+        if let ExprKind::Name {
+            path,
+            type_args,
+            const_args,
+        } = &callee.kind
+        {
             let merged_type_args: Vec<Type> = if !call_type_args.is_empty() {
                 call_type_args.to_vec()
             } else {
                 type_args.clone()
+            };
+            let merged_const_args: Vec<u64> = if !call_const_args.is_empty() {
+                call_const_args.to_vec()
+            } else {
+                const_args.clone()
             };
             if path.segments.len() == 1 {
                 let name = path.last();
@@ -3000,6 +3024,7 @@ impl<'a> FunctionChecker<'a> {
                     &BTreeMap::new(),
                     &BTreeMap::new(),
                     &merged_type_args,
+                    &merged_const_args,
                     args,
                     expected,
                     span,
@@ -3662,6 +3687,7 @@ impl<'a> FunctionChecker<'a> {
                     &pre.types,
                     &BTreeMap::new(),
                     &[],
+                    &[],
                     all_args,
                     expected,
                     span,
@@ -4090,6 +4116,7 @@ impl<'a> FunctionChecker<'a> {
             &pre_subst.types,
             &BTreeMap::new(),
             &[],
+            &[],
             all_args,
             expected,
             span,
@@ -4147,6 +4174,7 @@ impl<'a> FunctionChecker<'a> {
             &subst.types,
             &BTreeMap::new(),
             &[],
+            &[],
             args,
             expected,
             span,
@@ -4159,12 +4187,20 @@ impl<'a> FunctionChecker<'a> {
         pre_subst: &BTreeMap<String, Ty>,
         pre_consts: &BTreeMap<String, u64>,
         explicit_type_args: &[Type],
+        explicit_const_args: &[u64],
         args: &[Expr],
         expected: Option<&Ty>,
         span: Span,
     ) -> HirExpr {
-        let Some((function, subst, type_generics, const_generics, param_types)) =
-            self.prepare_call(id, pre_subst, pre_consts, explicit_type_args, span)
+        let Some((function, subst, type_generics, const_generics, param_types)) = self
+            .prepare_call(
+                id,
+                pre_subst,
+                pre_consts,
+                explicit_type_args,
+                explicit_const_args,
+                span,
+            )
         else {
             return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
         };
@@ -4203,12 +4239,20 @@ impl<'a> FunctionChecker<'a> {
         pre_subst: &BTreeMap<String, Ty>,
         pre_consts: &BTreeMap<String, u64>,
         explicit_type_args: &[Type],
+        explicit_const_args: &[u64],
         hir_args: Vec<HirExpr>,
         expected: Option<&Ty>,
         span: Span,
     ) -> HirExpr {
-        let Some((function, subst, type_generics, const_generics, param_types)) =
-            self.prepare_call(id, pre_subst, pre_consts, explicit_type_args, span)
+        let Some((function, subst, type_generics, const_generics, param_types)) = self
+            .prepare_call(
+                id,
+                pre_subst,
+                pre_consts,
+                explicit_type_args,
+                explicit_const_args,
+                span,
+            )
         else {
             return HirExpr::new(HirExprKind::Unit, Ty::Error, span);
         };
@@ -4230,6 +4274,7 @@ impl<'a> FunctionChecker<'a> {
         pre_subst: &BTreeMap<String, Ty>,
         pre_consts: &BTreeMap<String, u64>,
         explicit_type_args: &[Type],
+        explicit_const_args: &[u64],
         span: Span,
     ) -> Option<(HirFunction, Subst, Vec<String>, Vec<String>, Vec<Ty>)> {
         let Some(function) = self.ctx.hir.functions.get(id).cloned() else {
@@ -4320,6 +4365,23 @@ impl<'a> FunctionChecker<'a> {
                 }
             }
         }
+        if !explicit_const_args.is_empty() {
+            if explicit_const_args.len() != const_generics.len() {
+                self.error(
+                    "T102",
+                    format!(
+                        "function `{}` expects {} const argument(s), found {}",
+                        function.name,
+                        const_generics.len(),
+                        explicit_const_args.len()
+                    ),
+                    span,
+                );
+            }
+            for (name, value) in const_generics.iter().zip(explicit_const_args) {
+                subst.consts.insert(name.clone(), *value);
+            }
+        }
         crate::hir::add_associated_type_subst(&self.ctx.hir, &function, &mut subst);
         let param_types = function
             .params
@@ -4327,6 +4389,32 @@ impl<'a> FunctionChecker<'a> {
             .map(|param| param.ty.substitute(&subst))
             .collect::<Vec<_>>();
         Some((function, subst, type_generics, const_generics, param_types))
+    }
+
+    fn check_where_value_constraints(&mut self, function: &HirFunction, subst: &Subst) {
+        for (index, constraint) in function.value_constraints.iter().enumerate() {
+            match eval_where_expr(constraint, &subst.consts) {
+                Some(value) if value != 0 => {}
+                Some(_) => self.error(
+                    "T130",
+                    format!(
+                        "where constraint #{} of `{}` is not satisfied",
+                        index + 1,
+                        function.name
+                    ),
+                    constraint.span,
+                ),
+                None => self.error(
+                    "T130",
+                    format!(
+                        "cannot statically evaluate where constraint #{} of `{}`",
+                        index + 1,
+                        function.name
+                    ),
+                    constraint.span,
+                ),
+            }
+        }
     }
 
     fn finish_call(
@@ -4384,6 +4472,7 @@ impl<'a> FunctionChecker<'a> {
                 subst.consts.insert(name.clone(), 0);
             }
         }
+        self.check_where_value_constraints(&function, &subst);
         let resolved_types = subst
             .types
             .iter()
@@ -5303,6 +5392,7 @@ fn check_invariants(ctx: &mut ProgramContext, options: &CompileOptions) {
                     span: None,
                 },
                 attrs: Vec::new(),
+                value_constraints: Vec::new(),
                 span: definition.span,
                 path: ctx
                     .modules
@@ -6236,5 +6326,57 @@ fn check_type_kinds(ty: &Ty, generics: &[GenericInfo], errors: &mut Vec<String>,
             }
         }
         _ => {}
+    }
+}
+
+/// Evaluate a compile-time `where` value constraint. Integer expressions are
+/// returned as `i128`; comparisons and boolean operators return `1`/`0`.
+fn eval_where_expr(expr: &Expr, consts: &BTreeMap<String, u64>) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Int { value, .. } => i128::try_from(*value).ok(),
+        ExprKind::Bool(value) => Some(if *value { 1 } else { 0 }),
+        ExprKind::Name { path, .. } if path.segments.len() == 1 => {
+            consts.get(path.last()).map(|value| *value as i128)
+        }
+        ExprKind::Unary { op, expr } => {
+            let value = eval_where_expr(expr, consts)?;
+            match op {
+                UnaryOp::Neg => value.checked_neg(),
+                UnaryOp::Not => Some(if value == 0 { 1 } else { 0 }),
+                UnaryOp::BitNot => Some(!value),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let left = eval_where_expr(lhs, consts)?;
+            let right = eval_where_expr(rhs, consts)?;
+            match op {
+                BinaryOp::Add => left.checked_add(right),
+                BinaryOp::Sub => left.checked_sub(right),
+                BinaryOp::Mul => left.checked_mul(right),
+                BinaryOp::Div if right != 0 => left.checked_div(right),
+                BinaryOp::Rem if right != 0 => left.checked_rem(right),
+                BinaryOp::Eq => Some(i128::from(left == right)),
+                BinaryOp::Ne => Some(i128::from(left != right)),
+                BinaryOp::Lt => Some(i128::from(left < right)),
+                BinaryOp::Le => Some(i128::from(left <= right)),
+                BinaryOp::Gt => Some(i128::from(left > right)),
+                BinaryOp::Ge => Some(i128::from(left >= right)),
+                BinaryOp::And => Some(i128::from(left != 0 && right != 0)),
+                BinaryOp::Or => Some(i128::from(left != 0 || right != 0)),
+                BinaryOp::BitAnd => Some(left & right),
+                BinaryOp::BitOr => Some(left | right),
+                BinaryOp::BitXor => Some(left ^ right),
+                BinaryOp::Shl => u32::try_from(right)
+                    .ok()
+                    .and_then(|shift| left.checked_shl(shift)),
+                BinaryOp::Shr => u32::try_from(right)
+                    .ok()
+                    .and_then(|shift| left.checked_shr(shift)),
+                _ => None,
+            }
+        }
+        ExprKind::Cast { expr, .. } => eval_where_expr(expr, consts),
+        _ => None,
     }
 }

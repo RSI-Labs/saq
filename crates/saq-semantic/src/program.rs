@@ -773,6 +773,7 @@ impl ProgramContext {
                 span: None,
             },
             attrs,
+            value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self
                 .modules
@@ -1377,6 +1378,7 @@ impl ProgramContext {
                 span: None,
             },
             attrs,
+            value_constraints: entry.decl.value_constraints.clone(),
             span: entry.decl.span,
             path: self
                 .modules

@@ -1,0 +1,11 @@
+module test.const_call;
+// expect: 7
+fn first<const N: usize>(values: [i64; N]) -> i64 where N > 0 {
+    return values[0];
+}
+fn main() -> i64 {
+    let values: [i64; 4] = [7, 8, 9, 10];
+    print(first<4>(values));
+    print("\n");
+    return 0;
+}

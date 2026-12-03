@@ -728,6 +728,8 @@ pub struct HirFunction {
     pub body: Option<HirBlock>,
     pub contract: HirContract,
     pub attrs: Vec<String>,
+    /// Compile-time `where` constraints such as `where N > 0`.
+    pub value_constraints: Vec<saq_ast::Expr>,
     pub span: Span,
     pub path: Option<std::path::PathBuf>,
 }

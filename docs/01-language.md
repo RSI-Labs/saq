@@ -115,7 +115,10 @@ fn maximum<T: Comparable>(a: T, b: T) -> T effect pure {
 - Cross-module calls to dictionary-safe generic functions use a stable
   type-erased entry point with a runtime size/align/trait-method dictionary;
   other generic bodies fall back to cross-module monomorphization.
-- Const generics: `fn first<const N: usize>(values: [i64; N]) -> i64`.
+- Const generics: `fn first<const N: usize>(values: [i64; N]) -> i64`
+  can be called with explicit `first<4>(values)` or inferred `first(values)`;
+  `where N > 0` is checked at each instantiation and reports `T130` when
+  the statically evaluated constraint is false or cannot be evaluated.
 - Trait method calls can be written `Trait.method(receiver, ...)` or
   `receiver.method(...)`.
 - Trait methods may provide a default body. Missing impl methods are
