@@ -123,7 +123,9 @@ interface so source-less consumers can inline them. Enums are exposed by
 variant name/order and payload field types; generic enums are not yet part of
 the binary-module ABI. Generic functions must use the erased dictionary ABI;
 the interface records `erased_symbol` and `dictionary_layout`, allowing
-source-less consumers to call them. Generic traits remain unsupported.
+source-less consumers to call them. Generic trait declarations with associated
+types and supertraits are emitted into stubs; associated-type constructors are
+not yet representable.
 
 Public structs record an `abi` policy in the module interface. The default is
 `resilient`; `@abi(frozen)` marks a struct whose field order/layout is stable

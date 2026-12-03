@@ -245,12 +245,13 @@ is absent, the build:
 
 The binary module's action key includes the interface hash, object hash,
 ABI/compiler metadata, target and optimization. The current stub generator
-supports non-generic functions, erased-ABI generic functions, non-generic trait
-declarations/ bounds, non-generic enums, exported consts with a serialized
-value, `@abi(frozen)` structs, and explicit `@abi(resilient)` structs with
-ownership-aware getter/setter accessors. Generic functions must expose the
-erased ABI; generic enums/traits, non-erased generics, consts without a
-serialized value and unknown field types are rejected with `B131`. Public structs default to `resilient` in the
+supports non-generic functions, erased-ABI generic functions, generic and
+non-generic trait declarations with associated types and supertraits,
+non-generic enums, exported consts with a serialized value, `@abi(frozen)`
+structs, and explicit `@abi(resilient)` structs with ownership-aware
+getter/setter accessors. Generic functions must expose the erased ABI;
+associated-type constructors, generic enums, non-erased generics, consts
+without a serialized value and unknown field types are rejected with `B131`. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency

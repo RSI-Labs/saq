@@ -118,16 +118,65 @@ pub fn load(root: &Path) -> Result<Option<(BinaryManifest, Vec<BinaryModule>)>, 
 pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     let mut source = format!("module {};\n", interface.module);
     for trait_def in &interface.traits {
-        if !trait_def.generics.is_empty()
-            || !trait_def.associated_types.is_empty()
-            || !trait_def.supertraits.is_empty()
+        if trait_def
+            .associated_type_constructors
+            .iter()
+            .any(|(_, constructors)| !constructors.is_empty())
         {
             return Err(format!(
-                "binary trait `{}` uses generics, associated types or supertraits, which are not supported yet",
+                "binary trait `{}` uses associated-type constructors, which are not supported yet",
                 trait_def.name
             ));
         }
-        source.push_str(&format!("export trait {} {{\n", trait_def.name));
+        let generics = if trait_def.generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", trait_def.generics.join(", "))
+        };
+        let supertraits = if trait_def.supertraits.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", trait_def.supertraits.join(" + "))
+        };
+        source.push_str(&format!(
+            "export trait {}{generics}{supertraits} {{\n",
+            trait_def.name
+        ));
+        for (name, bounds) in &trait_def.associated_types {
+            let params = trait_def
+                .associated_type_params
+                .iter()
+                .find(|(associated, _)| associated == name)
+                .map(|(_, params)| params.clone())
+                .unwrap_or_default();
+            let lifetimes = trait_def
+                .associated_type_lifetimes
+                .iter()
+                .find(|(associated, _)| associated == name)
+                .map(|(_, lifetimes)| lifetimes.clone())
+                .unwrap_or_default();
+            let consts = trait_def
+                .associated_type_consts
+                .iter()
+                .find(|(associated, _)| associated == name)
+                .map(|(_, consts)| consts.clone())
+                .unwrap_or_default();
+            let mut parameters = Vec::new();
+            parameters.extend(lifetimes.iter().map(|lifetime| format!("'{lifetime}")));
+            parameters.extend(params.iter().cloned());
+            parameters.extend(consts.iter().map(|name| format!("const {name}: usize")));
+            let parameters = if parameters.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", parameters.join(", "))
+            };
+            let bounds = if bounds.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", bounds.join(" + "))
+            };
+            source.push_str(&format!("    type {name}{parameters}{bounds};\n"));
+        }
         for (method, params, ret, effects) in &trait_def.methods {
             let params = params
                 .iter()

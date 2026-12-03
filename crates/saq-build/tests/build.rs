@@ -5654,6 +5654,13 @@ export const ANSWER: i64 = 42;
 export trait Scale {
     fn scale(self: &Self, factor: i64) -> i64;
 }
+export trait Base {
+    fn base(self: &Self) -> i64;
+}
+export trait Container<T>: Base {
+    type Item;
+    fn value(self: &Self) -> T;
+}
 export fn add(a: i64, b: i64) -> i64 effect pure {
     return a + b;
 }
@@ -5743,6 +5750,13 @@ impl lib.math.Scale for Number {
         return self.value * factor;
     }
 }
+impl lib.math.Base for Number {
+    fn base(self: &Number) -> i64 effect pure { return self.value; }
+}
+impl lib.math.Container<i64> for Number {
+    type Item = i64;
+    fn value(self: &Number) -> i64 effect pure { return self.value; }
+}
 export fn main() -> i64 {
     let point = lib.math.make(20, 22);
     print(lib.math.sum(&point));
@@ -5772,6 +5786,11 @@ export fn main() -> i64 {
     print("\n");
     print(lib.math.apply<Number>(Number { value: 3 }, 4));
     print("\n");
+    let number = Number { value: 5 };
+    print(lib.math.Base.base(&number));
+    print("\n");
+    print(lib.math.Container.value(&number));
+    print("\n");
     return lib.math.add(0, 0);
 }
 "#,
@@ -5781,7 +5800,7 @@ export fn main() -> i64 {
     let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
     assert!(!result.has_errors(), "{:?}", result.diagnostics);
     assert_eq!(result.compiled, 1, "{:?}", result.modules);
-    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n42\n7\n7\n12\n");
+    assert_eq!(run(&executable), "42\n41\n2\n7\nnew\n42\n7\n7\n12\n5\n5\n");
     assert!(result
         .modules
         .iter()
@@ -5826,6 +5845,11 @@ export fn main() -> i64 {
         .unwrap()
         .iter()
         .any(|value| value["name"] == "Scale"));
+    assert!(interface["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value["name"] == "Container"));
     let apply = interface["functions"]
         .as_array()
         .unwrap()
@@ -5949,10 +5973,11 @@ export fn main() -> i64 {
         "{error:?}"
     );
 
-    interface["traits"][0]["generics"] = serde_json::json!(["T"]);
+    interface["traits"][0]["associated_type_constructors"] =
+        serde_json::json!([["Item", [["F", 1]]]]);
     fs::write(bin_dir.join("lib.math.json"), interface.to_string()).unwrap();
     let error = match Project::load(&app_root) {
-        Ok(_) => panic!("generic binary trait must be rejected"),
+        Ok(_) => panic!("binary associated-type constructors must be rejected"),
         Err(error) => error,
     };
     assert!(
