@@ -132,6 +132,11 @@ from the imported definition and their own type arguments. Generic functions use
   emit a declaration for the deterministic `saq_f_<hash>` symbol and link the
   defining object's precompiled instance. A call to an instantiation that the
   binary package did not export is rejected with `B131`.
+- source templates: functions marked `@template` carry a self-contained source
+  body in `template_source`. The stub emits that body, so consumers can
+  monomorphize the function for their own types. Templates must only reference
+  items visible through the binary interface; otherwise the consumer reports
+  an unknown-symbol diagnostic.
 
 Generic trait declarations with associated types, associated-type
 constructors and supertraits are emitted into stubs.
@@ -174,7 +179,19 @@ vtable pointer may reference a process-lifetime remapped adapter produced by
 }
 ```
 
-A non-erased generic function carries concrete instantiations instead:
+A template generic function carries its source body instead:
+
+```json
+{
+  "name": "clamp",
+  "template_source": "export fn clamp<T>(value: T) -> T effect pure { return value; }",
+  "params": ["T"],
+  "ret": "T",
+  "generics": ["T"]
+}
+```
+
+A non-erased generic function can also carry concrete instantiations:
 
 ```json
 {

@@ -90,6 +90,9 @@ pub struct InterfaceFunction {
     /// Concrete instantiations exported by a source-less binary module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monomorphizations: Vec<String>,
+    /// Self-contained source template for consumer-driven monomorphization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_source: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dictionary_layout: Vec<String>,
     pub params: Vec<String>,
@@ -1025,6 +1028,7 @@ impl ModuleInterface {
                 } else {
                     concrete_monomorphizations(program, module, &function.id)
                 },
+                template_source: function_template_source(function),
                 dictionary_layout,
                 params: function
                     .params
@@ -2225,4 +2229,33 @@ fn concrete_instantiation_ty(ty: &Ty) -> bool {
         Ty::Dyn(_) => true,
         _ => true,
     }
+}
+
+fn function_template_source(function: &HirFunction) -> Option<String> {
+    if !function.attrs.iter().any(|attr| attr == "template") {
+        return None;
+    }
+    let path = function.path.as_ref()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let start = function.span.start.min(text.len());
+    let end = function.span.end.min(text.len());
+    if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return None;
+    }
+    let mut source = text[start..end].trim_start();
+    if source.starts_with("@template") {
+        source = source
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim_start())
+            .unwrap_or("");
+    }
+    if !source.contains("fn ") {
+        return None;
+    }
+    let exported = if source.starts_with("export ") {
+        source.to_string()
+    } else {
+        format!("export {source}")
+    };
+    Some(exported)
 }

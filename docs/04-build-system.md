@@ -250,9 +250,9 @@ non-generic trait declarations with associated types and supertraits,
 exported consts with a serialized value, `@abi(frozen)` structs including
 generic frozen structs, and explicit `@abi(resilient)` structs with
 ownership-aware getter/setter accessors, including per-instantiation accessors
-for generic resilient structs. Generic functions expose either the erased dictionary
-ABI or a set of concrete monomorphizations recorded in the interface; consumers
-may only call exported instantiations. Generic and non-generic enums
+for generic resilient structs. Generic functions expose the erased dictionary ABI, a set of concrete
+monomorphizations recorded in the interface, or a self-contained `@template`
+body that consumers compile on demand for their own types. Generic and non-generic enums
 are emitted with their type/lifetime/const/constructor parameters; generic
 structs are emitted when frozen. Consts without a serialized value and unknown
 field types are rejected with `B131`; a missing monomorphization, a generic

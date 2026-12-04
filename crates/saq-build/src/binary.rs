@@ -386,6 +386,11 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         source.push_str("}\n");
     }
     for function in &interface.functions {
+        if let Some(template) = &function.template_source {
+            source.push_str(template);
+            source.push('\n');
+            continue;
+        }
         let runtime_generic = function
             .generics
             .iter()
