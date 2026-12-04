@@ -386,3 +386,42 @@ fn main() -> i64 {{
         "true\ntrue\ntrue\n4\nping\n4\npong\ntrue\n-1\n-1\n"
     );
 }
+
+#[test]
+fn tls_repeated_loopback_sessions_close_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let p12 = generate_pkcs12(directory.path());
+    let port = free_port();
+    let program = build(
+        directory.path(),
+        "tls_repeat",
+        &format!(
+            r#"module test.tls_repeat;
+import std.net;
+fn main() -> i64 {{
+    let listener = std.net.tls_server("127.0.0.1", {port}, "{}", "saqtest");
+    let mut round = 0;
+    while round < 8 {{
+        let client = std.net.tls_connect_insecure("127.0.0.1", {port}, "localhost", 5000);
+        let server = std.net.tls_accept(listener, 5000);
+        if std.net.tls_send(client, "ping") != 4 {{ return 1; }}
+        if std.net.tls_recv(server, 16) != "ping" {{ return 2; }}
+        if std.net.tls_send(server, "pong") != 4 {{ return 3; }}
+        if std.net.tls_recv(client, 16) != "pong" {{ return 4; }}
+        std.net.tls_close(client);
+        std.net.tls_close(server);
+        round = round + 1;
+    }}
+    std.net.tls_listener_close(listener);
+    print(round);
+    print("\n");
+    return 0;
+}}
+"#,
+            p12.display()
+        ),
+    );
+    let output = Command::new(&program).output().expect("run tls repeat");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n");
+}

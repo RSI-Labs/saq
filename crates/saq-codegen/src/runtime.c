@@ -2123,6 +2123,7 @@ static SaqTlsSession *saq_tls_session_new(nw_connection_t connection) {
         return NULL;
     }
     session->connection = connection;
+    nw_retain(connection);
     session->queue = saq_tls_callbacks();
     dispatch_retain(session->queue);
     session->ready = dispatch_semaphore_create(0);
@@ -2153,12 +2154,27 @@ static void saq_tls_session_free(SaqTlsSession *session) {
     if (session == NULL) {
         return;
     }
+    dispatch_queue_t queue = session->queue;
     if (session->connection != NULL) {
         nw_connection_set_state_changed_handler(session->connection, NULL);
         nw_connection_cancel(session->connection);
+        nw_release(session->connection);
         session->connection = NULL;
     }
     session->state = -1;
+    if (queue != NULL) {
+        dispatch_async(queue, ^{
+            if (session->ready != NULL) {
+                dispatch_release(session->ready);
+            }
+            free(session->server_name);
+            free(session);
+        });
+        dispatch_release(queue);
+    } else {
+        free(session->server_name);
+        free(session);
+    }
 }
 
 static int saq_tls_session_wait(SaqTlsSession *session, long long timeout_ms) {
@@ -2288,6 +2304,7 @@ long long saq_std_tls_connect(
         free(name);
         return -1;
     }
+    nw_release(connection);
     session->server_name = name;
     free(host_name);
     saq_tls_session_watch(session);
@@ -2543,10 +2560,21 @@ void saq_std_tls_listener_close(long long handle) {
         CFRelease(state->identity_ref);
         state->identity_ref = NULL;
     }
-    for (int index = 0; index < state->pending_count; index++) {
-        saq_tls_session_free(state->pending[index]);
+    dispatch_queue_t queue = state->queue;
+    if (queue != NULL) {
+        dispatch_async(queue, ^{
+            for (int index = 0; index < state->pending_count; index++) {
+                saq_tls_session_free(state->pending[index]);
+            }
+            state->pending_count = 0;
+            pthread_mutex_destroy(&state->lock);
+            pthread_cond_destroy(&state->wake);
+            free(state);
+        });
+        dispatch_release(queue);
+    } else {
+        free(state);
     }
-    state->pending_count = 0;
 }
 #else
 long long saq_std_tls_connect(
