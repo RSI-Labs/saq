@@ -248,8 +248,9 @@ ABI/compiler metadata, target and optimization. The current stub generator
 supports non-generic functions, erased-ABI generic functions, generic and
 non-generic trait declarations with associated types and supertraits,
 exported consts with a serialized value, `@abi(frozen)` structs including
-generic frozen structs, and explicit `@abi(resilient)` non-generic structs with
-ownership-aware getter/setter accessors. Generic functions expose either the erased dictionary
+generic frozen structs, and explicit `@abi(resilient)` structs with
+ownership-aware getter/setter accessors, including per-instantiation accessors
+for generic resilient structs. Generic functions expose either the erased dictionary
 ABI or a set of concrete monomorphizations recorded in the interface; consumers
 may only call exported instantiations. Generic and non-generic enums
 are emitted with their type/lifetime/const/constructor parameters; generic

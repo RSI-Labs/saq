@@ -6456,3 +6456,150 @@ export fn main() -> i64 {
     );
     let _ = executable;
 }
+
+#[test]
+fn consumes_binary_module_with_generic_resilient_struct_accessors() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep_root = dir.path().join("dep");
+    write(
+        &dep_root.join("saq.toml"),
+        r#"[package]
+name = "reslib"
+version = "0.1.0"
+entry = "src/res.saq"
+
+[build]
+optimization = "O2"
+"#,
+    );
+    write(
+        &dep_root.join("src/res.saq"),
+        r#"module lib.gres;
+@abi(resilient)
+export struct Holder<T> {
+    value: T;
+}
+export fn make(value: i64) -> Holder<i64> effect pure {
+    return Holder { value: value };
+}
+export fn read(holder: &Holder<i64>) -> i64 effect pure {
+    return holder.value;
+}
+"#,
+    );
+    let dep_project = Project::load(&dep_root).unwrap();
+    let dep_options = dep_project.options();
+    let compiled = saq_driver::compile_units(dep_project.units(), &dep_options);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let program = compiled.program.expect("library program");
+    let interface = saq_semantic::interface::ModuleInterface::from_program(&program, "lib.gres");
+    let json: serde_json::Value = serde_json::from_str(&interface.to_json()).unwrap();
+    let holder = json["structs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["name"] == "Holder")
+        .expect("Holder interface");
+    assert_eq!(
+        holder["accessor_monomorphizations"],
+        serde_json::json!(["i64,|"]),
+        "{json}"
+    );
+    let codegen = saq_codegen::generate_module(&program, &dep_options, Some("lib.gres"));
+    assert!(!codegen.has_errors(), "{:?}", codegen.diagnostics);
+    assert!(
+        codegen
+            .ir
+            .contains("saq_resilient_get_lib_gres_Holder_value_g"),
+        "generic getter symbol missing from library IR"
+    );
+    assert!(
+        codegen
+            .ir
+            .contains("saq_resilient_set_lib_gres_Holder_value_g"),
+        "generic setter symbol missing from library IR"
+    );
+    let bin_dir = dep_root.join(".saq/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let interface_path = bin_dir.join("lib.gres.json");
+    fs::write(&interface_path, interface.to_json()).unwrap();
+    saq_codegen::compile_object(
+        &codegen.ir,
+        &bin_dir.join("lib.gres.o"),
+        dep_options.optimization,
+        &[],
+    )
+    .unwrap();
+    write(
+        &bin_dir.join("manifest.json"),
+        &serde_json::json!({
+            "abi_version": saq_common::ABI_VERSION,
+            "compiler_version": saq_common::compiler_version(),
+            "target": saq_common::Target::host().triple,
+            "optimization": "O2",
+            "modules": [{
+                "module": "lib.gres",
+                "interface": "lib.gres.json",
+                "object": "lib.gres.o"
+            }]
+        })
+        .to_string(),
+    );
+
+    let app_root = dir.path().join("app");
+    write(
+        &app_root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+reslib = { path = "../dep" }
+"#,
+    );
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.gres;
+export fn main() -> i64 {
+    let mut holder = lib.gres.make(11);
+    print(holder.value);
+    print("\n");
+    holder.value = 12;
+    print(holder.value);
+    print("\n");
+    print(lib.gres.read(&holder));
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    fs::remove_file(dep_root.join("src/res.saq")).unwrap();
+    let mut app_project = Project::load(&app_root).unwrap();
+    let executable = app_root.join("app");
+    let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "11\n12\n12\n");
+
+    let mut interface: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&interface_path).unwrap()).unwrap();
+    let holder = interface["structs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|value| value["name"] == "Holder")
+        .unwrap();
+    holder["accessor_monomorphizations"] = serde_json::json!(["bool,|"]);
+    fs::write(&interface_path, interface.to_string()).unwrap();
+    let mut app_project = Project::load(&app_root).unwrap();
+    let result = app_project.build(Some(executable), &local_options(&app_root));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("does not export accessor")),
+        "missing generic accessor instantiation was accepted: {:?}",
+        result.diagnostics
+    );
+}

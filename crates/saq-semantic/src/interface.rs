@@ -136,6 +136,8 @@ pub struct InterfaceStruct {
     pub fields: Vec<(String, String)>,
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accessor_monomorphizations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub const_params: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constructor_params: Vec<(String, usize)>,
@@ -1109,6 +1111,16 @@ impl ModuleInterface {
                         _ => generic.name.clone(),
                     })
                     .collect(),
+                accessor_monomorphizations: if structure.explicit_resilient
+                    && !structure.generics.is_empty()
+                {
+                    crate::hir::concrete_struct_instantiations(program, &structure.id)
+                        .iter()
+                        .map(|args| crate::hir::instantiation_suffix(args, &[]))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 const_params: structure
                     .generics
                     .iter()

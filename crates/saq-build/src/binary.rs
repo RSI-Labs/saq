@@ -296,13 +296,8 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 structure.name
             ));
         }
-        if !structure.generics.is_empty() && structure.abi != "frozen" {
-            return Err(format!(
-                "binary struct `{}` is generic with a resilient ABI; generic accessors are not supported yet",
-                structure.name
-            ));
-        }
         if structure.opaque
+            && structure.generics.is_empty()
             && structure
                 .fields
                 .iter()
@@ -315,6 +310,17 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         }
         if structure.opaque {
             source.push_str("@abi(resilient)\n");
+            for instantiation in &structure.accessor_monomorphizations {
+                if instantiation.contains('"') || instantiation.contains('\n') {
+                    return Err(format!(
+                        "binary struct `{}` has an invalid accessor monomorphization spelling",
+                        structure.name
+                    ));
+                }
+                source.push_str(&format!(
+                    "@accessor_monomorphization(\"{instantiation}\")\n"
+                ));
+            }
         } else if structure.abi == "frozen" {
             source.push_str("@abi(frozen)\n");
         }

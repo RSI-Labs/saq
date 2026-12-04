@@ -790,6 +790,8 @@ pub struct HirStruct {
     pub abi: StructAbi,
     /// Explicit `@abi(resilient)` uses the field-accessor ABI across modules.
     pub explicit_resilient: bool,
+    /// Concrete generic instantiations whose accessors a binary module exports.
+    pub accessor_monomorphizations: Vec<String>,
     pub generics: Vec<GenericInfo>,
     pub fields: Vec<HirField>,
     pub invariants: Vec<HirExpr>,
@@ -1518,6 +1520,243 @@ pub fn add_associated_type_subst(program: &HirProgram, function: &HirFunction, s
 
 /// Stable suffix used by both codegen and binary-module interfaces for a
 /// concrete generic instantiation: `type1,type2,|const1,const2,`.
+/// Collect concrete instantiations of `struct_id` that appear anywhere in the
+/// program. Used both for emitting resilient accessors and for the binary
+/// module interface.
+pub fn concrete_struct_instantiations(program: &HirProgram, struct_id: &str) -> Vec<Vec<Ty>> {
+    let mut found = std::collections::BTreeMap::new();
+    for function in program.functions.values() {
+        for param in &function.params {
+            collect_struct_uses_in_ty(&param.ty, struct_id, &mut found);
+        }
+        collect_struct_uses_in_ty(&function.ret, struct_id, &mut found);
+        for capture in &function.captures {
+            collect_struct_uses_in_ty(&capture.ty, struct_id, &mut found);
+        }
+        if let Some(body) = &function.body {
+            collect_struct_uses_in_block(body, struct_id, &mut found);
+        }
+    }
+    for structure in program.structs.values() {
+        for field in &structure.fields {
+            collect_struct_uses_in_ty(&field.ty, struct_id, &mut found);
+        }
+    }
+    for enumeration in program.enums.values() {
+        for variant in &enumeration.variants {
+            for field in &variant.fields {
+                collect_struct_uses_in_ty(&field.ty, struct_id, &mut found);
+            }
+        }
+    }
+    for constant in program.consts.values() {
+        collect_struct_uses_in_ty(&constant.ty, struct_id, &mut found);
+    }
+    found.into_values().collect()
+}
+
+fn collect_struct_uses_in_ty(
+    ty: &Ty,
+    target: &str,
+    found: &mut std::collections::BTreeMap<String, Vec<Ty>>,
+) {
+    match ty {
+        Ty::Struct(path) | Ty::Enum(path) => {
+            if format!("{}::{}", path.module, path.name) == target {
+                let concrete = path
+                    .args
+                    .iter()
+                    .all(|arg| !arg.contains_param() && !arg.contains_infer());
+                if concrete {
+                    found
+                        .entry(instantiation_suffix(&path.args, &[]))
+                        .or_insert_with(|| path.args.clone());
+                }
+            }
+            for arg in &path.args {
+                collect_struct_uses_in_ty(arg, target, found);
+            }
+        }
+        Ty::Array(inner, _)
+        | Ty::Slice(inner)
+        | Ty::Ptr(inner)
+        | Ty::Rc(inner)
+        | Ty::Gc(inner)
+        | Ty::Task(inner)
+        | Ty::Range(inner) => collect_struct_uses_in_ty(inner, target, found),
+        Ty::Ref { inner, .. } => collect_struct_uses_in_ty(inner, target, found),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret } => {
+            for param in params {
+                collect_struct_uses_in_ty(param, target, found);
+            }
+            collect_struct_uses_in_ty(ret, target, found);
+        }
+        Ty::Apply { constructor, args } => {
+            collect_struct_uses_in_ty(constructor, target, found);
+            for arg in args {
+                collect_struct_uses_in_ty(arg, target, found);
+            }
+        }
+        Ty::Assoc { base, args, .. } => {
+            collect_struct_uses_in_ty(base, target, found);
+            for arg in args {
+                collect_struct_uses_in_ty(arg, target, found);
+            }
+        }
+        Ty::Dyn(traits) => {
+            for definition in traits {
+                for arg in &definition.args {
+                    collect_struct_uses_in_ty(arg, target, found);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_struct_uses_in_block(
+    block: &HirBlock,
+    target: &str,
+    found: &mut std::collections::BTreeMap<String, Vec<Ty>>,
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            HirStmtKind::Let { ty, init, .. } => {
+                collect_struct_uses_in_ty(ty, target, found);
+                if let Some(init) = init {
+                    collect_struct_uses_in_expr(init, target, found);
+                }
+            }
+            HirStmtKind::Expr(expr) => collect_struct_uses_in_expr(expr, target, found),
+            HirStmtKind::Return(value) => {
+                if let Some(value) = value {
+                    collect_struct_uses_in_expr(value, target, found);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                collect_struct_uses_in_expr(condition, target, found);
+                collect_struct_uses_in_block(body, target, found);
+            }
+            HirStmtKind::For { iter, body, .. } => {
+                collect_struct_uses_in_expr(iter, target, found);
+                collect_struct_uses_in_block(body, target, found);
+            }
+            HirStmtKind::Loop { body } => collect_struct_uses_in_block(body, target, found),
+            HirStmtKind::Break | HirStmtKind::Continue => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_struct_uses_in_expr(tail, target, found);
+    }
+}
+
+fn collect_struct_uses_in_expr(
+    expr: &HirExpr,
+    target: &str,
+    found: &mut std::collections::BTreeMap<String, Vec<Ty>>,
+) {
+    collect_struct_uses_in_ty(&expr.ty, target, found);
+    match &expr.kind {
+        HirExprKind::Call { args, .. } => {
+            for arg in args {
+                collect_struct_uses_in_expr(arg, target, found);
+            }
+        }
+        HirExprKind::Array(items)
+        | HirExprKind::StructLit { fields: items, .. }
+        | HirExprKind::EnumCtor { fields: items, .. } => {
+            for item in items {
+                collect_struct_uses_in_expr(item, target, found);
+            }
+        }
+        HirExprKind::Field { base, .. } => collect_struct_uses_in_expr(base, target, found),
+        HirExprKind::Index { base, index } => {
+            collect_struct_uses_in_expr(base, target, found);
+            collect_struct_uses_in_expr(index, target, found);
+        }
+        HirExprKind::Unary { expr, .. }
+        | HirExprKind::Cast { expr }
+        | HirExprKind::Borrow { expr, .. }
+        | HirExprKind::Deref(expr)
+        | HirExprKind::Await(expr)
+        | HirExprKind::Old(expr) => collect_struct_uses_in_expr(expr, target, found),
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            collect_struct_uses_in_expr(lhs, target, found);
+            collect_struct_uses_in_expr(rhs, target, found);
+        }
+        HirExprKind::Assign {
+            target: place,
+            value,
+            ..
+        } => {
+            collect_struct_uses_in_place(place, target, found);
+            collect_struct_uses_in_expr(value, target, found);
+        }
+        HirExprKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_struct_uses_in_expr(condition, target, found);
+            collect_struct_uses_in_block(then_block, target, found);
+            if let Some(branch) = else_branch {
+                collect_struct_uses_in_expr(branch, target, found);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_struct_uses_in_expr(scrutinee, target, found);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_struct_uses_in_expr(guard, target, found);
+                }
+                collect_struct_uses_in_expr(&arm.body, target, found);
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Unsafe(block) => {
+            collect_struct_uses_in_block(block, target, found)
+        }
+        HirExprKind::Closure { captures, .. } => {
+            for capture in captures {
+                collect_struct_uses_in_expr(&capture.source, target, found);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_struct_uses_in_expr(start, target, found);
+            }
+            if let Some(end) = end {
+                collect_struct_uses_in_expr(end, target, found);
+            }
+        }
+        HirExprKind::Int { .. }
+        | HirExprKind::Float { .. }
+        | HirExprKind::Bool(_)
+        | HirExprKind::Char(_)
+        | HirExprKind::Str(_)
+        | HirExprKind::Unit
+        | HirExprKind::SizeOf(_)
+        | HirExprKind::Local(_)
+        | HirExprKind::Const(_)
+        | HirExprKind::FnRef { .. } => {}
+    }
+}
+
+fn collect_struct_uses_in_place(
+    place: &HirPlace,
+    target: &str,
+    found: &mut std::collections::BTreeMap<String, Vec<Ty>>,
+) {
+    match place {
+        HirPlace::Local(_) => {}
+        HirPlace::Field { base, .. } => collect_struct_uses_in_place(base, target, found),
+        HirPlace::Index { base, index } => {
+            collect_struct_uses_in_place(base, target, found);
+            collect_struct_uses_in_expr(index, target, found);
+        }
+        HirPlace::Deref(expr) => collect_struct_uses_in_expr(expr, target, found),
+    }
+}
+
 pub fn instantiation_suffix(type_args: &[Ty], const_args: &[u64]) -> String {
     let mut suffix = String::new();
     for ty in type_args {

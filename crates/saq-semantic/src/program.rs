@@ -409,6 +409,12 @@ impl ProgramContext {
                     name: decl.name.clone(),
                     abi,
                     explicit_resilient,
+                    accessor_monomorphizations: decl
+                        .attrs
+                        .iter()
+                        .filter(|attr| attr.name == "accessor_monomorphization")
+                        .flat_map(|attr| attr.args.iter().cloned())
+                        .collect(),
                     generics,
                     fields,
                     invariants: Vec::new(),

@@ -186,7 +186,7 @@ impl<'a> Backend<'a> {
     fn emit_resilient_accessors(&mut self) {
         let structures = self.program.structs.values().cloned().collect::<Vec<_>>();
         for structure in structures {
-            if !structure.explicit_resilient || !structure.generics.is_empty() {
+            if !structure.explicit_resilient {
                 continue;
             }
             if self
@@ -196,59 +196,78 @@ impl<'a> Backend<'a> {
             {
                 continue;
             }
-            let path = Ty::Struct(TypePath {
-                module: structure.module.clone(),
-                name: structure.name.clone(),
-                lifetimes: Vec::new(),
-                args: Vec::new(),
-            });
-            let struct_ty = match layout::struct_llvm_ty(self.program, &structure, &[]) {
-                Ok(ty) => ty,
-                Err(message) => {
-                    self.error("G013", message, structure.span);
-                    continue;
-                }
+            let instantiations = if structure.generics.is_empty() {
+                vec![Vec::new()]
+            } else {
+                concrete_struct_instantiations(self.program, &structure.id)
             };
-            for (index, field) in structure.fields.iter().enumerate() {
-                let field_ty = match layout::llvm_ty(self.program, &field.ty, &Subst::default()) {
+            for args in instantiations {
+                let mut subst = Subst::default();
+                for (generic, arg) in structure.generics.iter().zip(&args) {
+                    if matches!(
+                        generic.kind,
+                        GenericKind::Type | GenericKind::Constructor(_)
+                    ) {
+                        subst.types.insert(generic.name.clone(), arg.clone());
+                    }
+                }
+                let struct_ty = match layout::struct_llvm_ty(self.program, &structure, &args) {
                     Ok(ty) => ty,
                     Err(message) => {
-                        self.error("G014", message, field.span);
+                        self.error("G013", message, structure.span);
                         continue;
                     }
                 };
-                let symbol =
-                    resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
-                let mut getter = format!(
-                    "define {field_ty} @{symbol}(ptr %self){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n"
-                );
-                if !field.ty.is_copy() {
-                    getter.push_str(&format!("  store {field_ty} zeroinitializer, ptr %field\n"));
-                }
-                getter.push_str(&format!("  ret {field_ty} %value\n}}\n"));
-                self.definitions.push_str(&getter);
-
-                let setter =
-                    resilient_setter_symbol(&structure.module, &structure.name, &field.name);
-                let drop_symbol = match self.ensure_drop_symbol(&field.ty) {
-                    Ok(symbol) => symbol,
-                    Err(message) => {
-                        self.error("G015", message, field.span);
-                        None
+                for (index, field) in structure.fields.iter().enumerate() {
+                    let field_ty = match layout::llvm_ty(self.program, &field.ty, &subst) {
+                        Ok(ty) => ty,
+                        Err(message) => {
+                            self.error("G014", message, field.span);
+                            continue;
+                        }
+                    };
+                    let symbol = resilient_accessor_symbol(
+                        &structure.module,
+                        &structure.name,
+                        &field.name,
+                        &args,
+                    );
+                    let mut getter = format!(
+                        "define {field_ty} @{symbol}(ptr %self){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  %value = load {field_ty}, ptr %field\n"
+                    );
+                    let substituted_field_ty = field.ty.substitute(&subst);
+                    if !substituted_field_ty.is_copy() {
+                        getter
+                            .push_str(&format!("  store {field_ty} zeroinitializer, ptr %field\n"));
                     }
-                };
-                let mut setter_body = format!(
-                    "define void @{setter}(ptr %self, {field_ty} %value){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n"
-                );
-                if let Some(drop_symbol) = drop_symbol {
-                    setter_body.push_str(&format!("  call void @{drop_symbol}(ptr %field)\n"));
+                    getter.push_str(&format!("  ret {field_ty} %value\n}}\n"));
+                    self.definitions.push_str(&getter);
+
+                    let setter = resilient_setter_symbol(
+                        &structure.module,
+                        &structure.name,
+                        &field.name,
+                        &args,
+                    );
+                    let drop_symbol = match self.ensure_drop_symbol(&substituted_field_ty) {
+                        Ok(symbol) => symbol,
+                        Err(message) => {
+                            self.error("G015", message, field.span);
+                            None
+                        }
+                    };
+                    let mut setter_body = format!(
+                        "define void @{setter}(ptr %self, {field_ty} %value){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n"
+                    );
+                    if let Some(drop_symbol) = drop_symbol {
+                        setter_body.push_str(&format!("  call void @{drop_symbol}(ptr %field)\n"));
+                    }
+                    setter_body.push_str(&format!(
+                        "  store {field_ty} %value, ptr %field\n  ret void\n}}\n"
+                    ));
+                    self.definitions.push_str(&setter_body);
                 }
-                setter_body.push_str(&format!(
-                    "  store {field_ty} %value, ptr %field\n  ret void\n}}\n"
-                ));
-                self.definitions.push_str(&setter_body);
             }
-            let _ = path;
         }
     }
 
@@ -4162,7 +4181,22 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let Some(field) = structure.fields.get(index) else {
             return Ok(None);
         };
-        let symbol = resilient_accessor_symbol(&structure.module, &structure.name, &field.name);
+        let args = path.args.clone();
+        if !structure.generics.is_empty() && !structure.accessor_monomorphizations.is_empty() {
+            let suffix = instantiation_suffix(&args, &[]);
+            if !structure
+                .accessor_monomorphizations
+                .iter()
+                .any(|available| available == &suffix)
+            {
+                return Err(format!(
+                    "binary generic resilient struct `{}` does not export accessor for `{suffix}`",
+                    structure.name
+                ));
+            }
+        }
+        let symbol =
+            resilient_accessor_symbol(&structure.module, &structure.name, &field.name, &args);
         let llvm_ty = layout::llvm_ty(self.backend.program, &expr.ty, &self.subst)?;
         self.backend
             .declarations
@@ -4213,8 +4247,36 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
         let Some(field) = structure.fields.get(index) else {
             return Ok(false);
         };
-        let field_ty = layout::llvm_ty(self.backend.program, &field.ty, &self.subst)?;
-        let setter = resilient_setter_symbol(&structure.module, &structure.name, &field.name);
+        let args = path.args.clone();
+        if !structure.generics.is_empty() && !structure.accessor_monomorphizations.is_empty() {
+            let suffix = instantiation_suffix(&args, &[]);
+            if !structure
+                .accessor_monomorphizations
+                .iter()
+                .any(|available| available == &suffix)
+            {
+                return Err(format!(
+                    "binary generic resilient struct `{}` does not export accessor for `{suffix}`",
+                    structure.name
+                ));
+            }
+        }
+        let mut struct_subst = Subst::default();
+        for (generic, arg) in structure.generics.iter().zip(&args) {
+            if matches!(
+                generic.kind,
+                GenericKind::Type | GenericKind::Constructor(_)
+            ) {
+                struct_subst.types.insert(generic.name.clone(), arg.clone());
+            }
+        }
+        let field_ty = layout::llvm_ty(
+            self.backend.program,
+            &field.ty.substitute(&struct_subst),
+            &self.subst,
+        )?;
+        let setter =
+            resilient_setter_symbol(&structure.module, &structure.name, &field.name, &args);
         self.backend
             .declarations
             .insert(format!("declare void @{setter}(ptr, {field_ty})"));
@@ -7352,20 +7414,38 @@ fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
     }
 }
 
-fn resilient_accessor_symbol(module: &str, name: &str, field: &str) -> String {
-    format!(
+fn resilient_accessor_symbol(module: &str, name: &str, field: &str, args: &[Ty]) -> String {
+    let base = format!(
         "saq_resilient_get_{}_{}_{}",
         mangle_module(module),
         sanitize(name),
         sanitize(field)
-    )
+    );
+    if args.is_empty() {
+        base
+    } else {
+        let suffix = instantiation_suffix(args, &[]);
+        format!(
+            "{base}_g{}",
+            &saq_common::hash_bytes(suffix.as_bytes())[..8]
+        )
+    }
 }
 
-fn resilient_setter_symbol(module: &str, name: &str, field: &str) -> String {
-    format!(
+fn resilient_setter_symbol(module: &str, name: &str, field: &str, args: &[Ty]) -> String {
+    let base = format!(
         "saq_resilient_set_{}_{}_{}",
         mangle_module(module),
         sanitize(name),
         sanitize(field)
-    )
+    );
+    if args.is_empty() {
+        base
+    } else {
+        let suffix = instantiation_suffix(args, &[]);
+        format!(
+            "{base}_g{}",
+            &saq_common::hash_bytes(suffix.as_bytes())[..8]
+        )
+    }
 }
