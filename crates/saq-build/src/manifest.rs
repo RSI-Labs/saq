@@ -12,6 +12,19 @@ pub struct Manifest {
     pub dependencies: BTreeMap<String, DependencySpec>,
     #[serde(default)]
     pub registry: RegistrySettings,
+    #[serde(default)]
+    pub security: SecuritySettings,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SecuritySettings {
+    /// Dependencies that must execute under an OS sandbox.
+    #[serde(default)]
+    pub untrusted: Vec<String>,
+    /// Seatbelt profile path relative to the package root. When omitted, the
+    /// CLI generates a conservative default profile for untrusted runs.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

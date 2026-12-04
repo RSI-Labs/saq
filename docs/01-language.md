@@ -635,6 +635,19 @@ std.net.close(listener);
 profile with `sandbox_init`, then executes the zero-argument Saq task and
 returns its exit code. This gives untrusted work an OS-enforced boundary for
 file writes, network access and other seatbelt-controlled resources.
+
+Projects can also declare untrusted dependencies and a Seatbelt profile:
+
+```toml
+[security]
+untrusted = ["third_party"]
+profile = "sandbox.sb"
+```
+
+`saq run` detects these declarations and executes the compiled program through
+`/usr/bin/sandbox-exec`. A missing profile generates a conservative default
+that denies network access and file writes outside the project root; unknown
+dependency names report `B133`.
 `std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
 slots; `std.net` provides blocking TCP client connect/send/recv/close and
 server listen/accept, UDP socket/bind/send/recv/close using `getaddrinfo` and

@@ -58,6 +58,9 @@ enum Command {
         token: Option<String>,
         #[arg(long)]
         ca_cert: Option<PathBuf>,
+        /// Run under a macOS Seatbelt profile file.
+        #[arg(long)]
+        sandbox: Option<PathBuf>,
     },
     /// Print the checked HIR of a file as JSON-like debug output.
     Hir { file: PathBuf },
@@ -229,6 +232,44 @@ fn fail(diagnostics: &[saq_common::Diagnostic], units: &[SourceUnit]) -> ! {
     std::process::exit(1);
 }
 
+fn run_program(
+    executable: &std::path::Path,
+    profile: Option<&std::path::Path>,
+) -> std::process::ExitStatus {
+    let result = if let Some(profile) = profile {
+        if cfg!(target_os = "macos") {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-f")
+                .arg(profile)
+                .arg(executable)
+                .status()
+        } else {
+            eprintln!("OS sandboxing is only supported on macOS");
+            std::process::exit(1);
+        }
+    } else {
+        std::process::Command::new(executable).status()
+    };
+    result.unwrap_or_else(|error| {
+        eprintln!("cannot run {}: {error}", executable.display());
+        std::process::exit(1);
+    })
+}
+
+fn default_sandbox_profile(root: &std::path::Path, work: &std::path::Path) -> std::path::PathBuf {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let path = work.join("saq-default.sandbox");
+    let profile = format!(
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath \"{}\"))\n",
+        root.display()
+    );
+    if let Err(error) = std::fs::write(&path, profile) {
+        eprintln!("cannot write sandbox profile {}: {error}", path.display());
+        std::process::exit(1);
+    }
+    path
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -346,6 +387,7 @@ fn main() {
             remote,
             token,
             ca_cert,
+            sandbox,
         } => {
             if file.is_dir() {
                 let mut project = match saq_build::Project::load(&file) {
@@ -366,7 +408,18 @@ fn main() {
                 if result.has_errors() {
                     fail(&result.diagnostics, &project.units());
                 }
-                let status = std::process::Command::new(&executable).status().unwrap();
+                let profile = if let Some(profile) = sandbox.clone() {
+                    Some(profile)
+                } else if project.requires_sandbox() {
+                    Some(
+                        project
+                            .sandbox_profile_path()
+                            .unwrap_or_else(|| default_sandbox_profile(&project.root, work.path())),
+                    )
+                } else {
+                    None
+                };
+                let status = run_program(&executable, profile.as_deref());
                 std::process::exit(status.code().unwrap_or(1));
             }
             let options = options(&opt, &contracts);
@@ -381,12 +434,7 @@ fn main() {
             if result.has_errors() {
                 fail(&result.diagnostics, &units);
             }
-            let status = std::process::Command::new(&exe)
-                .status()
-                .unwrap_or_else(|error| {
-                    eprintln!("cannot run {}: {error}", exe.display());
-                    std::process::exit(1);
-                });
+            let status = run_program(&exe, sandbox.as_deref());
             std::process::exit(status.code().unwrap_or(1));
         }
         Command::Publish {

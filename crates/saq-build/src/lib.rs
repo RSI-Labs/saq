@@ -217,6 +217,7 @@ impl Project {
         }
         project.find_entry()?;
         project.resolve_graph()?;
+        project.validate_security();
         if project.has_errors() {
             return Err(project.diagnostics);
         }
@@ -225,6 +226,38 @@ impl Project {
 
     fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+
+    fn validate_security(&mut self) {
+        for name in self.manifest.security.untrusted.clone() {
+            if !self.manifest.dependencies.contains_key(&name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "B133",
+                    format!("security.untrusted lists unknown dependency `{name}`"),
+                ));
+            }
+        }
+        if let Some(profile) = &self.manifest.security.profile {
+            let path = self.root.join(profile);
+            if !path.is_file() {
+                self.diagnostics.push(Diagnostic::error(
+                    "B133",
+                    format!("security profile is missing: {}", path.display()),
+                ));
+            }
+        }
+    }
+
+    pub fn requires_sandbox(&self) -> bool {
+        !self.manifest.security.untrusted.is_empty()
+    }
+
+    pub fn sandbox_profile_path(&self) -> Option<PathBuf> {
+        self.manifest
+            .security
+            .profile
+            .as_ref()
+            .map(|profile| self.root.join(profile))
     }
 
     fn package_root(&self, root: &Path, manifest: &Manifest) -> PathBuf {
