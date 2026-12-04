@@ -137,7 +137,8 @@ Generic trait declarations with associated types, associated-type
 constructors and supertraits are emitted into stubs.
 
 Public structs record an `abi` policy in the module interface. The default is
-`resilient`; `@abi(frozen)` marks a struct whose field order/layout is stable
+`resilient`; generic structs currently require `@abi(frozen)` because generic
+resilient accessors would need per-instantiation symbols. `@abi(frozen)` marks a struct whose field order/layout is stable
 and therefore consumable from a source-less binary module. Explicit
 `@abi(resilient)` structs expose scalar, Copy and non-Copy fields through
 stable accessor symbols (`saq_resilient_get_...` and `saq_resilient_set_...`),

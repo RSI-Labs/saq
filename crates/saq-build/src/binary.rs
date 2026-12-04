@@ -115,6 +115,83 @@ pub fn load(root: &Path) -> Result<Option<(BinaryManifest, Vec<BinaryModule>)>, 
 /// Generate a declaration-only Saq module from an interface. Function IDs and
 /// therefore `saq_f_<hash>` symbols match the defining module, so calls resolve
 /// to the precompiled object's symbols without source.
+
+struct GenericParameterSpec<'a> {
+    owner: &'a str,
+    name: &'a str,
+    generics: &'a [String],
+    const_params: &'a [String],
+    constructor_params: &'a [(String, usize)],
+    lifetime_bounds: &'a [(String, String)],
+    trait_bounds: &'a [(String, Vec<String>, String)],
+    higher_ranked_bounds: &'a [(String, Vec<String>, String)],
+}
+
+fn render_generic_parameters(spec: GenericParameterSpec<'_>) -> Result<String, String> {
+    let mut parameters = Vec::new();
+    for generic in spec.generics {
+        if let Some(lifetime) = generic.strip_prefix('\'') {
+            let bounds = spec
+                .lifetime_bounds
+                .iter()
+                .filter(|(name, _)| name == lifetime)
+                .map(|(_, bound)| format!("'{bound}"))
+                .collect::<Vec<_>>();
+            if bounds.is_empty() {
+                parameters.push(generic.clone());
+            } else {
+                parameters.push(format!("'{lifetime}: {}", bounds.join(" + ")));
+            }
+        } else if let Some((_, arity)) = spec
+            .constructor_params
+            .iter()
+            .find(|(name, _)| name == generic)
+        {
+            if *arity == 0 {
+                return Err(format!(
+                    "binary {} `{}` has zero-arity constructor `{generic}`",
+                    spec.owner, spec.name
+                ));
+            }
+            parameters.push(format!("{generic}<{}>", vec!["_"; *arity].join(", ")));
+        } else if spec.const_params.iter().any(|name| name == generic) {
+            parameters.push(format!("const {generic}: usize"));
+        } else {
+            let mut bounds = spec
+                .trait_bounds
+                .iter()
+                .filter(|(param, _, _)| param == generic)
+                .map(|(_, _, trait_name)| trait_name.clone())
+                .collect::<Vec<_>>();
+            bounds.extend(
+                spec.higher_ranked_bounds
+                    .iter()
+                    .filter(|(param, _, _)| param == generic)
+                    .map(|(_, binders, trait_name)| {
+                        format!(
+                            "for<{}> {trait_name}",
+                            binders
+                                .iter()
+                                .map(|binder| format!("'{binder}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }),
+            );
+            if bounds.is_empty() {
+                parameters.push(generic.clone());
+            } else {
+                parameters.push(format!("{generic}: {}", bounds.join(" + ")));
+            }
+        }
+    }
+    Ok(if parameters.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", parameters.join(", "))
+    })
+}
+
 pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
     let mut source = format!("module {};\n", interface.module);
     for trait_def in &interface.traits {
@@ -219,9 +296,9 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
                 structure.name
             ));
         }
-        if !structure.generics.is_empty() {
+        if !structure.generics.is_empty() && structure.abi != "frozen" {
             return Err(format!(
-                "binary struct `{}` uses generics, which are not supported yet",
+                "binary struct `{}` is generic with a resilient ABI; generic accessors are not supported yet",
                 structure.name
             ));
         }
@@ -238,77 +315,36 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         }
         if structure.opaque {
             source.push_str("@abi(resilient)\n");
+        } else if structure.abi == "frozen" {
+            source.push_str("@abi(frozen)\n");
         }
-        source.push_str(&format!("export struct {} {{", structure.name));
+        let generics = render_generic_parameters(GenericParameterSpec {
+            owner: "struct",
+            name: &structure.name,
+            generics: &structure.generics,
+            const_params: &structure.const_params,
+            constructor_params: &structure.constructor_params,
+            lifetime_bounds: &structure.lifetime_bounds,
+            trait_bounds: &structure.trait_bounds,
+            higher_ranked_bounds: &structure.higher_ranked_bounds,
+        })?;
+        source.push_str(&format!("export struct {}{generics} {{", structure.name));
         for (field, ty) in &structure.fields {
             source.push_str(&format!(" {field}: {ty};"));
         }
         source.push_str(" }\n");
     }
     for enumeration in &interface.enums {
-        let mut parameters = Vec::new();
-        for generic in &enumeration.generics {
-            if let Some(lifetime) = generic.strip_prefix('\'') {
-                let bounds = enumeration
-                    .lifetime_bounds
-                    .iter()
-                    .filter(|(name, _)| name == lifetime)
-                    .map(|(_, bound)| format!("'{bound}"))
-                    .collect::<Vec<_>>();
-                if bounds.is_empty() {
-                    parameters.push(generic.clone());
-                } else {
-                    parameters.push(format!("'{lifetime}: {}", bounds.join(" + ")));
-                }
-            } else if let Some((_, arity)) = enumeration
-                .constructor_params
-                .iter()
-                .find(|(name, _)| name == generic)
-            {
-                if *arity == 0 {
-                    return Err(format!(
-                        "binary enum `{}` has zero-arity constructor `{generic}`",
-                        enumeration.name
-                    ));
-                }
-                parameters.push(format!("{generic}<{}>", vec!["_"; *arity].join(", ")));
-            } else if enumeration.const_params.iter().any(|name| name == generic) {
-                parameters.push(format!("const {generic}: usize"));
-            } else {
-                let mut bounds = enumeration
-                    .trait_bounds
-                    .iter()
-                    .filter(|(param, _, _)| param == generic)
-                    .map(|(_, _, trait_name)| trait_name.clone())
-                    .collect::<Vec<_>>();
-                bounds.extend(
-                    enumeration
-                        .higher_ranked_bounds
-                        .iter()
-                        .filter(|(param, _, _)| param == generic)
-                        .map(|(_, binders, trait_name)| {
-                            format!(
-                                "for<{}> {trait_name}",
-                                binders
-                                    .iter()
-                                    .map(|binder| format!("'{binder}"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        }),
-                );
-                if bounds.is_empty() {
-                    parameters.push(generic.clone());
-                } else {
-                    parameters.push(format!("{generic}: {}", bounds.join(" + ")));
-                }
-            }
-        }
-        let generics = if parameters.is_empty() {
-            String::new()
-        } else {
-            format!("<{}>", parameters.join(", "))
-        };
+        let generics = render_generic_parameters(GenericParameterSpec {
+            owner: "enum",
+            name: &enumeration.name,
+            generics: &enumeration.generics,
+            const_params: &enumeration.const_params,
+            constructor_params: &enumeration.constructor_params,
+            lifetime_bounds: &enumeration.lifetime_bounds,
+            trait_bounds: &enumeration.trait_bounds,
+            higher_ranked_bounds: &enumeration.higher_ranked_bounds,
+        })?;
         source.push_str(&format!("export enum {}{generics} {{\n", enumeration.name));
         for (variant, fields) in &enumeration.variants {
             if fields.is_empty() {

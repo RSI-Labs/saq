@@ -136,6 +136,10 @@ pub struct InterfaceStruct {
     pub fields: Vec<(String, String)>,
     pub generics: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub const_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constructor_params: Vec<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifetime_bounds: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub higher_ranked_bounds: Vec<(String, Vec<String>, String)>,
@@ -1103,6 +1107,20 @@ impl ModuleInterface {
                     .map(|generic| match generic.kind {
                         GenericKind::Lifetime => format!("'{}", generic.name),
                         _ => generic.name.clone(),
+                    })
+                    .collect(),
+                const_params: structure
+                    .generics
+                    .iter()
+                    .filter(|generic| matches!(generic.kind, GenericKind::Const(_)))
+                    .map(|generic| generic.name.clone())
+                    .collect(),
+                constructor_params: structure
+                    .generics
+                    .iter()
+                    .filter_map(|generic| match generic.kind {
+                        GenericKind::Constructor(arity) => Some((generic.name.clone(), arity)),
+                        _ => None,
                     })
                     .collect(),
                 lifetime_bounds: lifetime_bounds(&structure.generics),

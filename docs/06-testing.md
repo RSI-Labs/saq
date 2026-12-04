@@ -407,7 +407,7 @@ linked binaries; the canonical native conformance run is `saq test .` inside
 `scripts/check.sh`. Last verified result:
 
 ```text
-cargo test --workspace -- --test-threads=1  -> 269 passed, 0 failed, 1 ignored
+cargo test --workspace -- --test-threads=1  -> 270 passed, 0 failed, 1 ignored
 ./target/debug/saq test .                    -> 64 passed, 0 failed
 scripts/check.sh                             -> check: all green
 ```
@@ -442,7 +442,7 @@ This verifies the full pipeline instead of stopping at IR generation.
 | lsp | 10 (diagnostics, cross-module, framing, definition/hover, definition framing, rename, workspace symbols, document symbols, formatting + unknown URI) |
 | doc | 3 (render, empty/malformed, all-case render) |
 | cli | 6 (fmt, fmt options, fmt wrapping, lsp, doc and cross-target IR process tests) |
-| **Total test functions** | 270 Rust test functions (269 passed, 1 native-conformance runner ignored) + 64 native conformance programs + 101 diagnostic cases + fuzz |
+| **Total test functions** | 271 Rust test functions (270 passed, 1 native-conformance runner ignored) + 64 native conformance programs + 101 diagnostic cases + fuzz |
 
 The formatter is token-based over `saq-lexer` spans and preserves doc comments.
 `saq fmt --check` exits non-zero on unformatted files; the fmt tests assert

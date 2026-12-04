@@ -247,15 +247,16 @@ The binary module's action key includes the interface hash, object hash,
 ABI/compiler metadata, target and optimization. The current stub generator
 supports non-generic functions, erased-ABI generic functions, generic and
 non-generic trait declarations with associated types and supertraits,
-exported consts with a serialized value, `@abi(frozen)`
-structs, and explicit `@abi(resilient)` structs with ownership-aware
-getter/setter accessors. Generic functions expose either the erased dictionary
+exported consts with a serialized value, `@abi(frozen)` structs including
+generic frozen structs, and explicit `@abi(resilient)` non-generic structs with
+ownership-aware getter/setter accessors. Generic functions expose either the erased dictionary
 ABI or a set of concrete monomorphizations recorded in the interface; consumers
-may only call exported instantiations. Generic and non-generic enums are
-emitted with their type/lifetime/const/constructor parameters; consts without
-a serialized value and unknown field types are rejected with `B131`; a missing
-monomorphization, zero-arity associated-type constructor metadata and
-zero-arity enum constructor parameters are also rejected with `B131`. Public structs default to `resilient` in the
+may only call exported instantiations. Generic and non-generic enums
+are emitted with their type/lifetime/const/constructor parameters; generic
+structs are emitted when frozen. Consts without a serialized value and unknown
+field types are rejected with `B131`; a missing monomorphization, a generic
+resilient struct, zero-arity associated-type constructor metadata and zero-arity
+enum/struct constructor parameters are also rejected with `B131`. Public structs default to `resilient` in the
 interface, so binary packaging requires an explicit `@abi(frozen)`.
 
 ## Concurrency
