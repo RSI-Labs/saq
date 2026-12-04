@@ -256,20 +256,6 @@ fn run_program(
     })
 }
 
-fn default_sandbox_profile(root: &std::path::Path, work: &std::path::Path) -> std::path::PathBuf {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let path = work.join("saq-default.sandbox");
-    let profile = format!(
-        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath \"{}\"))\n",
-        root.display()
-    );
-    if let Err(error) = std::fs::write(&path, profile) {
-        eprintln!("cannot write sandbox profile {}: {error}", path.display());
-        std::process::exit(1);
-    }
-    path
-}
-
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -408,18 +394,7 @@ fn main() {
                 if result.has_errors() {
                     fail(&result.diagnostics, &project.units());
                 }
-                let profile = if let Some(profile) = sandbox.clone() {
-                    Some(profile)
-                } else if project.requires_sandbox() {
-                    Some(
-                        project
-                            .sandbox_profile_path()
-                            .unwrap_or_else(|| default_sandbox_profile(&project.root, work.path())),
-                    )
-                } else {
-                    None
-                };
-                let status = run_program(&executable, profile.as_deref());
+                let status = run_program(&executable, sandbox.as_deref());
                 std::process::exit(status.code().unwrap_or(1));
             }
             let options = options(&opt, &contracts);

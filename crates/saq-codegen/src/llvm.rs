@@ -1028,6 +1028,23 @@ impl<'a> Backend<'a> {
             self.abi.attribute_suffix()
         );
         let _ = writeln!(out, "entry:");
+        if let Some(profile) = self.options.sandbox_profile.clone() {
+            if !profile.is_empty() {
+                let symbol = "@.saq_sandbox_profile";
+                self.globals.push_str(&format!(
+                    "{symbol} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                    profile.len(),
+                    escape_llvm_bytes(profile.as_bytes())
+                ));
+                self.declarations
+                    .insert("declare void @saq_sandbox_apply(ptr, i64)".into());
+                let _ = writeln!(
+                    out,
+                    "  call void @saq_sandbox_apply(ptr {symbol}, i64 {})",
+                    profile.len()
+                );
+            }
+        }
         if entry.is_async {
             let _ = writeln!(out, "  %task = call ptr @{entry_symbol}()");
             let _ = writeln!(out, "  %box = call ptr @saq_task_block_on(ptr %task)");

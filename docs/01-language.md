@@ -644,10 +644,13 @@ untrusted = ["third_party"]
 profile = "sandbox.sb"
 ```
 
-`saq run` detects these declarations and executes the compiled program through
-`/usr/bin/sandbox-exec`. A missing profile generates a conservative default
-that denies network access and file writes outside the project root; unknown
-dependency names report `B133`.
+When these declarations are present the build embeds the profile into the
+entry wrapper and the generated `main` calls `sandbox_init` before user code
+runs, so executing the build artifact directly is sandboxed as well. A missing
+profile generates a conservative default that denies network access and file
+writes outside the project root; unknown dependency names report `B133`.
+`saq run --sandbox <profile>` can additionally wrap the process with
+`sandbox-exec`.
 `std.shared` uses POSIX `shm_open`/`mmap` and supports cross-process `i64`
 slots; `std.net` provides blocking TCP client connect/send/recv/close and
 server listen/accept, UDP socket/bind/send/recv/close using `getaddrinfo` and

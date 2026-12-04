@@ -83,6 +83,23 @@ fn run_applies_manifest_sandbox_to_untrusted_dependencies() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "true\nfalse\n");
     assert_eq!(fs::read_to_string(allowed.join("ok.txt")).unwrap(), "ok");
     assert!(!root.join("denied.txt").exists());
+
+    fs::remove_file(allowed.join("ok.txt")).unwrap();
+    let executable = root.join("app-sandboxed");
+    let build = Command::new(env!("CARGO_BIN_EXE_saq"))
+        .arg("build")
+        .arg(&root)
+        .arg("-o")
+        .arg(&executable)
+        .env("SAQ_CACHE_DIR", root.join(".cache"))
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let direct = Command::new(&executable).output().unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    assert_eq!(String::from_utf8_lossy(&direct.stdout), "true\nfalse\n");
+    assert_eq!(fs::read_to_string(allowed.join("ok.txt")).unwrap(), "ok");
+    assert!(!root.join("denied.txt").exists());
 }
 
 #[test]

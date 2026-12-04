@@ -1486,6 +1486,27 @@ long long saq_std_thread_join(void *raw) {
 }
 
 #if defined(__APPLE__)
+void saq_sandbox_apply(const char *profile, unsigned long long length) {
+    char *text = (char *)malloc((size_t)length + 1);
+    if (text == NULL) {
+        return;
+    }
+    memcpy(text, profile, (size_t)length);
+    text[length] = '\0';
+    char *error = NULL;
+    if (sandbox_init(text, 0, &error) != 0) {
+        fputs("saq sandbox: ", stderr);
+        if (error != NULL) {
+            fputs(error, stderr);
+            sandbox_free_error(error);
+        }
+        fputc('\n', stderr);
+        free(text);
+        _exit(126);
+    }
+    free(text);
+}
+
 long long saq_std_sandbox_run(
     const char *profile,
     unsigned long long length,
@@ -1528,6 +1549,11 @@ long long saq_std_sandbox_run(
     return -1;
 }
 #else
+void saq_sandbox_apply(const char *profile, unsigned long long length) {
+    (void)profile;
+    (void)length;
+}
+
 long long saq_std_sandbox_run(
     const char *profile,
     unsigned long long length,

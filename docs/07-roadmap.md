@@ -113,7 +113,8 @@ client/server sessions (Network.framework, PKCS#12 server identities, system
 trust verification, handshake timeouts) are implemented on macOS. OS-level
 sandboxing is available through `std.sandbox.run(profile, task)`, which applies
 a Seatbelt profile in a forked child before running a Saq task, and through
-`[security] untrusted`/`profile` + `saq run` for whole-process isolation.
+`[security] untrusted`/`profile` with an embedded entry-wrapper sandbox for
+whole-process isolation.
 
 ### Registry, lockfile, signatures and vendor
 

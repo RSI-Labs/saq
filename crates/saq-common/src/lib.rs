@@ -426,6 +426,10 @@ pub struct CompileOptions {
     /// version, allowing ABI-compatible artifacts to be shared across releases.
     #[serde(default)]
     pub shared_abi: bool,
+    /// Seatbelt profile embedded into the generated entry wrapper. Applied at
+    /// process start before `main` runs.
+    #[serde(default)]
+    pub sandbox_profile: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -440,6 +444,7 @@ impl Default for CompileOptions {
             allowed_effects: Vec::new(),
             denied_effects: Vec::new(),
             shared_abi: false,
+            sandbox_profile: None,
         }
     }
 }

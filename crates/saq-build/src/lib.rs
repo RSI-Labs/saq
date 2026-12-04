@@ -531,6 +531,12 @@ impl Project {
         options.allowed_effects = self.build.allowed_effects.clone();
         options.denied_effects = self.build.denied_effects.clone();
         options.shared_abi = self.build.shared_abi;
+        if self.requires_sandbox() {
+            options.sandbox_profile = Some(match self.sandbox_profile_path() {
+                Some(path) => fs::read_to_string(path).unwrap_or_default(),
+                None => default_sandbox_profile(&self.root),
+            });
+        }
         options
     }
 
@@ -1155,6 +1161,14 @@ fn binary_action_key(binary: &binary::BinaryModule, object_hash: &str) -> String
     ])
 }
 
+pub fn default_sandbox_profile(root: &Path) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    format!(
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath \"{}\"))\n",
+        root.display()
+    )
+}
+
 fn module_action_key(
     module: &str,
     source_hash: &str,
@@ -1173,6 +1187,11 @@ fn module_action_key(
         options.contracts.as_str().to_string(),
         options.denied_effects.join(","),
         options.allowed_effects.join(","),
+        options
+            .sandbox_profile
+            .as_deref()
+            .unwrap_or_default()
+            .to_string(),
     ];
     parts.extend(dependencies.iter().cloned());
     hash_parts(parts)
