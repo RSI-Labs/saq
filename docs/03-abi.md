@@ -120,8 +120,9 @@ The stable boundary records types by structural spelling. Current native layout:
 
 Exported constants carry their type and serialized literal value in the module
 interface so source-less consumers can inline them. Enums are exposed by
-variant name/order and payload field types; generic enums are not yet part of
-the binary-module ABI. Generic functions use one of two stable paths:
+variant name/order, payload field types and generic parameters (type, lifetime,
+const and constructor parameters); source-less consumers recompute the layout
+from the imported definition and their own type arguments. Generic functions use one of two stable paths:
 
 - erased dictionary ABI: the interface records `erased_symbol` and
   `dictionary_layout`, and the stub carries `@erased`;

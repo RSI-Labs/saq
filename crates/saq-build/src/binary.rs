@@ -246,13 +246,70 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         source.push_str(" }\n");
     }
     for enumeration in &interface.enums {
-        if !enumeration.generics.is_empty() {
-            return Err(format!(
-                "binary enum `{}` uses generics, which are not supported yet",
-                enumeration.name
-            ));
+        let mut parameters = Vec::new();
+        for generic in &enumeration.generics {
+            if let Some(lifetime) = generic.strip_prefix('\'') {
+                let bounds = enumeration
+                    .lifetime_bounds
+                    .iter()
+                    .filter(|(name, _)| name == lifetime)
+                    .map(|(_, bound)| format!("'{bound}"))
+                    .collect::<Vec<_>>();
+                if bounds.is_empty() {
+                    parameters.push(generic.clone());
+                } else {
+                    parameters.push(format!("'{lifetime}: {}", bounds.join(" + ")));
+                }
+            } else if let Some((_, arity)) = enumeration
+                .constructor_params
+                .iter()
+                .find(|(name, _)| name == generic)
+            {
+                if *arity == 0 {
+                    return Err(format!(
+                        "binary enum `{}` has zero-arity constructor `{generic}`",
+                        enumeration.name
+                    ));
+                }
+                parameters.push(format!("{generic}<{}>", vec!["_"; *arity].join(", ")));
+            } else if enumeration.const_params.iter().any(|name| name == generic) {
+                parameters.push(format!("const {generic}: usize"));
+            } else {
+                let mut bounds = enumeration
+                    .trait_bounds
+                    .iter()
+                    .filter(|(param, _, _)| param == generic)
+                    .map(|(_, _, trait_name)| trait_name.clone())
+                    .collect::<Vec<_>>();
+                bounds.extend(
+                    enumeration
+                        .higher_ranked_bounds
+                        .iter()
+                        .filter(|(param, _, _)| param == generic)
+                        .map(|(_, binders, trait_name)| {
+                            format!(
+                                "for<{}> {trait_name}",
+                                binders
+                                    .iter()
+                                    .map(|binder| format!("'{binder}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }),
+                );
+                if bounds.is_empty() {
+                    parameters.push(generic.clone());
+                } else {
+                    parameters.push(format!("{generic}: {}", bounds.join(" + ")));
+                }
+            }
         }
-        source.push_str(&format!("export enum {} {{\n", enumeration.name));
+        let generics = if parameters.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", parameters.join(", "))
+        };
+        source.push_str(&format!("export enum {}{generics} {{\n", enumeration.name));
         for (variant, fields) in &enumeration.variants {
             if fields.is_empty() {
                 source.push_str(&format!("    {variant},\n"));

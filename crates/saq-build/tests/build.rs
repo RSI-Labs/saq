@@ -6193,3 +6193,134 @@ export fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn consumes_binary_module_with_generic_enums() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep_root = dir.path().join("dep");
+    write(
+        &dep_root.join("saq.toml"),
+        r#"[package]
+name = "enumlib"
+version = "0.1.0"
+entry = "src/enums.saq"
+
+[build]
+optimization = "O2"
+"#,
+    );
+    write(
+        &dep_root.join("src/enums.saq"),
+        r#"module lib.genum;
+export enum Maybe<T> {
+    Nothing,
+    Just(T),
+    Pair { first: T, second: T },
+}
+export fn make(value: i64) -> Maybe<i64> effect pure {
+    return Maybe.Just(value);
+}
+"#,
+    );
+    let dep_project = Project::load(&dep_root).unwrap();
+    let dep_options = dep_project.options();
+    let compiled = saq_driver::compile_units(dep_project.units(), &dep_options);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let program = compiled.program.expect("library program");
+    let interface = saq_semantic::interface::ModuleInterface::from_program(&program, "lib.genum");
+    let json: serde_json::Value = serde_json::from_str(&interface.to_json()).unwrap();
+    let maybe = json["enums"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["name"] == "Maybe")
+        .expect("Maybe interface");
+    assert_eq!(maybe["generics"], serde_json::json!(["T"]), "{json}");
+    let codegen = saq_codegen::generate_module(&program, &dep_options, Some("lib.genum"));
+    assert!(!codegen.has_errors(), "{:?}", codegen.diagnostics);
+    let bin_dir = dep_root.join(".saq/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let interface_path = bin_dir.join("lib.genum.json");
+    fs::write(&interface_path, interface.to_json()).unwrap();
+    saq_codegen::compile_object(
+        &codegen.ir,
+        &bin_dir.join("lib.genum.o"),
+        dep_options.optimization,
+        &[],
+    )
+    .unwrap();
+    write(
+        &bin_dir.join("manifest.json"),
+        &serde_json::json!({
+            "abi_version": saq_common::ABI_VERSION,
+            "compiler_version": saq_common::compiler_version(),
+            "target": saq_common::Target::host().triple,
+            "optimization": "O2",
+            "modules": [{
+                "module": "lib.genum",
+                "interface": "lib.genum.json",
+                "object": "lib.genum.o"
+            }]
+        })
+        .to_string(),
+    );
+
+    let app_root = dir.path().join("app");
+    write(
+        &app_root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+enumlib = { path = "../dep" }
+"#,
+    );
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.genum;
+fn describe(value: lib.genum.Maybe<i64>) -> void effect [io] {
+    match value {
+        lib.genum.Maybe.Nothing => { print(0); },
+        lib.genum.Maybe.Just(number) => { print(number); },
+        lib.genum.Maybe.Pair { first, second } => { print(first + second); },
+    }
+    print("\n");
+}
+export fn main() -> i64 {
+    describe(lib.genum.make(7));
+    describe(lib.genum.Maybe.Pair { first: 1, second: 2 });
+    return 0;
+}
+"#,
+    );
+    fs::remove_file(dep_root.join("src/enums.saq")).unwrap();
+    let mut app_project = Project::load(&app_root).unwrap();
+    let executable = app_root.join("app");
+    let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "7\n3\n");
+
+    let mut interface: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&interface_path).unwrap()).unwrap();
+    let maybe = interface["enums"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|value| value["name"] == "Maybe")
+        .unwrap();
+    maybe["generics"] = serde_json::json!(["T", "F"]);
+    maybe["constructor_params"] = serde_json::json!([["F", 0]]);
+    fs::write(&interface_path, interface.to_string()).unwrap();
+    let error = match Project::load(&app_root) {
+        Ok(_) => panic!("zero-arity enum constructor must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "B131"),
+        "zero-arity enum constructor was accepted: {error:?}"
+    );
+    let _ = executable;
+}
