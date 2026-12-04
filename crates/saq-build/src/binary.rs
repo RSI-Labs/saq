@@ -301,7 +301,7 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
             && structure
                 .fields
                 .iter()
-                .any(|(_, ty)| !is_scalar_accessor_type(ty))
+                .any(|(_, ty)| !is_known_accessor_type(ty, interface))
         {
             return Err(format!(
                 "binary struct `{}` has a field type without a scalar accessor ABI",
@@ -466,6 +466,16 @@ pub fn stub_source(interface: &ModuleInterface) -> Result<String, String> {
         ));
     }
     Ok(source)
+}
+
+fn is_known_accessor_type(ty: &str, interface: &ModuleInterface) -> bool {
+    is_scalar_accessor_type(ty)
+        || interface.structs.iter().any(|structure| {
+            ty == structure.name || ty.starts_with(&format!("{}<", structure.name))
+        })
+        || interface.enums.iter().any(|enumeration| {
+            ty == enumeration.name || ty.starts_with(&format!("{}<", enumeration.name))
+        })
 }
 
 fn is_scalar_accessor_type(ty: &str) -> bool {

@@ -6603,3 +6603,117 @@ export fn main() -> i64 {
         result.diagnostics
     );
 }
+
+#[test]
+fn consumes_binary_module_with_nested_resilient_accessors() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep_root = dir.path().join("dep");
+    write(
+        &dep_root.join("saq.toml"),
+        r#"[package]
+name = "nestlib"
+version = "0.1.0"
+entry = "src/nest.saq"
+
+[build]
+optimization = "O2"
+"#,
+    );
+    write(
+        &dep_root.join("src/nest.saq"),
+        r#"module lib.nested;
+@abi(resilient)
+export struct Inner {
+    value: i64;
+}
+@abi(resilient)
+export struct Outer {
+    inner: Inner;
+    label: string;
+}
+export fn make(value: i64) -> Outer effect pure {
+    return Outer { inner: Inner { value: value }, label: "old" };
+}
+"#,
+    );
+    let dep_project = Project::load(&dep_root).unwrap();
+    let dep_options = dep_project.options();
+    let compiled = saq_driver::compile_units(dep_project.units(), &dep_options);
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    let program = compiled.program.expect("library program");
+    let interface = saq_semantic::interface::ModuleInterface::from_program(&program, "lib.nested");
+    let codegen = saq_codegen::generate_module(&program, &dep_options, Some("lib.nested"));
+    assert!(!codegen.has_errors(), "{:?}", codegen.diagnostics);
+    assert!(
+        codegen
+            .ir
+            .contains("saq_resilient_ref_lib_nested_Outer_inner"),
+        "nested field ref accessor missing from library IR"
+    );
+    let bin_dir = dep_root.join(".saq/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("lib.nested.json"), interface.to_json()).unwrap();
+    saq_codegen::compile_object(
+        &codegen.ir,
+        &bin_dir.join("lib.nested.o"),
+        dep_options.optimization,
+        &[],
+    )
+    .unwrap();
+    write(
+        &bin_dir.join("manifest.json"),
+        &serde_json::json!({
+            "abi_version": saq_common::ABI_VERSION,
+            "compiler_version": saq_common::compiler_version(),
+            "target": saq_common::Target::host().triple,
+            "optimization": "O2",
+            "modules": [{
+                "module": "lib.nested",
+                "interface": "lib.nested.json",
+                "object": "lib.nested.o"
+            }]
+        })
+        .to_string(),
+    );
+    fs::remove_file(dep_root.join("src/nest.saq")).unwrap();
+
+    let app_root = dir.path().join("app");
+    write(
+        &app_root.join("saq.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+entry = "src/main.saq"
+
+[dependencies]
+nestlib = { path = "../dep" }
+"#,
+    );
+    write(
+        &app_root.join("src/main.saq"),
+        r#"module app.main;
+import lib.nested;
+export fn main() -> i64 {
+    let mut outer = lib.nested.make(3);
+    print(outer.inner.value);
+    print("\n");
+    outer.inner.value = 9;
+    print(outer.inner.value);
+    print("\n");
+    let outer2 = lib.nested.make(4);
+    let inner = outer2.inner;
+    print(inner.value);
+    print("\n");
+    let outer3 = lib.nested.make(5);
+    print(outer3.label);
+    print("\n");
+    return 0;
+}
+"#,
+    );
+    let mut app_project = Project::load(&app_root).unwrap();
+    let executable = app_root.join("app");
+    let result = app_project.build(Some(executable.clone()), &local_options(&app_root));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    assert_eq!(run(&executable), "3\n9\n4\nold\n");
+}

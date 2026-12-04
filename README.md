@@ -108,7 +108,7 @@ local = { path = "../local", version = "0.1.0" }
 - stdlib 提供 atomic（`std.atomic.new/load/store/add/swap/compare_exchange`）、process（`std.process.id/run/exit`）、shared memory（`std.shared.create/open/read/write/close/unlink`）和 network API：阻塞 TCP/UDP、nonblocking `set_nonblocking/wait_readable/wait_writable/try_send/try_recv/connect_timeout`，以及基于 Network.framework 的 TLS `tls_server/tls_accept/tls_connect/tls_connect_insecure/tls_send/tls_recv/tls_close`（PKCS#12 证书、系统信任链校验、握手超时；close 会取消 session/listener 并在回调队列上释放 Network.framework 对象）；使用 C11 atomics / POSIX shm / getaddrinfo+socket，effects 为 `[sync]`/`[process]`/`[network]`；
 - stdlib 提供文件 I/O（`std.io.read_file/write_file/file_exists`）、OS thread（`std.thread.spawn/join`）、channel（`std.sync.channel/send/recv`）和 mutex（`std.sync.mutex/lock/unlock`），使用 macOS/POSIX runtime，effects 为 `[io]`/`[thread]`/`[sync]`；
 - 模块 interface 写入 `.saq/interfaces/<module>.json`，包含稳定 symbol、类型、effects、contract 标记、drop specialization 元数据和 ABI version；
-- 支持显式 `@abi(resilient)` 的 ownership-aware getter/setter ABI：跨模块字段读取/赋值通过 `saq_resilient_get_*` / `saq_resilient_set_*`，支持 scalar、Copy 非标量和 non-Copy 字段（如 `string`）；getter 对 non-Copy 字段执行 move 并清零源字段，setter 先 drop 旧值再写入；source-less binary module 可直接消费；未显式标注或未知字段类型以 B131 拒绝；
+- 支持显式 `@abi(resilient)` 的 ownership-aware getter/setter ABI：跨模块字段读取/赋值通过 `saq_resilient_get_*` / `saq_resilient_set_*`，支持 scalar、Copy 非标量、non-Copy 字段（如 `string`）以及嵌套 resilient struct 字段；getter 对 non-Copy 字段执行 move 并清零源字段，setter 先 drop 旧值再写入；嵌套访问通过 `saq_resilient_ref_*` 获取字段地址，支持 `outer.inner.value` 读写；source-less binary module 可直接消费；未显式标注或未知字段类型以 B131 拒绝；
 - 支持 source-less binary package：dependency 可提供 `.saq/bin/manifest.json` + interface JSON + object；consumer 从 interface 生成 declaration-only stub，校验 ABI version/target 后直接链接 object，不读取 library 源码；支持 non-generic functions、ERASED generic functions、exported-monomorphization generic functions、generic/non-generic trait declarations（含 associated types、associated-type constructors 和 supertraits）、generic frozen struct、generic resilient struct（按导出实例生成 accessor）、generic/non-generic enum 和带序列化值的 exported const；struct 需显式 `@abi(frozen)` 或 `@abi(resilient)`；
 - `--server URL` 时先查全局构建服务器 artifact，miss 后本地编译并上报 object 与依赖引用；
 - 默认 cache 路径是全局的，多个仓库共享同一个 action namespace；
@@ -207,7 +207,7 @@ fn main() -> i64 { print(42); print("\n"); return 0; }
 或单独：
 
 ```bash
-cargo test --workspace -- --test-threads=1   # 274 passed, 1 ignored
+cargo test --workspace -- --test-threads=1   # 275 passed, 1 ignored
 ./target/debug/saq test .                    # 64 passed
 ```
 

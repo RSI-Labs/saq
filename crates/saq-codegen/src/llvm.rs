@@ -266,6 +266,16 @@ impl<'a> Backend<'a> {
                         "  store {field_ty} %value, ptr %field\n  ret void\n}}\n"
                     ));
                     self.definitions.push_str(&setter_body);
+
+                    let ref_symbol = resilient_ref_symbol(
+                        &structure.module,
+                        &structure.name,
+                        &field.name,
+                        &args,
+                    );
+                    self.definitions.push_str(&format!(
+                        "define ptr @{ref_symbol}(ptr %self){{\nentry:\n  %field = getelementptr inbounds {struct_ty}, ptr %self, i32 0, i32 {index}\n  ret ptr %field\n}}\n"
+                    ));
                 }
             }
         }
@@ -4051,6 +4061,40 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 .ok_or_else(|| format!("unknown local {slot}")),
             HirExprKind::Field { base, index, .. } => {
                 let base_addr = self.materialize_addr(base)?;
+                let resolved = self.resolve_ty(&base.ty);
+                if let Ty::Struct(path) = &resolved {
+                    if let Some(structure) = self
+                        .backend
+                        .program
+                        .structs
+                        .get(&format!("{}::{}", path.module, path.name))
+                    {
+                        if structure.explicit_resilient
+                            && !self
+                                .backend
+                                .local_module
+                                .as_deref()
+                                .map(|module| module == structure.module)
+                                .unwrap_or(false)
+                        {
+                            let Some(field) = structure.fields.get(*index) else {
+                                return Err("unknown resilient field".into());
+                            };
+                            let symbol = resilient_ref_symbol(
+                                &structure.module,
+                                &structure.name,
+                                &field.name,
+                                &path.args,
+                            );
+                            self.backend
+                                .declarations
+                                .insert(format!("declare ptr @{symbol}(ptr)"));
+                            let name = self.temp();
+                            self.emit(&format!("{name} = call ptr @{symbol}(ptr {base_addr})"));
+                            return Ok(name);
+                        }
+                    }
+                }
                 let base_ty = layout::llvm_ty(self.backend.program, &base.ty, &self.subst)?;
                 let name = self.temp();
                 self.emit(&format!(
@@ -4885,6 +4929,39 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
             HirPlace::Field { base, index } => {
                 let base_addr = self.gen_place_addr_place(base)?;
                 let base_ty = self.place_ty(base)?;
+                if let Ty::Struct(path) = &base_ty {
+                    if let Some(structure) = self
+                        .backend
+                        .program
+                        .structs
+                        .get(&format!("{}::{}", path.module, path.name))
+                    {
+                        if structure.explicit_resilient
+                            && !self
+                                .backend
+                                .local_module
+                                .as_deref()
+                                .map(|module| module == structure.module)
+                                .unwrap_or(false)
+                        {
+                            let Some(field) = structure.fields.get(*index) else {
+                                return Err("unknown resilient field".into());
+                            };
+                            let symbol = resilient_ref_symbol(
+                                &structure.module,
+                                &structure.name,
+                                &field.name,
+                                &path.args,
+                            );
+                            self.backend
+                                .declarations
+                                .insert(format!("declare ptr @{symbol}(ptr)"));
+                            let name = self.temp();
+                            self.emit(&format!("{name} = call ptr @{symbol}(ptr {base_addr})"));
+                            return Ok(name);
+                        }
+                    }
+                }
                 let llvm_ty = layout::llvm_ty(self.backend.program, &base_ty, &self.subst)?;
                 let name = self.temp();
                 self.emit(&format!(
@@ -7417,6 +7494,24 @@ fn float_constant(value: f64, ty: &Ty) -> Result<String, String> {
 fn resilient_accessor_symbol(module: &str, name: &str, field: &str, args: &[Ty]) -> String {
     let base = format!(
         "saq_resilient_get_{}_{}_{}",
+        mangle_module(module),
+        sanitize(name),
+        sanitize(field)
+    );
+    if args.is_empty() {
+        base
+    } else {
+        let suffix = instantiation_suffix(args, &[]);
+        format!(
+            "{base}_g{}",
+            &saq_common::hash_bytes(suffix.as_bytes())[..8]
+        )
+    }
+}
+
+fn resilient_ref_symbol(module: &str, name: &str, field: &str, args: &[Ty]) -> String {
+    let base = format!(
+        "saq_resilient_ref_{}_{}_{}",
         mangle_module(module),
         sanitize(name),
         sanitize(field)

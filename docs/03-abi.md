@@ -141,7 +141,10 @@ Public structs record an `abi` policy in the module interface. The default is
 `@abi(resilient)` with per-instantiation accessor symbols. The interface lists
 `accessor_monomorphizations` such as `["i64,|"]`, and the defining object
 exports `saq_resilient_get_<module>_<name>_<field>_g<hash>` /
-`saq_resilient_set_<...>` entries for those instances. `@abi(frozen)` marks a struct whose field order/layout is stable
+`saq_resilient_set_<...>` entries for those instances. Each field also has
+`saq_resilient_ref_<module>_<name>_<field>` (optionally `_g<hash>`) returning
+the field address, which lets consumers lower nested paths such as
+`outer.inner.value` to accessor calls instead of fixed offsets. `@abi(frozen)` marks a struct whose field order/layout is stable
 and therefore consumable from a source-less binary module. Explicit
 `@abi(resilient)` structs expose scalar, Copy and non-Copy fields through
 stable accessor symbols (`saq_resilient_get_...` and `saq_resilient_set_...`),
