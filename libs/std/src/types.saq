@@ -1,0 +1,9 @@
+module std.types;
+
+export fn size_of<T>() -> usize effect pure {
+    return size_of<T>();
+}
+
+export fn type_size<T>() -> usize effect pure {
+    return size_of<T>();
+}

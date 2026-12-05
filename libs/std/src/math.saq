@@ -12,6 +12,45 @@ export fn max_i64(a: i64, b: i64) -> i64 effect pure {
     return max(a, b);
 }
 
+export fn clamp_i64(value: i64, low: i64, high: i64) -> i64 effect pure {
+    return min(max(value, low), high);
+}
+
+export fn pow_i64(base: i64, exponent: i64) -> i64 effect pure {
+    let mut acc: i64 = 1;
+    let mut e: i64 = exponent;
+    let mut b: i64 = base;
+    while e > 0 {
+        if e % 2 == 1 {
+            acc = acc * b;
+        }
+        b = b * b;
+        e = e / 2;
+    }
+    return acc;
+}
+
+export fn gcd_i64(a: i64, b: i64) -> i64 effect pure {
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    if x < 0 { x = -x; }
+    if y < 0 { y = -y; }
+    while y != 0 {
+        let t: i64 = y;
+        y = x % y;
+        x = t;
+    }
+    return x;
+}
+
+export fn lcm_i64(a: i64, b: i64) -> i64 effect pure {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let g: i64 = gcd_i64(a, b);
+    return a / g * b;
+}
+
 export fn sqrt_f64(value: f64) -> f64 effect pure {
     return sqrt(value);
 }
@@ -22,4 +61,98 @@ export fn floor_f64(value: f64) -> f64 effect pure {
 
 export fn ceil_f64(value: f64) -> f64 effect pure {
     return ceil(value);
+}
+
+export fn abs_f64(value: f64) -> f64 effect pure {
+    if value < 0.0 {
+        return -value;
+    }
+    return value;
+}
+
+export fn min_f64(a: f64, b: f64) -> f64 effect pure {
+    if a < b { return a; }
+    return b;
+}
+
+export fn max_f64(a: f64, b: f64) -> f64 effect pure {
+    if a > b { return a; }
+    return b;
+}
+
+export fn sin_f64(value: f64) -> f64 effect pure {
+    return __sin(value);
+}
+
+export fn cos_f64(value: f64) -> f64 effect pure {
+    return __cos(value);
+}
+
+export fn tan_f64(value: f64) -> f64 effect pure {
+    return __tan(value);
+}
+
+export fn exp_f64(value: f64) -> f64 effect pure {
+    return __exp(value);
+}
+
+export fn log_f64(value: f64) -> f64 effect pure {
+    return __log(value);
+}
+
+export fn pow_f64(base: f64, exponent: f64) -> f64 effect pure {
+    return __pow_f64(base, exponent);
+}
+
+export struct Complex {
+    re: f64;
+    im: f64;
+}
+
+export fn complex_new(re: f64, im: f64) -> Complex effect pure {
+    return Complex { re: re, im: im };
+}
+
+export fn complex_add(a: Complex, b: Complex) -> Complex effect pure {
+    return Complex { re: a.re + b.re, im: a.im + b.im };
+}
+
+export fn complex_sub(a: Complex, b: Complex) -> Complex effect pure {
+    return Complex { re: a.re - b.re, im: a.im - b.im };
+}
+
+export fn complex_mul(a: Complex, b: Complex) -> Complex effect pure {
+    return Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re };
+}
+
+export fn complex_abs(a: Complex) -> f64 effect pure {
+    return sqrt(a.re * a.re + a.im * a.im);
+}
+
+export fn complex_conjugate(a: Complex) -> Complex effect pure {
+    return Complex { re: a.re, im: -a.im };
+}
+
+export fn factorial_i64(value: i64) -> i64 effect pure {
+    if value < 0 {
+        return 0;
+    }
+    if value > 20 {
+        return 0;
+    }
+    let mut acc: i64 = 1;
+    let mut i: i64 = 2;
+    while i <= value {
+        acc = acc * i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+export fn is_even_i64(value: i64) -> bool effect pure {
+    return value % 2 == 0;
+}
+
+export fn is_odd_i64(value: i64) -> bool effect pure {
+    return value % 2 != 0;
 }

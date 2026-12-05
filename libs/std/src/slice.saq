@@ -1,0 +1,27 @@
+module std.slice;
+
+export fn len<T>(slice: &[]T) -> usize effect pure {
+    return len(*slice);
+}
+
+export fn is_empty<T>(slice: &[]T) -> bool effect pure {
+    return len(*slice) == 0;
+}
+
+export fn get<T>(slice: &[]T, index: usize) -> T effect pure {
+    return (*slice)[index];
+}
+
+export fn first<T>(slice: &[]T) -> T effect [process] {
+    if len(*slice) == 0 {
+        panic("slice is empty");
+    }
+    return (*slice)[0];
+}
+
+export fn last<T>(slice: &[]T) -> T effect [process] {
+    if len(*slice) == 0 {
+        panic("slice is empty");
+    }
+    return (*slice)[len(*slice) - 1];
+}

@@ -1,0 +1,48 @@
+module std.memory;
+
+export fn allocate(size: usize) -> *u8 effect [alloc] {
+    return alloc<u8>(size);
+}
+
+export fn deallocate(ptr: *u8, size: usize) -> void effect [alloc] {
+    free(ptr);
+}
+
+export fn reallocate(ptr: *u8, old_size: usize, new_size: usize) -> *u8 effect [alloc, unsafe] {
+    if __ptr_is_null(ptr) {
+        return alloc<u8>(new_size);
+    }
+    let new_ptr: *u8 = alloc<u8>(new_size);
+    let copy_size: usize = if old_size < new_size { old_size } else { new_size };
+    __mem_copy(new_ptr, ptr, cast<i64>(copy_size));
+    free(ptr);
+    return new_ptr;
+}
+
+export fn copy(dst: *u8, src: *u8, size: usize) -> void effect [alloc, unsafe] {
+    __mem_copy(dst, src, cast<i64>(size));
+}
+
+export fn copy_nonoverlapping(dst: *u8, src: *u8, size: usize) -> void effect [alloc, unsafe] {
+    __mem_copy(dst, src, cast<i64>(size));
+}
+
+export fn move_bytes(dst: *u8, src: *u8, size: usize) -> void effect [alloc, unsafe] {
+    __mem_copy(dst, src, cast<i64>(size));
+}
+
+export fn set(ptr: *u8, value: i64, size: usize) -> void effect [alloc, unsafe] {
+    __mem_set(ptr, value, cast<i64>(size));
+}
+
+export fn zero(ptr: *u8, size: usize) -> void effect [alloc, unsafe] {
+    __mem_zero(ptr, cast<i64>(size));
+}
+
+export fn compare(ptr_a: *u8, ptr_b: *u8, size: usize) -> i64 effect [alloc, unsafe] {
+    return __mem_compare(ptr_a, ptr_b, cast<i64>(size));
+}
+
+export fn align_up(value: usize, alignment: usize) -> usize effect pure {
+    return (value + alignment - 1) / alignment * alignment;
+}

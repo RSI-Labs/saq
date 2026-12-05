@@ -99,3 +99,66 @@ export fn tls_close(session: i64) -> void effect [network] {
 export fn tls_listener_close(listener: i64) -> void effect [network] {
     __tls_listener_close(listener);
 }
+
+export struct IpAddress {
+    raw: *u8;
+    len: usize;
+}
+
+impl IpAddress {
+    fn parse(text: string) -> IpAddress effect [alloc, unsafe] {
+        let length: usize = len(__str_clone(text));
+        let raw: *u8 = alloc<u8>(length);
+        __str_copy_to(raw, text);
+        return IpAddress { raw: raw, len: length };
+    }
+
+    fn is_ipv4(self: &IpAddress) -> bool effect [alloc] {
+        let text: string = __str_from_bytes(self.raw, cast<i64>(self.len));
+        return __ip_is_ipv4(text);
+    }
+
+    fn is_ipv6(self: &IpAddress) -> bool effect [alloc] {
+        let text: string = __str_from_bytes(self.raw, cast<i64>(self.len));
+        return __ip_is_ipv6(text);
+    }
+
+    fn is_loopback(self: &IpAddress) -> bool effect [alloc] {
+        let text: string = __str_from_bytes(self.raw, cast<i64>(self.len));
+        return __ip_is_loopback(text);
+    }
+
+    fn is_private(self: &IpAddress) -> bool effect [alloc] {
+        let text: string = __str_from_bytes(self.raw, cast<i64>(self.len));
+        return __ip_is_private(text);
+    }
+
+    fn is_multicast(self: &IpAddress) -> bool effect [alloc] {
+        let text: string = __str_from_bytes(self.raw, cast<i64>(self.len));
+        return __ip_is_multicast(text);
+    }
+
+    fn to_string(self: &IpAddress) -> string effect [alloc] {
+        return __str_from_bytes(self.raw, cast<i64>(self.len));
+    }
+}
+
+export fn resolve(host: string) -> string effect [network] {
+    return __dns_resolve(host);
+}
+
+export fn interfaces() -> string effect [network] {
+    return __net_interfaces();
+}
+
+export fn interface_addresses(name: string) -> string effect [network] {
+    return __net_interface_addresses(name);
+}
+
+export fn interface_is_up(name: string) -> bool effect [network] {
+    return __net_interface_is_up(name);
+}
+
+export fn interface_mac(name: string) -> string effect [network] {
+    return __net_interface_mac(name);
+}

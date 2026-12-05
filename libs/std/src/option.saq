@@ -5,6 +5,20 @@ export enum Option<T> {
     None,
 }
 
+export fn is_some<T>(value: Option<T>) -> bool effect pure {
+    match value {
+        Option.Some(_) => { return true; },
+        Option.None => { return false; },
+    }
+}
+
+export fn is_none<T>(value: Option<T>) -> bool effect pure {
+    match value {
+        Option.Some(_) => { return false; },
+        Option.None => { return true; },
+    }
+}
+
 export fn unwrap<T>(value: Option<T>) -> T effect [process] {
     match value {
         Option.Some(item) => { return item; },
@@ -16,5 +30,59 @@ export fn unwrap_or<T>(value: Option<T>, fallback: T) -> T effect pure {
     match value {
         Option.Some(item) => { return item; },
         Option.None => { return fallback; },
+    }
+}
+
+export fn unwrap_or_else<T>(value: Option<T>, fallback: fn() -> T) -> T effect pure {
+    match value {
+        Option.Some(item) => { return item; },
+        Option.None => { return fallback(); },
+    }
+}
+
+export fn expect<T>(value: Option<T>, message: string) -> T effect [process] {
+    match value {
+        Option.Some(item) => { return item; },
+        Option.None => { panic(message); },
+    }
+}
+
+export fn map<T, U>(value: Option<T>, f: fn(T) -> U) -> Option<U> effect pure {
+    match value {
+        Option.Some(item) => { return Option.Some(f(item)); },
+        Option.None => { return Option.None; },
+    }
+}
+
+export fn map_or<T, U>(value: Option<T>, fallback: U, f: fn(T) -> U) -> U effect pure {
+    match value {
+        Option.Some(item) => { return f(item); },
+        Option.None => { return fallback; },
+    }
+}
+
+export fn and_then<T, U>(value: Option<T>, f: fn(T) -> Option<U>) -> Option<U> effect pure {
+    match value {
+        Option.Some(item) => { return f(item); },
+        Option.None => { return Option.None; },
+    }
+}
+
+export fn filter<T>(value: Option<T>, predicate: fn(&T) -> bool) -> Option<T> effect pure {
+    match value {
+        Option.Some(item) => {
+            if predicate(&item) {
+                return Option.Some(item);
+            }
+            return Option.None;
+        },
+        Option.None => { return Option.None; },
+    }
+}
+
+export fn flatten<T>(value: Option<Option<T>>) -> Option<T> effect pure {
+    match value {
+        Option.Some(inner) => { return inner; },
+        Option.None => { return Option.None; },
     }
 }

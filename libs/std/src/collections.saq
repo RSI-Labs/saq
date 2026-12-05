@@ -1,0 +1,493 @@
+module std.collections;
+
+import std.option;
+import std.compare;
+
+export trait Eq {
+    fn eq(&self, other: &Self) -> bool;
+}
+
+export trait Hash {
+    fn hash(&self) -> u64;
+}
+
+impl Eq for i64 {
+    fn eq(&self, other: &i64) -> bool effect pure {
+        return *self == *other;
+    }
+}
+
+impl Hash for i64 {
+    fn hash(&self) -> u64 effect pure {
+        let x: u64 = cast<u64>(*self);
+        return x * 11400714819323198485u64 + 1;
+    }
+}
+
+impl Eq for u8 {
+    fn eq(&self, other: &u8) -> bool effect pure {
+        return *self == *other;
+    }
+}
+
+impl Hash for u8 {
+    fn hash(&self) -> u64 effect pure {
+        return cast<u64>(*self);
+    }
+}
+
+impl Eq for string {
+    fn eq(&self, other: &string) -> bool effect pure {
+        return *self == *other;
+    }
+}
+
+impl Hash for string {
+    fn hash(&self) -> u64 effect pure {
+        return __str_hash(*self);
+    }
+}
+
+export struct Vector<T> {
+    data: *u8;
+    len: usize;
+    cap: usize;
+}
+
+export fn vector_new<T>() -> Vector<T> effect [alloc] {
+    return Vector { data: alloc<u8>(1), len: 0, cap: 0 };
+}
+
+export fn vector_len<T>(v: &Vector<T>) -> usize effect pure {
+    return v.len;
+}
+
+export fn vector_get<T>(v: &Vector<T>, index: usize) -> T effect [alloc, unsafe] {
+    let offset: i64 = cast<i64>(index * size_of<T>());
+    let ptr: *u8 = __ptr_offset(v.data, offset);
+    return __ptr_read<T>(ptr);
+}
+
+export fn vector_set<T>(v: &mut Vector<T>, index: usize, value: T) -> void effect [alloc, unsafe] {
+    let offset: i64 = cast<i64>(index * size_of<T>());
+    let ptr: *u8 = __ptr_offset(v.data, offset);
+    __ptr_write<T>(ptr, value);
+}
+
+export fn vector_push<T>(v: &mut Vector<T>, value: T) -> void effect [alloc, unsafe] {
+    if v.len == v.cap {
+        let new_cap: usize = if v.cap == 0 { 4 } else { v.cap * 2 };
+        let new_data: *u8 = alloc<u8>(new_cap * size_of<T>());
+        if v.cap > 0 {
+            __mem_copy(new_data, v.data, cast<i64>(v.len * size_of<T>()));
+            free(v.data);
+        }
+        v.data = new_data;
+        v.cap = new_cap;
+    }
+    let off: i64 = cast<i64>(v.len * size_of<T>());
+    let dst: *u8 = __ptr_offset(v.data, off);
+    __ptr_write<T>(dst, value);
+    v.len = v.len + 1;
+}
+
+export fn vector_pop<T>(v: &mut Vector<T>) -> T effect [alloc, unsafe] {
+    let new_len: usize = v.len - 1;
+    let off: i64 = cast<i64>(new_len * size_of<T>());
+    let ptr: *u8 = __ptr_offset(v.data, off);
+    let value: T = __ptr_read<T>(ptr);
+    v.len = new_len;
+    return value;
+}
+
+export fn vector_insert<T>(v: &mut Vector<T>, index: usize, value: T) -> void effect [alloc, unsafe] {
+    if v.len == v.cap {
+        let new_cap: usize = if v.cap == 0 { 4 } else { v.cap * 2 };
+        let new_data: *u8 = alloc<u8>(new_cap * size_of<T>());
+        if v.cap > 0 {
+            __mem_copy(new_data, v.data, cast<i64>(v.len * size_of<T>()));
+            free(v.data);
+        }
+        v.data = new_data;
+        v.cap = new_cap;
+    }
+    if index < v.len {
+        let size: i64 = cast<i64>((v.len - index) * size_of<T>());
+        let src: *u8 = __ptr_offset(v.data, cast<i64>(index * size_of<T>()));
+        let dst: *u8 = __ptr_offset(v.data, cast<i64>((index + 1) * size_of<T>()));
+        __mem_copy(dst, src, size);
+    }
+    let off: i64 = cast<i64>(index * size_of<T>());
+    let dst: *u8 = __ptr_offset(v.data, off);
+    __ptr_write<T>(dst, value);
+    v.len = v.len + 1;
+}
+
+export fn vector_remove<T>(v: &mut Vector<T>, index: usize) -> T effect [alloc, unsafe] {
+    let off: i64 = cast<i64>(index * size_of<T>());
+    let ptr: *u8 = __ptr_offset(v.data, off);
+    let value: T = __ptr_read<T>(ptr);
+    if index + 1 < v.len {
+        let size: i64 = cast<i64>((v.len - index - 1) * size_of<T>());
+        let src: *u8 = __ptr_offset(v.data, cast<i64>((index + 1) * size_of<T>()));
+        let dst: *u8 = __ptr_offset(v.data, cast<i64>(index * size_of<T>()));
+        __mem_copy(dst, src, size);
+    }
+    v.len = v.len - 1;
+    return value;
+}
+
+export struct HashMap<K, V> {
+    keys: Vector<K>;
+    values: Vector<V>;
+    count: usize;
+}
+
+export fn hashmap_new<K, V>() -> HashMap<K, V> effect [alloc] {
+    return HashMap { keys: vector_new<K>(), values: vector_new<V>(), count: 0 };
+}
+
+export fn hashmap_len<K, V>(m: &HashMap<K, V>) -> usize effect pure {
+    return m.count;
+}
+
+fn key_equals<K: Eq>(keys: &Vector<K>, index: usize, key: &K) -> bool effect [alloc, unsafe] {
+    let k: K = vector_get<K>(keys, index);
+    return Eq.eq(&k, key);
+}
+
+fn hashmap_find<K: Eq, V>(m: &HashMap<K, V>, key: &K, index: usize) -> i64 effect [alloc, unsafe] {
+    if index >= m.keys.len {
+        return -1;
+    }
+    if key_equals<K>(&m.keys, index, key) {
+        return cast<i64>(index);
+    }
+    return hashmap_find<K, V>(m, key, index + 1);
+}
+
+export fn hashmap_get<K: Eq, V>(m: &HashMap<K, V>, key: K) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = hashmap_find<K, V>(m, &key, 0);
+    if found >= 0 {
+        let val: V = vector_get<V>(&m.values, cast<usize>(found));
+        return Option.Some(val);
+    }
+    return Option.None;
+}
+
+export fn hashmap_contains<K: Eq, V>(m: &HashMap<K, V>, key: K) -> bool effect [alloc, unsafe] {
+    return hashmap_find<K, V>(m, &key, 0) >= 0;
+}
+
+export fn hashmap_insert<K: Eq, V>(m: &mut HashMap<K, V>, key: K, value: V) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = hashmap_find<K, V>(m, &key, 0);
+    if found >= 0 {
+        let idx: usize = cast<usize>(found);
+        let old_value: V = vector_get<V>(&m.values, idx);
+        vector_set<V>(&mut m.values, idx, value);
+        return Option.Some(old_value);
+    }
+    vector_push<K>(&mut m.keys, key);
+    vector_push<V>(&mut m.values, value);
+    m.count = m.count + 1;
+    return Option.None;
+}
+
+export fn hashmap_remove<K: Eq, V>(m: &mut HashMap<K, V>, key: K) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = hashmap_find<K, V>(m, &key, 0);
+    if found >= 0 {
+        let idx: usize = cast<usize>(found);
+        let old_value: V = vector_get<V>(&m.values, idx);
+        vector_remove<K>(&mut m.keys, idx);
+        vector_remove<V>(&mut m.values, idx);
+        m.count = m.count - 1;
+        return Option.Some(old_value);
+    }
+    return Option.None;
+}
+
+export struct Deque<T> {
+    data: Vector<T>;
+}
+
+export fn deque_new<T>() -> Deque<T> effect [alloc] {
+    return Deque { data: vector_new<T>() };
+}
+
+export fn deque_len<T>(d: &Deque<T>) -> usize effect pure {
+    return d.data.len;
+}
+
+export fn deque_is_empty<T>(d: &Deque<T>) -> bool effect pure {
+    return d.data.len == 0;
+}
+
+export fn deque_push_back<T>(d: &mut Deque<T>, value: T) -> void effect [alloc, unsafe] {
+    vector_push<T>(&mut d.data, value);
+}
+
+export fn deque_pop_back<T>(d: &mut Deque<T>) -> T effect [alloc, unsafe] {
+    return vector_pop<T>(&mut d.data);
+}
+
+export fn deque_push_front<T>(d: &mut Deque<T>, value: T) -> void effect [alloc, unsafe] {
+    vector_insert<T>(&mut d.data, 0, value);
+}
+
+export fn deque_pop_front<T>(d: &mut Deque<T>) -> T effect [alloc, unsafe] {
+    return vector_remove<T>(&mut d.data, 0);
+}
+
+export fn deque_front<T>(d: &Deque<T>) -> T effect [alloc, unsafe] {
+    return vector_get<T>(&d.data, 0);
+}
+
+export fn deque_back<T>(d: &Deque<T>) -> T effect [alloc, unsafe] {
+    return vector_get<T>(&d.data, d.data.len - 1);
+}
+
+export struct Queue<T> {
+    data: Vector<T>;
+}
+
+export fn queue_new<T>() -> Queue<T> effect [alloc] {
+    return Queue { data: vector_new<T>() };
+}
+
+export fn queue_len<T>(q: &Queue<T>) -> usize effect pure {
+    return q.data.len;
+}
+
+export fn queue_is_empty<T>(q: &Queue<T>) -> bool effect pure {
+    return q.data.len == 0;
+}
+
+export fn enqueue<T>(q: &mut Queue<T>, value: T) -> void effect [alloc, unsafe] {
+    vector_push<T>(&mut q.data, value);
+}
+
+export fn dequeue<T>(q: &mut Queue<T>) -> T effect [alloc, unsafe] {
+    return vector_remove<T>(&mut q.data, 0);
+}
+
+export fn queue_peek<T>(q: &Queue<T>) -> T effect [alloc, unsafe] {
+    return vector_get<T>(&q.data, 0);
+}
+
+export struct Stack<T> {
+    data: Vector<T>;
+}
+
+export fn stack_new<T>() -> Stack<T> effect [alloc] {
+    return Stack { data: vector_new<T>() };
+}
+
+export fn stack_len<T>(s: &Stack<T>) -> usize effect pure {
+    return s.data.len;
+}
+
+export fn stack_is_empty<T>(s: &Stack<T>) -> bool effect pure {
+    return s.data.len == 0;
+}
+
+export fn stack_push<T>(s: &mut Stack<T>, value: T) -> void effect [alloc, unsafe] {
+    vector_push<T>(&mut s.data, value);
+}
+
+export fn stack_pop<T>(s: &mut Stack<T>) -> T effect [alloc, unsafe] {
+    return vector_pop<T>(&mut s.data);
+}
+
+export fn stack_peek<T>(s: &Stack<T>) -> T effect [alloc, unsafe] {
+    return vector_get<T>(&s.data, s.data.len - 1);
+}
+
+export struct HashSet<T> {
+    data: Vector<T>;
+}
+
+export fn hashset_new<T>() -> HashSet<T> effect [alloc] {
+    return HashSet { data: vector_new<T>() };
+}
+
+export fn hashset_len<T>(s: &HashSet<T>) -> usize effect pure {
+    return s.data.len;
+}
+
+fn item_equals<T: Eq>(items: &Vector<T>, index: usize, value: &T) -> bool effect [alloc, unsafe] {
+    let item: T = vector_get<T>(items, index);
+    return Eq.eq(&item, value);
+}
+
+fn hashset_find<T: Eq>(items: &Vector<T>, value: &T, index: usize) -> i64 effect [alloc, unsafe] {
+    if index >= items.len {
+        return -1;
+    }
+    if item_equals<T>(items, index, value) {
+        return cast<i64>(index);
+    }
+    return hashset_find<T>(items, value, index + 1);
+}
+
+export fn hashset_contains<T: Eq>(s: &HashSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    return hashset_find<T>(&s.data, &value, 0) >= 0;
+}
+
+export fn hashset_insert<T: Eq>(s: &mut HashSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    if hashset_find<T>(&s.data, &value, 0) >= 0 {
+        return false;
+    }
+    vector_push<T>(&mut s.data, value);
+    return true;
+}
+
+export fn hashset_remove<T: Eq>(s: &mut HashSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    let found: i64 = hashset_find<T>(&s.data, &value, 0);
+    if found >= 0 {
+        vector_remove<T>(&mut s.data, cast<usize>(found));
+        return true;
+    }
+    return false;
+}
+
+fn key_less<K: PartialOrd>(a: &K, b: &K) -> bool effect pure {
+    return a.cmp(b) < 0;
+}
+
+fn btreemap_find<K: PartialOrd, V>(keys: &Vector<K>, key: &K, index: usize) -> i64 effect [alloc, unsafe] {
+    if index >= keys.len {
+        return -1;
+    }
+    let k: K = vector_get<K>(keys, index);
+    if k.cmp(key) == 0 {
+        return cast<i64>(index);
+    }
+    return btreemap_find<K, V>(keys, key, index + 1);
+}
+
+export struct BTreeMap<K, V> {
+    keys: Vector<K>;
+    values: Vector<V>;
+    count: usize;
+}
+
+export fn btreemap_new<K, V>() -> BTreeMap<K, V> effect [alloc] {
+    return BTreeMap { keys: vector_new<K>(), values: vector_new<V>(), count: 0 };
+}
+
+export fn btreemap_len<K, V>(m: &BTreeMap<K, V>) -> usize effect pure {
+    return m.count;
+}
+
+export fn btreemap_get<K: PartialOrd, V>(m: &BTreeMap<K, V>, key: K) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = btreemap_find<K, V>(&m.keys, &key, 0);
+    if found >= 0 {
+        let val: V = vector_get<V>(&m.values, cast<usize>(found));
+        return Option.Some(val);
+    }
+    return Option.None;
+}
+
+export fn btreemap_contains<K: PartialOrd, V>(m: &BTreeMap<K, V>, key: K) -> bool effect [alloc, unsafe] {
+    return btreemap_find<K, V>(&m.keys, &key, 0) >= 0;
+}
+
+fn btreemap_insert_position<K: PartialOrd, V>(m: &BTreeMap<K, V>, key: &K, index: usize) -> usize effect [alloc, unsafe] {
+    if index >= m.keys.len {
+        return index;
+    }
+    let k: K = vector_get<K>(&m.keys, index);
+    if key_less<K>(key, &k) {
+        return index;
+    }
+    return btreemap_insert_position<K, V>(m, key, index + 1);
+}
+
+export fn btreemap_insert<K: PartialOrd, V>(m: &mut BTreeMap<K, V>, key: K, value: V) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = btreemap_find<K, V>(&m.keys, &key, 0);
+    if found >= 0 {
+        let idx: usize = cast<usize>(found);
+        let old_value: V = vector_get<V>(&m.values, idx);
+        vector_set<V>(&mut m.values, idx, value);
+        return Option.Some(old_value);
+    }
+    let i: usize = btreemap_insert_position<K, V>(m, &key, 0);
+    vector_insert<K>(&mut m.keys, i, key);
+    vector_insert<V>(&mut m.values, i, value);
+    m.count = m.count + 1;
+    return Option.None;
+}
+
+export fn btreemap_remove<K: PartialOrd, V>(m: &mut BTreeMap<K, V>, key: K) -> Option<V> effect [alloc, unsafe] {
+    let found: i64 = btreemap_find<K, V>(&m.keys, &key, 0);
+    if found >= 0 {
+        let idx: usize = cast<usize>(found);
+        let old_value: V = vector_get<V>(&m.values, idx);
+        vector_remove<K>(&mut m.keys, idx);
+        vector_remove<V>(&mut m.values, idx);
+        m.count = m.count - 1;
+        return Option.Some(old_value);
+    }
+    return Option.None;
+}
+
+export struct BTreeSet<T> {
+    data: BTreeMap<T, bool>;
+}
+
+export fn btreeset_new<T>() -> BTreeSet<T> effect [alloc] {
+    return BTreeSet { data: btreemap_new<T, bool>() };
+}
+
+export fn btreeset_len<T>(s: &BTreeSet<T>) -> usize effect pure {
+    return s.data.count;
+}
+
+export fn btreeset_contains<T: PartialOrd>(s: &BTreeSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    return btreemap_contains<T, bool>(&s.data, value);
+}
+
+export fn btreeset_insert<T: PartialOrd>(s: &mut BTreeSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    if btreemap_find<T, bool>(&s.data.keys, &value, 0) >= 0 {
+        return false;
+    }
+    btreemap_insert<T, bool>(&mut s.data, value, true);
+    return true;
+}
+
+export fn btreeset_remove<T: PartialOrd>(s: &mut BTreeSet<T>, value: T) -> bool effect [alloc, unsafe] {
+    if std.option.is_some<bool>(btreemap_remove<T, bool>(&mut s.data, value)) {
+        return true;
+    }
+    return false;
+}
+
+export struct BinaryHeap<T> {
+    data: Vector<T>;
+}
+
+export fn binaryheap_new<T>() -> BinaryHeap<T> effect [alloc] {
+    return BinaryHeap { data: vector_new<T>() };
+}
+
+export fn binaryheap_len<T>(h: &BinaryHeap<T>) -> usize effect pure {
+    return h.data.len;
+}
+
+export fn binaryheap_is_empty<T>(h: &BinaryHeap<T>) -> bool effect pure {
+    return h.data.len == 0;
+}
+
+fn sift_up<T: PartialOrd>(h: &mut BinaryHeap<T>, i: usize) -> void effect [alloc, unsafe] {
+    if i == 0 {
+        return;
+    }
+    let parent: usize = (i - 1) / 2;
+    let child_val: T = vector_get<T>(&h.data, i);
+    let parent_val: T = vector_get<T>(&h.data, parent);
+    if child_val.cmp(&parent_val) > 0 {
+        vector_set<T>(&mut h.data, i, parent_val);
+        vector_set<T>(&mut h.data, parent, child_val);
+        sift_up<T>(h, parent);
+    }
+}

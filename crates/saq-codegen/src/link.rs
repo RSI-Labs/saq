@@ -92,11 +92,12 @@ pub fn link_executable(
             .args(["-framework", "Network"])
             .args(["-framework", "Security"])
             .args(["-framework", "CoreFoundation"])
-            .arg("-lsandbox");
+            .arg("-lsandbox")
+            .arg("-lz");
     }
     // pthread is part of libSystem on macOS but explicit on Linux.
     if cfg!(target_os = "linux") {
-        command.arg("-lpthread");
+        command.arg("-lpthread").arg("-lz");
     }
     let result = command.output().map_err(|error| error.to_string())?;
     if !result.status.success() {

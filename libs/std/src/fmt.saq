@@ -1,0 +1,14 @@
+module std.fmt;
+
+import std.convert;
+
+export fn format_i64(value: i64) -> string effect [alloc] {
+    return __i64_to_string(value);
+}
+
+export fn format_bool(value: bool) -> string effect [alloc] {
+    if value {
+        return "true";
+    }
+    return "false";
+}

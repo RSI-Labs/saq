@@ -1,0 +1,20 @@
+module std.debug;
+
+import std.io;
+
+export fn alloc_balance() -> i64 effect [alloc] {
+    return alloc_balance();
+}
+
+export fn report(message: string) -> void effect [io] {
+    print("[DEBUG] ");
+    println(message);
+}
+
+export fn assert(condition: bool) -> void effect [process] {
+    if !condition {
+        panic("debug assertion failed");
+    }
+}
+EOF
+echo done

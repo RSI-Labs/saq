@@ -1,0 +1,33 @@
+module test.stdlib_option;
+// expect: true
+// expect: 6
+// expect: 7
+// expect: 10
+// expect: 5
+// expect: 9
+// expect: 42
+// expect: 1
+import std.io;
+import std.option;
+fn inc(x: i64) -> i64 effect pure { return x + 1; }
+fn is_big(x: &i64) -> bool effect pure { return *x > 3; }
+fn wrap(x: i64) -> Option<i64> effect pure { return Option.Some(x * 2); }
+fn fallback() -> i64 effect pure { return 42; }
+fn main() -> i64 {
+    print(std.option.is_some<i64>(Option.Some(5i64))); print("\n");
+    let o2 = std.option.map<i64, i64>(Option.Some(5i64), inc);
+    print(std.option.unwrap<i64>(o2)); print("\n");
+    let o3 = std.option.map_or<i64, i64>(Option.None, 7i64, inc);
+    print(o3); print("\n");
+    let o4 = std.option.and_then<i64, i64>(Option.Some(5i64), wrap);
+    print(std.option.unwrap<i64>(o4)); print("\n");
+    let o5 = std.option.filter<i64>(Option.Some(5i64), is_big);
+    print(std.option.unwrap<i64>(o5)); print("\n");
+    let o6 = std.option.flatten<i64>(Option.Some(Option.Some(9i64)));
+    print(std.option.unwrap<i64>(o6)); print("\n");
+    let o7 = std.option.unwrap_or_else<i64>(Option.None, fallback);
+    print(o7); print("\n");
+    let o8 = std.option.expect<i64>(Option.Some(1i64), "msg");
+    print(o8); print("\n");
+    return 0;
+}

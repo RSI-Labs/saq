@@ -1,0 +1,652 @@
+module std.iter;
+
+import std.option;
+
+export struct Range {
+    current: i64;
+    end: i64;
+    step: i64;
+    inclusive: bool;
+}
+
+export fn range(start: i64, end: i64) -> Range effect pure {
+    return Range { current: start, end: end, step: 1, inclusive: false };
+}
+
+export fn range_inclusive(start: i64, end: i64) -> Range effect pure {
+    return Range { current: start, end: end, step: 1, inclusive: true };
+}
+
+export fn range_step(start: i64, end: i64, step: i64) -> Range effect pure {
+    return Range { current: start, end: end, step: step, inclusive: false };
+}
+
+export fn next(r: &mut Range) -> Option<i64> effect pure {
+    if r.step > 0 {
+        if r.inclusive {
+            if r.current <= r.end {
+                let value = r.current;
+                r.current = r.current + r.step;
+                return Option.Some(value);
+            }
+        } else {
+            if r.current < r.end {
+                let value = r.current;
+                r.current = r.current + r.step;
+                return Option.Some(value);
+            }
+        }
+    } else {
+        if r.inclusive {
+            if r.current >= r.end {
+                let value = r.current;
+                r.current = r.current + r.step;
+                return Option.Some(value);
+            }
+        } else {
+            if r.current > r.end {
+                let value = r.current;
+                r.current = r.current + r.step;
+                return Option.Some(value);
+            }
+        }
+    }
+    return Option.None;
+}
+
+fn count_range(r: &mut Range, total: i64) -> i64 effect pure {
+    match next(r) {
+        Option.Some(_) => { return count_range(r, total + 1); },
+        Option.None => { return total; },
+    }
+}
+
+export fn count(r: &mut Range) -> i64 effect pure {
+    return count_range(r, 0);
+}
+
+fn sum_range(r: &mut Range, total: i64) -> i64 effect pure {
+    match next(r) {
+        Option.Some(v) => { return sum_range(r, total + v); },
+        Option.None => { return total; },
+    }
+}
+
+export fn sum(r: &mut Range) -> i64 effect pure {
+    return sum_range(r, 0);
+}
+
+import std.collections;
+import std.compare;
+
+export fn for_each<T>(v: &std.collections.Vector<T>, f: fn(&T) -> void) -> void effect [alloc, unsafe] {
+    let mut i: usize = 0;
+    // recursion via helper
+    for_each_from<T>(v, f, 0);
+}
+
+fn for_each_from<T>(v: &std.collections.Vector<T>, f: fn(&T) -> void, i: usize) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    f(&item);
+    for_each_from<T>(v, f, i + 1);
+}
+
+export fn map<T, U>(v: &std.collections.Vector<T>, f: fn(&T) -> U) -> std.collections.Vector<U> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<U> = std.collections.vector_new<U>();
+    map_vec_from<T, U>(v, f, 0, &mut out);
+    return out;
+}
+
+fn map_vec_from<T, U>(v: &std.collections.Vector<T>, f: fn(&T) -> U, i: usize, out: &mut std.collections.Vector<U>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let mapped: U = f(&item);
+    std.collections.vector_push<U>(out, mapped);
+    map_vec_from<T, U>(v, f, i + 1, out);
+}
+
+export fn filter<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    filter_vec_from<T>(v, pred, 0, &mut out);
+    return out;
+}
+
+fn filter_vec_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if pred(&item) {
+        std.collections.vector_push<T>(out, item);
+    }
+    filter_vec_from<T>(v, pred, i + 1, out);
+}
+
+export fn fold<T, U>(v: &std.collections.Vector<T>, init: U, f: fn(U, &T) -> U) -> U effect [alloc, unsafe] {
+    return fold_from<T, U>(v, init, f, 0);
+}
+
+fn fold_from<T, U>(v: &std.collections.Vector<T>, acc: U, f: fn(U, &T) -> U, i: usize) -> U effect [alloc, unsafe] {
+    if i >= v.len {
+        return acc;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let next: U = f(acc, &item);
+    return fold_from<T, U>(v, next, f, i + 1);
+}
+
+export fn count_where<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> usize effect [alloc, unsafe] {
+    return count_where_from<T>(v, pred, 0);
+}
+
+fn count_where_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> usize effect [alloc, unsafe] {
+    if i >= v.len {
+        return 0;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let rest: usize = count_where_from<T>(v, pred, i + 1);
+    if pred(&item) {
+        return rest + 1;
+    }
+    return rest;
+}
+
+export fn sort<T: PartialOrd>(v: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if v.len > 1 {
+        quicksort<T>(v, 0, v.len - 1);
+    }
+}
+
+fn quicksort<T: PartialOrd>(v: &mut std.collections.Vector<T>, low: usize, high: usize) -> void effect [alloc, unsafe] {
+    if low < high {
+        let p: usize = partition<T>(v, low, high);
+        if p > 0 {
+            quicksort<T>(v, low, p - 1);
+        }
+        quicksort<T>(v, p + 1, high);
+    }
+}
+
+fn partition_loop<T: PartialOrd>(v: &mut std.collections.Vector<T>, pivot: &T, i: usize, j: usize, high: usize) -> usize effect [alloc, unsafe] {
+    if j >= high {
+        let a: T = std.collections.vector_get<T>(v, i);
+        let b: T = std.collections.vector_get<T>(v, high);
+        std.collections.vector_set<T>(v, i, b);
+        std.collections.vector_set<T>(v, high, a);
+        return i;
+    }
+    let val: T = std.collections.vector_get<T>(v, j);
+    if val.cmp(pivot) <= 0 {
+        let a: T = std.collections.vector_get<T>(v, i);
+        std.collections.vector_set<T>(v, i, val);
+        std.collections.vector_set<T>(v, j, a);
+        return partition_loop<T>(v, pivot, i + 1, j + 1, high);
+    }
+    return partition_loop<T>(v, pivot, i, j + 1, high);
+}
+
+fn partition<T: PartialOrd>(v: &mut std.collections.Vector<T>, low: usize, high: usize) -> usize effect [alloc, unsafe] {
+    let pivot: T = std.collections.vector_get<T>(v, high);
+    return partition_loop<T>(v, &pivot, low, low, high);
+}
+
+export fn binary_search<T: PartialOrd>(v: &std.collections.Vector<T>, value: T) -> i64 effect [alloc, unsafe] {
+    return binary_search_range<T>(v, value, 0, v.len);
+}
+
+fn binary_search_range<T: PartialOrd>(v: &std.collections.Vector<T>, value: T, low: usize, high: usize) -> i64 effect [alloc, unsafe] {
+    if low >= high {
+        return -1;
+    }
+    let mid: usize = low + (high - low) / 2;
+    let mid_val: T = std.collections.vector_get<T>(v, mid);
+    let ord: i64 = mid_val.cmp(&value);
+    if ord == 0 {
+        return cast<i64>(mid);
+    }
+    if ord < 0 {
+        return binary_search_range<T>(v, value, mid + 1, high);
+    }
+    return binary_search_range<T>(v, value, low, mid);
+}
+
+export fn contains_vec<T: Eq>(v: &std.collections.Vector<T>, value: T) -> bool effect [alloc, unsafe] {
+    let mut i: usize = 0;
+    // recursion
+    return contains_vec_from<T>(v, &value, 0);
+}
+
+fn contains_vec_from<T: Eq>(v: &std.collections.Vector<T>, value: &T, i: usize) -> bool effect [alloc, unsafe] {
+    if i >= v.len {
+        return false;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if item.eq(value) {
+        return true;
+    }
+    return contains_vec_from<T>(v, value, i + 1);
+}
+
+export fn take<T>(v: &std.collections.Vector<T>, n: usize) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    take_from<T>(v, n, 0, &mut out);
+    return out;
+}
+
+fn take_from<T>(v: &std.collections.Vector<T>, n: usize, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= n || i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    std.collections.vector_push<T>(out, item);
+    take_from<T>(v, n, i + 1, out);
+}
+
+export fn skip<T>(v: &std.collections.Vector<T>, n: usize) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    skip_from<T>(v, n, 0, &mut out);
+    return out;
+}
+
+fn skip_from<T>(v: &std.collections.Vector<T>, n: usize, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    if i >= n {
+        let item: T = std.collections.vector_get<T>(v, i);
+        std.collections.vector_push<T>(out, item);
+    }
+    skip_from<T>(v, n, i + 1, out);
+}
+
+export fn map_vec<T, U>(v: &std.collections.Vector<T>, f: fn(&T) -> U) -> std.collections.Vector<U> effect [alloc, unsafe] {
+    return map<T, U>(v, f);
+}
+
+export fn filter_vec<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    return filter<T>(v, pred);
+}
+
+export fn sum_i64(v: &std.collections.Vector<i64>) -> i64 effect [alloc, unsafe] {
+    return sum_i64_from(v, 0);
+}
+
+fn sum_i64_from(v: &std.collections.Vector<i64>, i: usize) -> i64 effect [alloc, unsafe] {
+    if i >= v.len {
+        return 0;
+    }
+    let item: i64 = std.collections.vector_get<i64>(v, i);
+    return item + sum_i64_from(v, i + 1);
+}
+
+export fn min_i64(v: &std.collections.Vector<i64>) -> i64 effect [alloc, unsafe, process] {
+    if v.len == 0 {
+        panic("iterator is empty");
+    }
+    return min_i64_from(v, 1, std.collections.vector_get<i64>(v, 0));
+}
+
+fn min_i64_from(v: &std.collections.Vector<i64>, i: usize, current: i64) -> i64 effect [alloc, unsafe] {
+    if i >= v.len {
+        return current;
+    }
+    let item: i64 = std.collections.vector_get<i64>(v, i);
+    let next: i64 = if item < current { item } else { current };
+    return min_i64_from(v, i + 1, next);
+}
+
+export fn max_i64(v: &std.collections.Vector<i64>) -> i64 effect [alloc, unsafe, process] {
+    if v.len == 0 {
+        panic("iterator is empty");
+    }
+    return max_i64_from(v, 1, std.collections.vector_get<i64>(v, 0));
+}
+
+fn max_i64_from(v: &std.collections.Vector<i64>, i: usize, current: i64) -> i64 effect [alloc, unsafe] {
+    if i >= v.len {
+        return current;
+    }
+    let item: i64 = std.collections.vector_get<i64>(v, i);
+    let next: i64 = if item > current { item } else { current };
+    return max_i64_from(v, i + 1, next);
+}
+
+export fn all<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> bool effect [alloc, unsafe] {
+    return all_from<T>(v, pred, 0);
+}
+
+fn all_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> bool effect [alloc, unsafe] {
+    if i >= v.len {
+        return true;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if !pred(&item) {
+        return false;
+    }
+    return all_from<T>(v, pred, i + 1);
+}
+
+export fn any<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> bool effect [alloc, unsafe] {
+    return any_from<T>(v, pred, 0);
+}
+
+fn any_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> bool effect [alloc, unsafe] {
+    if i >= v.len {
+        return false;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if pred(&item) {
+        return true;
+    }
+    return any_from<T>(v, pred, i + 1);
+}
+
+export fn find<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> Option<T> effect [alloc, unsafe] {
+    return find_from<T>(v, pred, 0);
+}
+
+fn find_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> Option<T> effect [alloc, unsafe] {
+    if i >= v.len {
+        return Option.None;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if pred(&item) {
+        return Option.Some(item);
+    }
+    return find_from<T>(v, pred, i + 1);
+}
+
+export fn position<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> i64 effect [alloc, unsafe] {
+    return position_from<T>(v, pred, 0);
+}
+
+fn position_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> i64 effect [alloc, unsafe] {
+    if i >= v.len {
+        return -1;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if pred(&item) {
+        return cast<i64>(i);
+    }
+    return position_from<T>(v, pred, i + 1);
+}
+
+export fn take_while<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    take_while_from<T>(v, pred, 0, &mut out);
+    return out;
+}
+
+fn take_while_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if !pred(&item) {
+        return;
+    }
+    std.collections.vector_push<T>(out, item);
+    take_while_from<T>(v, pred, i + 1, out);
+}
+
+fn skip_while_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize, skipping: bool, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    if skipping && pred(&item) {
+        skip_while_from<T>(v, pred, i + 1, true, out);
+        return;
+    }
+    std.collections.vector_push<T>(out, item);
+    skip_while_from<T>(v, pred, i + 1, false, out);
+}
+
+export fn skip_while<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    skip_while_from<T>(v, pred, 0, true, &mut out);
+    return out;
+}
+
+export fn step_by<T>(v: &std.collections.Vector<T>, step: usize) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    step_by_from<T>(v, step, 0, &mut out);
+    return out;
+}
+
+fn step_by_from<T>(v: &std.collections.Vector<T>, step: usize, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    std.collections.vector_push<T>(out, item);
+    step_by_from<T>(v, step, i + step, out);
+}
+
+export fn rev<T>(v: &std.collections.Vector<T>) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    rev_from<T>(v, v.len, &mut out);
+    return out;
+}
+
+fn rev_from<T>(v: &std.collections.Vector<T>, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i == 0 {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i - 1);
+    std.collections.vector_push<T>(out, item);
+    rev_from<T>(v, i - 1, out);
+}
+
+export fn inspect<T>(v: &std.collections.Vector<T>, f: fn(&T) -> void) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    inspect_from<T>(v, f, 0, &mut out);
+    return out;
+}
+
+fn inspect_from<T>(v: &std.collections.Vector<T>, f: fn(&T) -> void, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    f(&item);
+    std.collections.vector_push<T>(out, item);
+    inspect_from<T>(v, f, i + 1, out);
+}
+
+export fn chain<T>(a: &std.collections.Vector<T>, b: &std.collections.Vector<T>) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    chain_from<T>(a, 0, &mut out);
+    chain_from<T>(b, 0, &mut out);
+    return out;
+}
+
+fn chain_from<T>(v: &std.collections.Vector<T>, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    std.collections.vector_push<T>(out, item);
+    chain_from<T>(v, i + 1, out);
+}
+
+export struct Enumerated<T> {
+    index: usize;
+    value: T;
+}
+
+export fn enumerate<T>(v: &std.collections.Vector<T>) -> std.collections.Vector<Enumerated<T>> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<Enumerated<T>> = std.collections.vector_new<Enumerated<T>>();
+    enumerate_from<T>(v, 0, &mut out);
+    return out;
+}
+
+fn enumerate_from<T>(v: &std.collections.Vector<T>, i: usize, out: &mut std.collections.Vector<Enumerated<T>>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let entry: Enumerated<T> = Enumerated { index: i, value: item };
+    std.collections.vector_push<Enumerated<T>>(out, entry);
+    enumerate_from<T>(v, i + 1, out);
+}
+
+export fn nth<T>(v: &std.collections.Vector<T>, index: usize) -> Option<T> effect [alloc, unsafe] {
+    if index >= v.len {
+        return Option.None;
+    }
+    return Option.Some(std.collections.vector_get<T>(v, index));
+}
+
+export fn last<T>(v: &std.collections.Vector<T>) -> Option<T> effect [alloc, unsafe] {
+    if v.len == 0 {
+        return Option.None;
+    }
+    return Option.Some(std.collections.vector_get<T>(v, v.len - 1));
+}
+
+export fn rposition<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool) -> i64 effect [alloc, unsafe] {
+    return rposition_from<T>(v, pred, v.len);
+}
+
+fn rposition_from<T>(v: &std.collections.Vector<T>, pred: fn(&T) -> bool, i: usize) -> i64 effect [alloc, unsafe] {
+    if i == 0 {
+        return -1;
+    }
+    let item: T = std.collections.vector_get<T>(v, i - 1);
+    if pred(&item) {
+        return cast<i64>(i - 1);
+    }
+    return rposition_from<T>(v, pred, i - 1);
+}
+
+
+export fn flatten<T>(v: &std.collections.Vector<std.collections.Vector<T>>) -> std.collections.Vector<T> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<T> = std.collections.vector_new<T>();
+    flatten_from<T>(v, 0, &mut out);
+    return out;
+}
+
+fn flatten_from<T>(v: &std.collections.Vector<std.collections.Vector<T>>, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let inner: std.collections.Vector<T> = std.collections.vector_get<std.collections.Vector<T>>(v, i);
+    let mut j: usize = 0;
+    flatten_inner<T>(&inner, 0, out);
+    flatten_from<T>(v, i + 1, out);
+}
+
+fn flatten_inner<T>(v: &std.collections.Vector<T>, i: usize, out: &mut std.collections.Vector<T>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    std.collections.vector_push<T>(out, item);
+    flatten_inner<T>(v, i + 1, out);
+}
+
+export fn flat_map<T, U>(v: &std.collections.Vector<T>, f: fn(&T) -> std.collections.Vector<U>) -> std.collections.Vector<U> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<U> = std.collections.vector_new<U>();
+    flat_map_from<T, U>(v, f, 0, &mut out);
+    return out;
+}
+
+fn flat_map_from<T, U>(v: &std.collections.Vector<T>, f: fn(&T) -> std.collections.Vector<U>, i: usize, out: &mut std.collections.Vector<U>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let mapped: std.collections.Vector<U> = f(&item);
+    let mut j: usize = 0;
+    flat_map_copy<U>(&mapped, 0, out);
+    flat_map_from<T, U>(v, f, i + 1, out);
+}
+
+fn flat_map_copy<U>(v: &std.collections.Vector<U>, i: usize, out: &mut std.collections.Vector<U>) -> void effect [alloc, unsafe] {
+    if i >= v.len {
+        return;
+    }
+    let item: U = std.collections.vector_get<U>(v, i);
+    std.collections.vector_push<U>(out, item);
+    flat_map_copy<U>(v, i + 1, out);
+}
+
+export fn min_by<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64) -> T effect [alloc, unsafe, process] {
+    if v.len == 0 {
+        panic("iterator is empty");
+    }
+    let first: T = std.collections.vector_get<T>(v, 0);
+    let first_key: i64 = key(&first);
+    return min_by_from<T>(v, key, 1, first, first_key);
+}
+
+fn min_by_from<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64, i: usize, current: T, current_key: i64) -> T effect [alloc, unsafe] {
+    if i >= v.len {
+        return current;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let item_key: i64 = key(&item);
+    if item_key < current_key {
+        return min_by_from<T>(v, key, i + 1, item, item_key);
+    }
+    return min_by_from<T>(v, key, i + 1, current, current_key);
+}
+
+export fn max_by<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64) -> T effect [alloc, unsafe, process] {
+    if v.len == 0 {
+        panic("iterator is empty");
+    }
+    let first: T = std.collections.vector_get<T>(v, 0);
+    let first_key: i64 = key(&first);
+    return max_by_from<T>(v, key, 1, first, first_key);
+}
+
+fn max_by_from<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64, i: usize, current: T, current_key: i64) -> T effect [alloc, unsafe] {
+    if i >= v.len {
+        return current;
+    }
+    let item: T = std.collections.vector_get<T>(v, i);
+    let item_key: i64 = key(&item);
+    if item_key > current_key {
+        return max_by_from<T>(v, key, i + 1, item, item_key);
+    }
+    return max_by_from<T>(v, key, i + 1, current, current_key);
+}
+
+export fn is_sorted<T: PartialOrd>(v: &std.collections.Vector<T>) -> bool effect [alloc, unsafe] {
+    return is_sorted_from<T>(v, 1);
+}
+
+fn is_sorted_from<T: PartialOrd>(v: &std.collections.Vector<T>, i: usize) -> bool effect [alloc, unsafe] {
+    if i >= v.len {
+        return true;
+    }
+    let prev: T = std.collections.vector_get<T>(v, i - 1);
+    let curr: T = std.collections.vector_get<T>(v, i);
+    if prev.cmp(&curr) > 0 {
+        return false;
+    }
+    return is_sorted_from<T>(v, i + 1);
+}
+
+export fn is_sorted_by<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64) -> bool effect [alloc, unsafe] {
+    return is_sorted_by_from<T>(v, key, 1);
+}
+
+fn is_sorted_by_from<T>(v: &std.collections.Vector<T>, key: fn(&T) -> i64, i: usize) -> bool effect [alloc, unsafe] {
+    if i >= v.len {
+        return true;
+    }
+    let prev: T = std.collections.vector_get<T>(v, i - 1);
+    let curr: T = std.collections.vector_get<T>(v, i);
+    if key(&prev) > key(&curr) {
+        return false;
+    }
+    return is_sorted_by_from<T>(v, key, i + 1);
+}

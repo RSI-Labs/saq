@@ -1,0 +1,13 @@
+module std.http;
+
+export fn get(url: string) -> string effect [network, alloc] {
+    return __http_get(url);
+}
+
+export fn post(url: string, body: string) -> string effect [network, alloc] {
+    return __http_post(url, body);
+}
+
+export fn serve(port: i64, handler: fn(string) -> string) -> void effect [network, alloc] {
+    __http_serve(port, handler);
+}

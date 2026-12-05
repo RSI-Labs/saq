@@ -1,0 +1,32 @@
+module std.clone;
+
+export trait Clone {
+    fn clone(&self) -> Self;
+}
+
+impl Clone for bool {
+    fn clone(&self) -> bool effect pure { return *self; }
+}
+impl Clone for i64 {
+    fn clone(&self) -> i64 effect pure { return *self; }
+}
+impl Clone for u8 {
+    fn clone(&self) -> u8 effect pure { return *self; }
+}
+impl Clone for usize {
+    fn clone(&self) -> usize effect pure { return *self; }
+}
+impl Clone for f64 {
+    fn clone(&self) -> f64 effect pure { return *self; }
+}
+impl Clone for string {
+    fn clone(&self) -> string effect [alloc] { return __str_clone(*self); }
+}
+
+export fn clone<T: Clone>(value: T) -> T effect [alloc] {
+    return value.clone();
+}
+
+export fn copy<T: Clone>(value: T) -> T effect [alloc] {
+    return value.clone();
+}

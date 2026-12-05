@@ -1,0 +1,97 @@
+module std.os;
+
+import std.string;
+
+extern "C" {
+    fn sysconf(name: i64) -> i64;
+}
+
+
+export fn name() -> string effect [process] {
+    return __os_name();
+}
+
+export fn hostname() -> string effect [process] {
+    return __hostname();
+}
+
+export fn process_id() -> i64 effect [process] {
+    return __process_id();
+}
+
+export fn cpu_count() -> i64 effect [process, ffi, unsafe] {
+    return unsafe { sysconf(58) };
+}
+
+export fn env_get(name: string) -> string effect [process] {
+    return __env_get(name);
+}
+
+export fn env_set(name: string, value: string) -> bool effect [process] {
+    return __env_set(name, value);
+}
+
+export fn temp_dir() -> string effect [process] {
+    let value = __env_get("TMPDIR");
+    if len(value) == 0 {
+        return "/tmp";
+    }
+    return value;
+}
+
+export fn username() -> string effect [process] {
+    return __env_get("USER");
+}
+
+export fn page_size() -> i64 effect [ffi, unsafe] {
+    return unsafe { sysconf(29) };
+}
+
+export fn dlopen(path: string) -> *u8 effect [ffi, process, unsafe] {
+    return __dlopen(path);
+}
+
+export fn dlsym(handle: *u8, symbol: string) -> *u8 effect [ffi, process, unsafe] {
+    return __dlsym(handle, symbol);
+}
+
+export fn dlclose(handle: *u8) -> i64 effect [ffi, process, unsafe] {
+    return __dlclose(handle);
+}
+
+export fn dlerror() -> string effect [ffi, process, unsafe] {
+    return __dlerror();
+}
+
+export fn uname_sysname() -> string effect [process] {
+    return __str_line(__uname_info(), 0);
+}
+
+export fn uname_nodename() -> string effect [process] {
+    return __str_line(__uname_info(), 1);
+}
+
+export fn uname_release() -> string effect [process] {
+    return __str_line(__uname_info(), 2);
+}
+
+export fn uname_version() -> string effect [process] {
+    return __str_line(__uname_info(), 3);
+}
+
+export fn uname_machine() -> string effect [process] {
+    return __str_line(__uname_info(), 4);
+}
+
+extern "C" {
+    fn signal(signum: i64, handler: fn(i64) -> void) -> *u8;
+    fn raise(signum: i64) -> i64;
+}
+
+export fn signal_handler(signum: i64, handler: fn(i64) -> void) -> *u8 effect [ffi, process, unsafe] {
+    return unsafe { signal(signum, handler) };
+}
+
+export fn raise_signal(signum: i64) -> i64 effect [ffi, process, unsafe] {
+    return unsafe { raise(signum) };
+}

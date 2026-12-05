@@ -1,0 +1,25 @@
+module std.panic;
+
+export fn panic(message: string) -> void effect [process] {
+    panic(message);
+}
+
+export fn assert(condition: bool) -> void effect [process] {
+    assert(condition);
+}
+
+export fn unreachable() -> void effect [process] {
+    panic("unreachable");
+}
+
+export fn todo() -> void effect [process] {
+    panic("todo");
+}
+
+export fn unimplemented() -> void effect [process] {
+    panic("unimplemented");
+}
+
+export fn exit(code: i32) -> void effect [process] {
+    exit(code);
+}

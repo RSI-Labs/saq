@@ -1,0 +1,29 @@
+module std.asyncio;
+
+import std.time;
+
+export async fn sleep(ms: i64) -> void effect [time] {
+    std.time.sleep_ms(ms);
+}
+
+export struct CancellationToken {
+    raw: *u8;
+}
+
+export fn cancellation_token() -> CancellationToken effect [alloc, sync] {
+    return CancellationToken { raw: __atomic_new(0) };
+}
+
+export fn cancel(token: &CancellationToken) -> void effect [sync] {
+    __atomic_store(token.raw, 1);
+}
+
+export fn is_cancelled(token: &CancellationToken) -> bool effect [sync] {
+    return __atomic_load(token.raw) != 0;
+}
+
+export async fn cancelled(token: CancellationToken) -> void effect [sync, time] {
+    while __atomic_load(token.raw) == 0 {
+        std.time.sleep_ms(1);
+    }
+}

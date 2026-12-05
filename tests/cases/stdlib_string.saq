@@ -1,0 +1,18 @@
+module test.stdlib_string;
+// expect: 3
+// expect: true
+// expect: 98
+// expect: true
+// expect: true
+// expect: true
+import std.io;
+import std.string;
+fn main() -> i64 {
+    print(std.string.length("abc")); print("\n");
+    print(std.string.is_empty("")); print("\n");
+    print(std.string.char_at("abc", 1)); print("\n");
+    print(std.string.starts_with("abc", "ab")); print("\n");
+    print(std.string.ends_with("abc", "bc")); print("\n");
+    print(std.string.contains("abc", "bc")); print("\n");
+    return 0;
+}

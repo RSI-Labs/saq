@@ -1,5 +1,7 @@
 module std.fs;
 
+import std.string;
+
 export struct FileSystem {
     raw: *u8;
 }
@@ -22,4 +24,60 @@ export fn is_allowed(fs: &FileSystem, path: string) -> bool effect [io] {
 
 export fn close(fs: FileSystem) -> void effect [io] {
     __fs_close(fs.raw);
+}
+
+export fn read_file_path(path: string) -> string effect [io] {
+    return __file_read(path);
+}
+
+export fn write_file_path(path: string, contents: string) -> bool effect [io] {
+    return __file_write(path, contents);
+}
+
+export fn append_file_path(path: string, contents: string) -> bool effect [io] {
+    return __file_append(path, contents);
+}
+
+export fn file_exists(path: string) -> bool effect [io] {
+    return __file_exists(path);
+}
+
+export fn remove_file(path: string) -> bool effect [io] {
+    return __file_remove(path);
+}
+
+export fn rename_path(old_path: string, new_path: string) -> bool effect [io] {
+    return __file_rename(old_path, new_path);
+}
+
+export fn create_dir(path: string) -> bool effect [io] {
+    return __dir_create(path);
+}
+
+export fn remove_dir(path: string) -> bool effect [io] {
+    return __dir_remove(path);
+}
+
+export fn is_dir(path: string) -> bool effect [io] {
+    return __is_dir(path);
+}
+
+export fn list_dir(path: string) -> string effect [io] {
+    return __dir_list(path);
+}
+
+export fn path_join(a: string, b: string) -> string effect pure {
+    return __path_join(a, b);
+}
+
+export fn path_dirname(path: string) -> string effect pure {
+    return __path_dirname(path);
+}
+
+export fn path_basename(path: string) -> string effect pure {
+    return __path_basename(path);
+}
+
+export fn path_extension(path: string) -> string effect pure {
+    return __path_extension(path);
 }

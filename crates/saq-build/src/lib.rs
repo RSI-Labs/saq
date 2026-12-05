@@ -1296,10 +1296,11 @@ fn link_project(
             .args(["-framework", "Network"])
             .args(["-framework", "Security"])
             .args(["-framework", "CoreFoundation"])
-            .arg("-lsandbox");
+            .arg("-lsandbox")
+            .arg("-lz");
     }
     if cfg!(target_os = "linux") {
-        command.arg("-lpthread");
+        command.arg("-lpthread").arg("-lz");
     }
     let result = command.output().map_err(|error| error.to_string())?;
     if !result.status.success() {

@@ -1,0 +1,16 @@
+module test.stdlib_math;
+// expect: 6
+// expect: 12
+// expect: 1024
+// expect: 3
+// expect: true
+import std.io;
+import std.math;
+fn main() -> i64 {
+    print(std.math.gcd_i64(12, 18)); print("\n");
+    print(std.math.lcm_i64(4, 6)); print("\n");
+    print(std.math.pow_i64(2, 10)); print("\n");
+    print(std.math.clamp_i64(5, 0, 3)); print("\n");
+    print(std.math.abs_f64(-2.5) > 2.0); print("\n");
+    return 0;
+}

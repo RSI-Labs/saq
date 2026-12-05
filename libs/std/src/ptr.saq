@@ -1,0 +1,28 @@
+module std.ptr;
+
+export fn null<T>() -> *T effect pure {
+    return cast<*T>(__null_ptr());
+}
+
+export fn is_null<T>(ptr: *T) -> bool effect pure {
+    return __ptr_is_null(ptr);
+}
+
+export fn offset<T>(ptr: *T, count: i64) -> *T effect [alloc, unsafe] {
+    let bytes: i64 = count * cast<i64>(size_of<T>());
+    return cast<*T>(__ptr_offset(cast<*u8>(ptr), bytes));
+}
+
+export fn read<T>(ptr: *T) -> T effect [alloc, unsafe] {
+    return __ptr_read<T>(cast<*u8>(ptr));
+}
+
+export fn write<T>(ptr: *T, value: T) -> void effect [alloc, unsafe] {
+    __ptr_write<T>(cast<*u8>(ptr), value);
+}
+
+export fn replace<T>(ptr: *T, value: T) -> T effect [alloc, unsafe] {
+    let old_value: T = __ptr_read<T>(cast<*u8>(ptr));
+    __ptr_write<T>(cast<*u8>(ptr), value);
+    return old_value;
+}

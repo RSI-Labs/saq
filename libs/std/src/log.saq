@@ -1,0 +1,48 @@
+module std.log;
+
+import std.io;
+
+export enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+export fn trace(message: string) -> void effect [io] {
+    print("[TRACE] ");
+    println(message);
+}
+
+export fn debug(message: string) -> void effect [io] {
+    print("[DEBUG] ");
+    println(message);
+}
+
+export fn info(message: string) -> void effect [io] {
+    print("[INFO] ");
+    println(message);
+}
+
+export fn warn(message: string) -> void effect [io] {
+    print("[WARN] ");
+    println(message);
+}
+
+export fn error(message: string) -> void effect [io] {
+    print("[ERROR] ");
+    println(message);
+}
+
+export fn log(level: Level, message: string) -> void effect [io] {
+    match level {
+        Level.Trace => { trace(message); },
+        Level.Debug => { debug(message); },
+        Level.Info => { info(message); },
+        Level.Warn => { warn(message); },
+        Level.Error => { error(message); },
+    }
+}
+EOF
+echo done

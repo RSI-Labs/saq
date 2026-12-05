@@ -1,0 +1,25 @@
+module std.random;
+
+export fn u64() -> u64 effect [random] {
+    return __random_u64();
+}
+
+export fn bool() -> bool effect [random] {
+    return (__random_u64() % 2) == 0;
+}
+
+export fn i64() -> i64 effect [random] {
+    return cast<i64>(__random_u64());
+}
+
+export fn f64() -> f64 effect [random] {
+    return cast<f64>(__random_u64() % 1000000) / 1000000.0;
+}
+
+export fn range(min: i64, max: i64) -> i64 effect [random] {
+    if max <= min {
+        return min;
+    }
+    let span: i64 = max - min;
+    return min + cast<i64>(__random_u64() % cast<u64>(span));
+}

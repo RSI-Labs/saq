@@ -1,0 +1,13 @@
+module std.crypto;
+
+export fn sha256(data: string) -> string effect [alloc] {
+    return __sha256(data);
+}
+
+export fn sha512(data: string) -> string effect [alloc] {
+    return __sha512(data);
+}
+
+export fn hmac_sha256(key: string, data: string) -> string effect [alloc] {
+    return __hmac_sha256(key, data);
+}

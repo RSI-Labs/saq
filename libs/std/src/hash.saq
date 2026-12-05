@@ -1,0 +1,33 @@
+module std.hash;
+
+export trait Hash {
+    fn hash(&self) -> u64;
+}
+
+impl Hash for bool {
+    fn hash(&self) -> u64 effect pure { return if *self { 1 } else { 0 }; }
+}
+impl Hash for i64 {
+    fn hash(&self) -> u64 effect pure { return cast<u64>(*self) * 11400714819323198485u64 + 1; }
+}
+impl Hash for u8 {
+    fn hash(&self) -> u64 effect pure { return cast<u64>(*self); }
+}
+impl Hash for usize {
+    fn hash(&self) -> u64 effect pure { return cast<u64>(*self); }
+}
+impl Hash for string {
+    fn hash(&self) -> u64 effect pure { return __str_hash(*self); }
+}
+
+export fn hash<T: Hash>(value: T) -> u64 effect pure {
+    return value.hash();
+}
+
+export fn hash_bytes(data: string) -> u64 effect pure {
+    return __hash_bytes(data);
+}
+
+export fn hash_with<T: Hash>(value: T) -> u64 effect pure {
+    return value.hash();
+}

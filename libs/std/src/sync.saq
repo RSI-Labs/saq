@@ -1,5 +1,8 @@
 module std.sync;
 
+import std.atomic;
+import std.time;
+
 export struct Mutex {
     raw: *u8;
 }
@@ -30,4 +33,180 @@ export fn send(channel: &Channel, value: i64) -> void effect [sync] {
 
 export fn recv(channel: &Channel) -> i64 effect [sync] {
     return __channel_recv(channel.raw);
+}
+
+export struct RwLock {
+    mutex: Mutex;
+    readers: AtomicI64;
+    writer: AtomicI64;
+}
+
+export fn rwlock() -> RwLock effect [sync] {
+    return RwLock { mutex: mutex(), readers: AtomicI64 { raw: __atomic_new(0) }, writer: AtomicI64 { raw: __atomic_new(0) } };
+}
+
+export fn read_lock(rw: &RwLock) -> void effect [sync, time] {
+    lock(&rw.mutex);
+    while std.atomic.load(&rw.writer) > 0 {
+        unlock(&rw.mutex);
+        std.time.sleep_ms(1);
+        lock(&rw.mutex);
+    }
+    std.atomic.store(&rw.readers, std.atomic.load(&rw.readers) + 1);
+    unlock(&rw.mutex);
+}
+
+export fn write_lock(rw: &RwLock) -> void effect [sync, time] {
+    lock(&rw.mutex);
+    while std.atomic.load(&rw.readers) > 0 || std.atomic.load(&rw.writer) > 0 {
+        unlock(&rw.mutex);
+        std.time.sleep_ms(1);
+        lock(&rw.mutex);
+    }
+    std.atomic.store(&rw.writer, 1);
+    unlock(&rw.mutex);
+}
+
+export fn read_unlock(rw: &RwLock) -> void effect [sync] {
+    lock(&rw.mutex);
+    std.atomic.store(&rw.readers, std.atomic.load(&rw.readers) - 1);
+    unlock(&rw.mutex);
+}
+
+export fn write_unlock(rw: &RwLock) -> void effect [sync] {
+    lock(&rw.mutex);
+    std.atomic.store(&rw.writer, 0);
+    unlock(&rw.mutex);
+}
+
+export struct Semaphore {
+    count: AtomicI64;
+    mutex: Mutex;
+}
+
+export fn semaphore(initial: i64) -> Semaphore effect [sync] {
+    return Semaphore { count: AtomicI64 { raw: __atomic_new(initial) }, mutex: mutex() };
+}
+
+export fn semaphore_wait(sem: &Semaphore) -> void effect [sync, time] {
+    while true {
+        lock(&sem.mutex);
+        if std.atomic.load(&sem.count) > 0 {
+            std.atomic.store(&sem.count, std.atomic.load(&sem.count) - 1);
+            unlock(&sem.mutex);
+            return;
+        }
+        unlock(&sem.mutex);
+        std.time.sleep_ms(1);
+    }
+}
+
+export fn semaphore_post(sem: &Semaphore) -> void effect [sync] {
+    lock(&sem.mutex);
+    std.atomic.store(&sem.count, std.atomic.load(&sem.count) + 1);
+    unlock(&sem.mutex);
+}
+
+export fn semaphore_try_wait(sem: &Semaphore) -> bool effect [sync] {
+    lock(&sem.mutex);
+    if std.atomic.load(&sem.count) > 0 {
+        std.atomic.store(&sem.count, std.atomic.load(&sem.count) - 1);
+        unlock(&sem.mutex);
+        return true;
+    }
+    unlock(&sem.mutex);
+    return false;
+}
+
+export struct Condvar {
+    generation: AtomicI64;
+}
+
+export fn condvar() -> Condvar effect [sync] {
+    return Condvar { generation: AtomicI64 { raw: __atomic_new(0) } };
+}
+
+export fn condvar_wait(cv: &Condvar, mutex: &Mutex) -> void effect [sync, time] {
+    let generation = std.atomic.load(&cv.generation);
+    unlock(mutex);
+    while std.atomic.load(&cv.generation) == generation {
+        std.time.sleep_ms(1);
+    }
+    lock(mutex);
+}
+
+export fn condvar_signal(cv: &Condvar) -> void effect [sync] {
+    std.atomic.store(&cv.generation, std.atomic.load(&cv.generation) + 1);
+}
+
+export fn condvar_broadcast(cv: &Condvar) -> void effect [sync] {
+    std.atomic.store(&cv.generation, std.atomic.load(&cv.generation) + 1);
+}
+
+export struct Once {
+    done: AtomicI64;
+    mutex: Mutex;
+}
+
+export fn once() -> Once effect [sync] {
+    return Once { done: AtomicI64 { raw: __atomic_new(0) }, mutex: mutex() };
+}
+
+export fn call_once(o: &Once, f: fn() -> void) -> void effect [sync, time, io] {
+    lock(&o.mutex);
+    if std.atomic.load(&o.done) == 0 {
+        f();
+        std.atomic.store(&o.done, 1);
+    }
+    unlock(&o.mutex);
+}
+
+export fn once_is_completed(o: &Once) -> bool effect [sync] {
+    return std.atomic.load(&o.done) != 0;
+}
+
+export struct Barrier {
+    total: i64;
+    arrived: AtomicI64;
+    generation: AtomicI64;
+    mutex: Mutex;
+}
+
+export fn barrier(total: i64) -> Barrier effect [sync] {
+    return Barrier { total: total, arrived: AtomicI64 { raw: __atomic_new(0) }, generation: AtomicI64 { raw: __atomic_new(0) }, mutex: mutex() };
+}
+
+export fn barrier_wait(b: &Barrier) -> bool effect [sync, time] {
+    lock(&b.mutex);
+    std.atomic.store(&b.arrived, std.atomic.load(&b.arrived) + 1);
+    if std.atomic.load(&b.arrived) >= b.total {
+        std.atomic.store(&b.arrived, 0);
+        std.atomic.store(&b.generation, std.atomic.load(&b.generation) + 1);
+        unlock(&b.mutex);
+        return true;
+    }
+    let generation = std.atomic.load(&b.generation);
+    unlock(&b.mutex);
+    while std.atomic.load(&b.generation) == generation {
+        std.time.sleep_ms(1);
+    }
+    return false;
+}
+
+export struct Latch {
+    count: AtomicI64;
+}
+
+export fn latch(initial: i64) -> Latch effect [sync] {
+    return Latch { count: AtomicI64 { raw: __atomic_new(initial) } };
+}
+
+export fn latch_count_down(l: &Latch) -> void effect [sync] {
+    std.atomic.store(&l.count, std.atomic.load(&l.count) - 1);
+}
+
+export fn latch_wait(l: &Latch) -> void effect [sync, time] {
+    while std.atomic.load(&l.count) > 0 {
+        std.time.sleep_ms(1);
+    }
 }

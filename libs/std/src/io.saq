@@ -1,5 +1,7 @@
 module std.io;
 
+import std.collections;
+
 export fn print_text(value: string) -> void effect [io] {
     print(value);
 }
@@ -36,4 +38,116 @@ export fn write_file(path: string, contents: string) -> bool effect [io] {
 
 export fn file_exists(path: string) -> bool effect [io] {
     return __file_exists(path);
+}
+
+
+export fn read_all(path: string) -> string effect [io] {
+    return __file_read(path);
+}
+
+export fn write_all(path: string, contents: string) -> bool effect [io] {
+    return __file_write(path, contents);
+}
+
+export fn append_all(path: string, contents: string) -> bool effect [io] {
+    return __file_append(path, contents);
+}
+
+export fn read_line(text: string, index: i64) -> string effect [io] {
+    return __str_line(text, index);
+}
+
+export fn buffer_new() -> Vector<u8> effect [alloc] {
+    return std.collections.vector_new<u8>();
+}
+
+export fn buffer_len(buf: &Vector<u8>) -> usize effect pure {
+    return buf.len;
+}
+
+export fn buffer_push_byte(buf: &mut Vector<u8>, value: u8) -> void effect [alloc, unsafe] {
+    std.collections.vector_push<u8>(buf, value);
+}
+
+export fn buffer_write_string(buf: &mut Vector<u8>, value: string) -> void effect [alloc, unsafe] {
+    __buffer_append(buf, value);
+}
+
+export fn buffer_to_string(buf: &Vector<u8>) -> string effect [alloc] {
+    return __str_from_bytes(buf.data, cast<i64>(buf.len));
+}
+
+export fn buffer_clear(buf: &mut Vector<u8>) -> void effect pure {
+    buf.len = 0;
+}
+
+export struct BufferedReader {
+    data: string;
+    pos: usize;
+}
+
+export fn reader_new(data: string) -> BufferedReader effect [alloc] {
+    return BufferedReader { data: __str_clone(data), pos: 0 };
+}
+
+export fn reader_has_more(r: &BufferedReader) -> bool effect pure {
+    return r.pos < len(r.data);
+}
+
+export fn reader_read_byte(r: &mut BufferedReader) -> i64 effect [alloc] {
+    if r.pos >= len(r.data) {
+        return -1;
+    }
+    let value: i64 = cast<i64>(r.data[r.pos]);
+    r.pos = r.pos + 1;
+    return value;
+}
+
+export fn reader_read_line(r: &mut BufferedReader) -> string effect [alloc] {
+    if r.pos >= len(r.data) {
+        return "";
+    }
+    let remaining: string = __str_substring(r.data, cast<i64>(r.pos), cast<i64>(len(r.data) - r.pos));
+    let idx: i64 = __str_find_byte(remaining, 10);
+    if idx < 0 {
+        r.pos = len(r.data);
+        return remaining;
+    }
+    let line: string = __str_substring(remaining, 0, idx);
+    r.pos = r.pos + cast<usize>(idx) + 1;
+    return line;
+}
+
+export fn reader_read_to_end(r: &mut BufferedReader) -> string effect [alloc] {
+    if r.pos >= len(r.data) {
+        return "";
+    }
+    let remaining: string = __str_substring(r.data, cast<i64>(r.pos), cast<i64>(len(r.data) - r.pos));
+    r.pos = len(r.data);
+    return remaining;
+}
+
+export struct BufferedWriter {
+    data: Vector<u8>;
+}
+
+export fn writer_new() -> BufferedWriter effect [alloc] {
+    return BufferedWriter { data: buffer_new() };
+}
+
+export fn writer_write_byte(w: &mut BufferedWriter, value: u8) -> void effect [alloc, unsafe] {
+    buffer_push_byte(&mut w.data, value);
+}
+
+export fn writer_write_string(w: &mut BufferedWriter, value: string) -> void effect [alloc, unsafe] {
+    buffer_write_string(&mut w.data, value);
+}
+
+export fn writer_to_string(w: &BufferedWriter) -> string effect [alloc] {
+    return buffer_to_string(&w.data);
+}
+
+export fn writer_flush(w: &BufferedWriter, path: string) -> bool effect [io, alloc, unsafe] {
+    let contents: string = buffer_to_string(&w.data);
+    return write_file(path, contents);
 }

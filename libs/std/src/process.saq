@@ -11,3 +11,11 @@ export fn run(command: string) -> i64 effect [process] {
 export fn exit(code: i32) -> void effect [process] {
     exit(code);
 }
+
+export fn arg_count() -> i64 effect [process] {
+    return __arg_count();
+}
+
+export fn arg(index: i64) -> string effect [process] {
+    return __arg_at(index);
+}

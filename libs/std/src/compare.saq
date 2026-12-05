@@ -1,0 +1,97 @@
+module std.compare;
+
+export trait PartialEq {
+    fn eq(&self, other: &Self) -> bool;
+}
+
+export trait PartialOrd {
+    fn cmp(&self, other: &Self) -> i64;
+}
+
+impl PartialEq for bool {
+    fn eq(&self, other: &bool) -> bool effect pure { return *self == *other; }
+}
+impl PartialEq for i64 {
+    fn eq(&self, other: &i64) -> bool effect pure { return *self == *other; }
+}
+impl PartialEq for u8 {
+    fn eq(&self, other: &u8) -> bool effect pure { return *self == *other; }
+}
+impl PartialEq for usize {
+    fn eq(&self, other: &usize) -> bool effect pure { return *self == *other; }
+}
+impl PartialEq for f64 {
+    fn eq(&self, other: &f64) -> bool effect pure { return *self == *other; }
+}
+impl PartialEq for string {
+    fn eq(&self, other: &string) -> bool effect pure { return *self == *other; }
+}
+
+impl PartialOrd for bool {
+    fn cmp(&self, other: &bool) -> i64 effect pure {
+        if *self == *other { return 0; }
+        if *self { return 1; }
+        return -1;
+    }
+}
+impl PartialOrd for i64 {
+    fn cmp(&self, other: &i64) -> i64 effect pure {
+        if *self < *other { return -1; }
+        if *self > *other { return 1; }
+        return 0;
+    }
+}
+impl PartialOrd for u8 {
+    fn cmp(&self, other: &u8) -> i64 effect pure {
+        if *self < *other { return -1; }
+        if *self > *other { return 1; }
+        return 0;
+    }
+}
+impl PartialOrd for usize {
+    fn cmp(&self, other: &usize) -> i64 effect pure {
+        if *self < *other { return -1; }
+        if *self > *other { return 1; }
+        return 0;
+    }
+}
+impl PartialOrd for f64 {
+    fn cmp(&self, other: &f64) -> i64 effect pure {
+        if *self < *other { return -1; }
+        if *self > *other { return 1; }
+        return 0;
+    }
+}
+impl PartialOrd for string {
+    fn cmp(&self, other: &string) -> i64 effect pure {
+        return __str_cmp(*self, *other);
+    }
+}
+
+export fn eq<T: PartialEq>(a: T, b: T) -> bool effect pure {
+    return a.eq(&b);
+}
+
+export fn ne<T: PartialEq>(a: T, b: T) -> bool effect pure {
+    return !a.eq(&b);
+}
+
+export fn lt<T: PartialOrd>(a: T, b: T) -> bool effect pure {
+    return a.cmp(&b) < 0;
+}
+
+export fn le<T: PartialOrd>(a: T, b: T) -> bool effect pure {
+    return a.cmp(&b) <= 0;
+}
+
+export fn gt<T: PartialOrd>(a: T, b: T) -> bool effect pure {
+    return a.cmp(&b) > 0;
+}
+
+export fn ge<T: PartialOrd>(a: T, b: T) -> bool effect pure {
+    return a.cmp(&b) >= 0;
+}
+
+export fn compare<T: PartialOrd>(a: T, b: T) -> i64 effect pure {
+    return a.cmp(&b);
+}

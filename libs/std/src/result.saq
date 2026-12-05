@@ -1,8 +1,24 @@
 module std.result;
 
+import std.option;
+
 export enum Result<T, E> {
     Ok(T),
     Err(E),
+}
+
+export fn is_ok<T, E>(value: Result<T, E>) -> bool effect pure {
+    match value {
+        Result.Ok(_) => { return true; },
+        Result.Err(_) => { return false; },
+    }
+}
+
+export fn is_err<T, E>(value: Result<T, E>) -> bool effect pure {
+    match value {
+        Result.Ok(_) => { return false; },
+        Result.Err(_) => { return true; },
+    }
 }
 
 export fn unwrap<T, E>(value: Result<T, E>) -> T effect [process] {
@@ -16,5 +32,97 @@ export fn unwrap_err<T, E>(value: Result<T, E>) -> E effect [process] {
     match value {
         Result.Ok(_) => { panic("attempted to unwrap_err Ok"); },
         Result.Err(error) => { return error; },
+    }
+}
+
+export fn expect<T, E>(value: Result<T, E>, message: string) -> T effect [process] {
+    match value {
+        Result.Ok(item) => { return item; },
+        Result.Err(_) => { panic(message); },
+    }
+}
+
+export fn unwrap_or<T, E>(value: Result<T, E>, fallback: T) -> T effect pure {
+    match value {
+        Result.Ok(item) => { return item; },
+        Result.Err(_) => { return fallback; },
+    }
+}
+
+export fn unwrap_or_else<T, E>(value: Result<T, E>, fallback: fn(E) -> T) -> T effect pure {
+    match value {
+        Result.Ok(item) => { return item; },
+        Result.Err(error) => { return fallback(error); },
+    }
+}
+
+export fn map<T, U, E>(value: Result<T, E>, f: fn(T) -> U) -> Result<U, E> effect pure {
+    match value {
+        Result.Ok(item) => { return Result.Ok(f(item)); },
+        Result.Err(error) => { return Result.Err(error); },
+    }
+}
+
+export fn map_err<T, E, F>(value: Result<T, E>, f: fn(E) -> F) -> Result<T, F> effect pure {
+    match value {
+        Result.Ok(item) => { return Result.Ok(item); },
+        Result.Err(error) => { return Result.Err(f(error)); },
+    }
+}
+
+export fn and_then<T, U, E>(value: Result<T, E>, f: fn(T) -> Result<U, E>) -> Result<U, E> effect pure {
+    match value {
+        Result.Ok(item) => { return f(item); },
+        Result.Err(error) => { return Result.Err(error); },
+    }
+}
+
+export fn or_else<T, E, F>(value: Result<T, E>, f: fn(E) -> Result<T, F>) -> Result<T, F> effect pure {
+    match value {
+        Result.Ok(item) => { return Result.Ok(item); },
+        Result.Err(error) => { return f(error); },
+    }
+}
+
+export fn inspect<T, E>(value: Result<T, E>, f: fn(&T) -> void) -> Result<T, E> effect pure {
+    match value {
+        Result.Ok(item) => {
+            f(&item);
+            return Result.Ok(item);
+        },
+        Result.Err(error) => { return Result.Err(error); },
+    }
+}
+
+export fn ok<T, E>(value: Result<T, E>) -> Option<T> effect pure {
+    match value {
+        Result.Ok(item) => { return Option.Some(item); },
+        Result.Err(_) => { return Option.None; },
+    }
+}
+
+export fn err<T, E>(value: Result<T, E>) -> Option<E> effect pure {
+    match value {
+        Result.Ok(_) => { return Option.None; },
+        Result.Err(error) => { return Option.Some(error); },
+    }
+}
+
+export fn flatten<T, E>(value: Result<Result<T, E>, E>) -> Result<T, E> effect pure {
+    match value {
+        Result.Ok(inner) => { return inner; },
+        Result.Err(error) => { return Result.Err(error); },
+    }
+}
+
+export fn transpose<T, E>(value: Result<Option<T>, E>) -> Option<Result<T, E>> effect pure {
+    match value {
+        Result.Ok(inner) => {
+            match inner {
+                Option.Some(item) => { return Option.Some(Result.Ok(item)); },
+                Option.None => { return Option.None; },
+            }
+        },
+        Result.Err(error) => { return Option.Some(Result.Err(error)); },
     }
 }

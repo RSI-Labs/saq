@@ -1,9 +1,101 @@
 module std.string;
 
+import std.collections;
+
 export fn equal(a: string, b: string) -> bool effect pure {
     return a == b;
 }
 
 export fn not_equal(a: string, b: string) -> bool effect pure {
     return a != b;
+}
+
+export fn length(value: string) -> usize effect pure {
+    return len(value);
+}
+
+export fn is_empty(value: string) -> bool effect pure {
+    return len(value) == 0;
+}
+
+export fn char_at(value: string, index: usize) -> i64 effect pure {
+    return cast<i64>(value[index]);
+}
+
+export fn starts_with(value: string, prefix: string) -> bool effect pure {
+    return __str_starts_with(value, prefix);
+}
+
+export fn ends_with(value: string, suffix: string) -> bool effect pure {
+    return __str_ends_with(value, suffix);
+}
+
+export fn contains(value: string, needle: string) -> bool effect pure {
+    return __str_contains(value, needle);
+}
+
+export fn compare(a: string, b: string) -> i64 effect pure {
+    return __str_cmp(a, b);
+}
+
+export fn to_upper(value: string) -> string effect [alloc] {
+    return __str_to_upper(value);
+}
+
+export fn to_lower(value: string) -> string effect [alloc] {
+    return __str_to_lower(value);
+}
+
+export fn trim(value: string) -> string effect [alloc] {
+    return __str_trim(value);
+}
+
+export fn substring(value: string, start: i64, length: i64) -> string effect [alloc] {
+    return __str_substring(value, start, length);
+}
+
+export fn replace(value: string, from: string, to: string) -> string effect [alloc] {
+    return __str_replace(value, from, to);
+}
+
+
+export fn split_lines(text: string) -> std.collections.Vector<string> effect [alloc, unsafe] {
+    let mut out: std.collections.Vector<string> = std.collections.vector_new<string>();
+    split_lines_from(text, 0, &mut out);
+    return out;
+}
+
+fn split_lines_from(text: string, start: usize, out: &mut std.collections.Vector<string>) -> void effect [alloc, unsafe] {
+    if start >= len(text) {
+        if start == len(text) && len(text) > 0 {
+            // trailing empty line already handled by loop boundary
+        }
+        return;
+    }
+    let idx: i64 = __str_find_byte(__str_substring(text, cast<i64>(start), cast<i64>(len(text) - start)), 10);
+    if idx < 0 {
+        let rest: string = __str_substring(text, cast<i64>(start), cast<i64>(len(text) - start));
+        std.collections.vector_push<string>(out, rest);
+        return;
+    }
+    let line: string = __str_substring(text, cast<i64>(start), idx);
+    std.collections.vector_push<string>(out, line);
+    split_lines_from(text, start + cast<usize>(idx) + 1, out);
+}
+
+export fn join(items: &std.collections.Vector<string>, separator: string) -> string effect [alloc, unsafe] {
+    return join_from(items, 0, separator, "");
+}
+
+fn join_from(items: &std.collections.Vector<string>, index: usize, separator: string, acc: string) -> string effect [alloc, unsafe] {
+    if index >= items.len {
+        return acc;
+    }
+    let item: string = std.collections.vector_get<string>(items, index);
+    if index == 0 {
+        let next: string = __str_clone(item);
+        return join_from(items, index + 1, separator, next);
+    }
+    let next: string = __str_concat(__str_concat(acc, separator), item);
+    return join_from(items, index + 1, separator, next);
 }

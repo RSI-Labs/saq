@@ -1,0 +1,35 @@
+module std.cli;
+
+export fn arg_count() -> i64 effect [process] {
+    return __arg_count();
+}
+
+export fn arg(index: i64) -> string effect [process] {
+    return __arg_at(index);
+}
+
+export fn has_flag(name: string) -> bool effect [process, alloc] {
+    let count: i64 = __arg_count();
+    let mut i: i64 = 0;
+    while i < count {
+        let value: string = __arg_at(i);
+        if value == __str_clone(name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export fn option_value(name: string) -> string effect [process, alloc] {
+    let count: i64 = __arg_count();
+    let mut i: i64 = 0;
+    while i < count - 1 {
+        let value: string = __arg_at(i);
+        if value == __str_clone(name) {
+            return __arg_at(i + 1);
+        }
+        i = i + 1;
+    }
+    return "";
+}

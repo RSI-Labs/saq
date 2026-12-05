@@ -1,0 +1,35 @@
+module test.stdlib_collections;
+// expect: 2
+// expect: 10
+// expect: 20
+// expect: 20
+// expect: 1
+// expect: 0
+// expect: 100
+// expect: 200
+// expect: false
+// expect: 200
+// expect: 0
+import std.io;
+import std.option;
+import std.collections;
+fn main() -> i64 {
+    let mut v: std.collections.Vector<i64> = std.collections.vector_new<i64>();
+    std.collections.vector_push<i64>(&mut v, 10);
+    std.collections.vector_push<i64>(&mut v, 20);
+    print(std.collections.vector_len<i64>(&v)); print("\n");
+    print(std.collections.vector_get<i64>(&v, 0)); print("\n");
+    print(std.collections.vector_get<i64>(&v, 1)); print("\n");
+    let x = std.collections.vector_pop<i64>(&mut v);
+    print(x); print("\n");
+    print(std.collections.vector_len<i64>(&v)); print("\n");
+
+    let mut m: std.collections.HashMap<i64, i64> = std.collections.hashmap_new<i64, i64>();
+    print(std.option.unwrap_or<i64>(std.collections.hashmap_insert<i64,i64>(&mut m, 1, 100), 0)); print("\n");
+    print(std.option.unwrap_or<i64>(std.collections.hashmap_insert<i64,i64>(&mut m, 1, 200), 0)); print("\n");
+    print(std.option.unwrap_or<i64>(std.collections.hashmap_get<i64,i64>(&m, 1), 0)); print("\n");
+    print(std.collections.hashmap_contains<i64,i64>(&m, 2)); print("\n");
+    print(std.option.unwrap_or<i64>(std.collections.hashmap_remove<i64,i64>(&mut m, 1), 0)); print("\n");
+    print(std.collections.hashmap_len<i64,i64>(&m)); print("\n");
+    return 0;
+}

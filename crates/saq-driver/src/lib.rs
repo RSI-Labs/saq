@@ -41,6 +41,10 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             SourceUnit::new("<std>/io.saq", include_str!("../../../libs/std/src/io.saq")),
         ),
         (
+            "std.iter".into(),
+            SourceUnit::new("<std>/iter.saq", include_str!("../../../libs/std/src/iter.saq")),
+        ),
+        (
             "std.thread".into(),
             SourceUnit::new(
                 "<std>/thread.saq",
@@ -59,6 +63,13 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             SourceUnit::new(
                 "<std>/atomic.saq",
                 include_str!("../../../libs/std/src/atomic.saq"),
+            ),
+        ),
+        (
+            "std.asyncio".into(),
+            SourceUnit::new(
+                "<std>/async.saq",
+                include_str!("../../../libs/std/src/async.saq"),
             ),
         ),
         (
@@ -94,10 +105,38 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             SourceUnit::new("<std>/fs.saq", include_str!("../../../libs/std/src/fs.saq")),
         ),
         (
+            "std.http".into(),
+            SourceUnit::new(
+                "<std>/http.saq",
+                include_str!("../../../libs/std/src/http.saq"),
+            ),
+        ),
+        (
             "std.math".into(),
             SourceUnit::new(
                 "<std>/math.saq",
                 include_str!("../../../libs/std/src/math.saq"),
+            ),
+        ),
+        (
+            "std.memory".into(),
+            SourceUnit::new(
+                "<std>/memory.saq",
+                include_str!("../../../libs/std/src/memory.saq"),
+            ),
+        ),
+        (
+            "std.ptr".into(),
+            SourceUnit::new(
+                "<std>/ptr.saq",
+                include_str!("../../../libs/std/src/ptr.saq"),
+            ),
+        ),
+        (
+            "std.slice".into(),
+            SourceUnit::new(
+                "<std>/slice.saq",
+                include_str!("../../../libs/std/src/slice.saq"),
             ),
         ),
         (
@@ -119,6 +158,118 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
             SourceUnit::new(
                 "<std>/string.saq",
                 include_str!("../../../libs/std/src/string.saq"),
+            ),
+        ),
+        (
+            "std.convert".into(),
+            SourceUnit::new(
+                "<std>/convert.saq",
+                include_str!("../../../libs/std/src/convert.saq"),
+            ),
+        ),
+        (
+            "std.encoding".into(),
+            SourceUnit::new(
+                "<std>/encoding.saq",
+                include_str!("../../../libs/std/src/encoding.saq"),
+            ),
+        ),
+        (
+            "std.panic".into(),
+            SourceUnit::new(
+                "<std>/panic.saq",
+                include_str!("../../../libs/std/src/panic.saq"),
+            ),
+        ),
+        (
+            "std.fmt".into(),
+            SourceUnit::new(
+                "<std>/fmt.saq",
+                include_str!("../../../libs/std/src/fmt.saq"),
+            ),
+        ),
+        (
+            "std.hash".into(),
+            SourceUnit::new(
+                "<std>/hash.saq",
+                include_str!("../../../libs/std/src/hash.saq"),
+            ),
+        ),
+        (
+            "std.collections".into(),
+            SourceUnit::new(
+                "<std>/collections.saq",
+                include_str!("../../../libs/std/src/collections.saq"),
+            ),
+        ),
+        (
+            "std.time".into(),
+            SourceUnit::new(
+                "<std>/time.saq",
+                include_str!("../../../libs/std/src/time.saq"),
+            ),
+        ),
+        (
+            "std.compare".into(),
+            SourceUnit::new(
+                "<std>/compare.saq",
+                include_str!("../../../libs/std/src/compare.saq"),
+            ),
+        ),
+        (
+            "std.crypto".into(),
+            SourceUnit::new(
+                "<std>/crypto.saq",
+                include_str!("../../../libs/std/src/crypto.saq"),
+            ),
+        ),
+        (
+            "std.types".into(),
+            SourceUnit::new(
+                "<std>/types.saq",
+                include_str!("../../../libs/std/src/types.saq"),
+            ),
+        ),
+        (
+            "std.clone".into(),
+            SourceUnit::new(
+                "<std>/clone.saq",
+                include_str!("../../../libs/std/src/clone.saq"),
+            ),
+        ),
+        (
+            "std.compress".into(),
+            SourceUnit::new(
+                "<std>/compress.saq",
+                include_str!("../../../libs/std/src/compress.saq"),
+            ),
+        ),
+        (
+            "std.assert".into(),
+            SourceUnit::new(
+                "<std>/assert.saq",
+                include_str!("../../../libs/std/src/assert.saq"),
+            ),
+        ),
+        (
+            "std.cli".into(),
+            SourceUnit::new(
+                "<std>/cli.saq",
+                include_str!("../../../libs/std/src/cli.saq"),
+            ),
+        ),
+        (
+            "std.os".into(),
+            SourceUnit::new(
+                "<std>/os.saq",
+                include_str!("../../../libs/std/src/os.saq"),
+            ),
+        ),
+        (
+            "std.random".into(),
+            SourceUnit::new(
+                "<std>/random.saq",
+                include_str!("../../../libs/std/src/random.saq"),
             ),
         ),
     ]

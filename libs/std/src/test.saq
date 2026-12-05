@@ -1,0 +1,82 @@
+module std.test;
+
+import std.assert;
+import std.option;
+import std.result;
+import std.compare;
+import std.string;
+
+export fn assert(condition: bool) -> void effect [process] {
+    std.assert.assert(condition);
+}
+
+export fn assert_true(value: bool) -> void effect [process] {
+    std.assert.assert_true(value);
+}
+
+export fn assert_false(value: bool) -> void effect [process] {
+    std.assert.assert_false(value);
+}
+
+export fn assert_eq<T: PartialEq>(actual: T, expected: T) -> void effect [process] {
+    if !std.compare.eq<T>(actual, expected) {
+        panic("assertion failed: values are not equal");
+    }
+}
+
+export fn assert_ne<T: PartialEq>(actual: T, expected: T) -> void effect [process] {
+    if std.compare.eq<T>(actual, expected) {
+        panic("assertion failed: values are equal");
+    }
+}
+
+export fn assert_eq_i64(actual: i64, expected: i64) -> void effect [process] {
+    std.assert.assert_eq_i64(actual, expected);
+}
+
+export fn assert_ne_i64(actual: i64, expected: i64) -> void effect [process] {
+    std.assert.assert_ne_i64(actual, expected);
+}
+
+export fn assert_some<T>(value: Option<T>) -> void effect [process] {
+    match value {
+        Option.Some(_) => { },
+        Option.None => { panic("assertion failed: expected Some"); },
+    }
+}
+
+export fn assert_none<T>(value: Option<T>) -> void effect [process] {
+    match value {
+        Option.Some(_) => { panic("assertion failed: expected None"); },
+        Option.None => { },
+    }
+}
+
+export fn assert_ok<T, E>(value: Result<T, E>) -> void effect [process] {
+    if !std.result.is_ok<T, E>(value) {
+        panic("assertion failed: expected Ok");
+    }
+}
+
+export fn assert_err<T, E>(value: Result<T, E>) -> void effect [process] {
+    if !std.result.is_err<T, E>(value) {
+        panic("assertion failed: expected Err");
+    }
+}
+
+export fn assert_contains(text: string, needle: string) -> void effect [process] {
+    if !std.string.contains(text, needle) {
+        panic("assertion failed: text does not contain needle");
+    }
+}
+
+export fn assert_approx_eq(actual: f64, expected: f64, tolerance: f64) -> void effect [process] {
+    let diff: f64 = if actual > expected { actual - expected } else { expected - actual };
+    if diff > tolerance {
+        panic("assertion failed: values are not approximately equal");
+    }
+}
+
+export fn black_box<T>(value: T) -> T effect pure {
+    return value;
+}

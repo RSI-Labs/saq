@@ -1,0 +1,29 @@
+module std.assert;
+
+export fn assert(condition: bool) -> void effect [process] {
+    assert(condition);
+}
+
+export fn assert_eq_i64(actual: i64, expected: i64) -> void effect [process] {
+    if actual != expected {
+        panic("assertion failed: values are not equal");
+    }
+}
+
+export fn assert_ne_i64(actual: i64, expected: i64) -> void effect [process] {
+    if actual == expected {
+        panic("assertion failed: values are equal");
+    }
+}
+
+export fn assert_true(value: bool) -> void effect [process] {
+    if !value {
+        panic("assertion failed: expected true");
+    }
+}
+
+export fn assert_false(value: bool) -> void effect [process] {
+    if value {
+        panic("assertion failed: expected false");
+    }
+}

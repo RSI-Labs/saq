@@ -1,0 +1,220 @@
+module std.time;
+
+export fn now() -> i64 effect [time] {
+    return __time_now();
+}
+
+export fn sleep_ms(ms: i64) -> void effect [time] {
+    __sleep_ms(ms);
+}
+
+export struct Duration {
+    seconds: i64;
+    nanos: i64;
+}
+
+export fn duration_from_seconds(seconds: i64) -> Duration effect pure {
+    return Duration { seconds: seconds, nanos: 0 };
+}
+
+export fn duration_from_millis(ms: i64) -> Duration effect pure {
+    return Duration { seconds: ms / 1000, nanos: (ms % 1000) * 1000000 };
+}
+
+export fn duration_as_seconds(d: &Duration) -> i64 effect pure {
+    return d.seconds;
+}
+
+export fn duration_as_millis(d: &Duration) -> i64 effect pure {
+    return d.seconds * 1000 + d.nanos / 1000000;
+}
+
+export fn duration_add(a: &Duration, b: &Duration) -> Duration effect pure {
+    let mut seconds: i64 = a.seconds + b.seconds;
+    let mut nanos: i64 = a.nanos + b.nanos;
+    if nanos >= 1000000000 {
+        seconds = seconds + nanos / 1000000000;
+        nanos = nanos % 1000000000;
+    }
+    return Duration { seconds: seconds, nanos: nanos };
+}
+
+export fn duration_sub(a: &Duration, b: &Duration) -> Duration effect pure {
+    let mut seconds: i64 = a.seconds - b.seconds;
+    let mut nanos: i64 = a.nanos - b.nanos;
+    if nanos < 0 {
+        seconds = seconds - 1;
+        nanos = nanos + 1000000000;
+    }
+    return Duration { seconds: seconds, nanos: nanos };
+}
+
+export struct Instant {
+    seconds: i64;
+}
+
+export fn instant_now() -> Instant effect [time] {
+    return Instant { seconds: __time_now() };
+}
+
+export fn instant_elapsed_seconds(start: Instant) -> i64 effect [time] {
+    return __time_now() - start.seconds;
+}
+
+export struct Date {
+    year: i64;
+    month: i64;
+    day: i64;
+}
+
+export fn date_new(year: i64, month: i64, day: i64) -> Date effect pure {
+    return Date { year: year, month: month, day: day };
+}
+
+export fn date_today() -> Date effect [time] {
+    return date_from_timestamp(__time_now());
+}
+
+export fn date_from_timestamp(timestamp: i64) -> Date effect pure {
+    let z: i64 = timestamp / 86400;
+    let shifted: i64 = z + 719468;
+    let era: i64 = if shifted >= 0 { shifted / 146097 } else { (shifted - 146096) / 146097 };
+    let doe: i64 = shifted - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year: i64 = if m <= 2 { y + 1 } else { y };
+    return Date { year: year, month: m, day: d };
+}
+
+export fn date_year(d: &Date) -> i64 effect pure {
+    return d.year;
+}
+
+export fn date_month(d: &Date) -> i64 effect pure {
+    return d.month;
+}
+
+export fn date_day(d: &Date) -> i64 effect pure {
+    return d.day;
+}
+
+export fn date_is_leap_year(year: i64) -> bool effect pure {
+    if year % 4 != 0 { return false; }
+    if year % 100 != 0 { return true; }
+    return year % 400 == 0;
+}
+
+export fn date_days_in_month(year: i64, month: i64) -> i64 effect pure {
+    if month == 2 {
+        if date_is_leap_year(year) { return 29; }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    return 31;
+}
+
+export fn date_to_timestamp(d: &Date) -> i64 effect pure {
+    let mut y: i64 = d.year;
+    let mut m: i64 = d.month;
+    if m <= 2 {
+        y = y - 1;
+        m = m + 12;
+    }
+    let era: i64 = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe: i64 = y - era * 400;
+    let doy: i64 = (153 * (m - 3) + 2) / 5 + d.day - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days: i64 = era * 146097 + doe - 719468;
+    return days * 86400;
+}
+
+export struct DateTime {
+    timestamp: i64;
+}
+
+export fn datetime_now() -> DateTime effect [time] {
+    return DateTime { timestamp: __time_now() };
+}
+
+export fn datetime_from_timestamp(timestamp: i64) -> DateTime effect pure {
+    return DateTime { timestamp: timestamp };
+}
+
+export fn datetime_to_timestamp(dt: &DateTime) -> i64 effect pure {
+    return dt.timestamp;
+}
+
+export fn datetime_year(dt: &DateTime) -> i64 effect pure {
+    return date_year(&date_from_timestamp(dt.timestamp));
+}
+
+export fn datetime_month(dt: &DateTime) -> i64 effect pure {
+    return date_month(&date_from_timestamp(dt.timestamp));
+}
+
+export fn datetime_day(dt: &DateTime) -> i64 effect pure {
+    return date_day(&date_from_timestamp(dt.timestamp));
+}
+
+export fn datetime_hour(dt: &DateTime) -> i64 effect pure {
+    return (dt.timestamp / 3600) % 24;
+}
+
+export fn datetime_minute(dt: &DateTime) -> i64 effect pure {
+    return (dt.timestamp / 60) % 60;
+}
+
+export fn datetime_second(dt: &DateTime) -> i64 effect pure {
+    return dt.timestamp % 60;
+}
+
+export struct Timer {
+    start: i64;
+}
+
+export fn timer_start() -> Timer effect [time] {
+    return Timer { start: __time_now() };
+}
+
+export fn timer_elapsed_seconds(t: &Timer) -> i64 effect [time] {
+    return __time_now() - t.start;
+}
+
+export struct Interval {
+    duration_ms: i64;
+    next_ms: i64;
+}
+
+export fn interval_new(duration_ms: i64) -> Interval effect [time] {
+    return Interval { duration_ms: duration_ms, next_ms: __time_now() * 1000 + duration_ms };
+}
+
+export fn interval_next(iv: &mut Interval) -> void effect [time] {
+    let now_ms: i64 = __time_now() * 1000;
+    if now_ms < iv.next_ms {
+        std.time.sleep_ms(iv.next_ms - now_ms);
+    }
+    iv.next_ms = iv.next_ms + iv.duration_ms;
+}
+
+export fn interval_cancel(iv: &mut Interval) -> void effect pure {
+    iv.duration_ms = 0;
+}
+
+export fn timezone_utc() -> string effect pure {
+    return "UTC";
+}
+
+export fn timezone_local() -> string effect [process] {
+    let tz = __env_get("TZ");
+    if len(tz) == 0 {
+        return "local";
+    }
+    return tz;
+}

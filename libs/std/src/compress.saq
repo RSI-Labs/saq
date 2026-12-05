@@ -1,0 +1,9 @@
+module std.compress;
+
+export fn compress(data: string) -> string effect [alloc] {
+    return __compress(data);
+}
+
+export fn decompress(data: string) -> string effect [alloc] {
+    return __decompress(data);
+}

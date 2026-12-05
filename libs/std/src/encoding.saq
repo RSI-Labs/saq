@@ -1,0 +1,25 @@
+module std.encoding;
+
+export fn base64_encode(text: string) -> string effect [alloc] {
+    return __base64_encode(text);
+}
+
+export fn base64_decode(text: string) -> string effect [alloc] {
+    return __base64_decode(text);
+}
+
+export fn hex_encode(text: string) -> string effect [alloc] {
+    return __hex_encode(text);
+}
+
+export fn hex_decode(text: string) -> string effect [alloc] {
+    return __hex_decode(text);
+}
+
+export fn url_encode(text: string) -> string effect [alloc] {
+    return __url_encode(text);
+}
+
+export fn url_decode(text: string) -> string effect [alloc] {
+    return __url_decode(text);
+}

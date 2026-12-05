@@ -14,13 +14,33 @@
 #include <process.h>
 #else
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
+#endif
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/utsname.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <zlib.h>
 #include <sched.h>
 #include <pthread.h>
+
+typedef struct {
+    void *ptr;
+    long long len;
+} SaqString;
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <sys/types.h>
+#include <net/if.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <time.h>
@@ -1450,10 +1470,12 @@ typedef struct SaqThreadHandle {
     pthread_t thread;
     long long (*function)(void);
     long long result;
+    long long id;
 } SaqThreadHandle;
 
 static void *saq_thread_entry(void *argument) {
     SaqThreadHandle *handle = (SaqThreadHandle *)argument;
+    handle->id = (long long)(uintptr_t)pthread_self();
     handle->result = handle->function();
     return NULL;
 }
@@ -1588,6 +1610,1299 @@ void saq_std_mutex_unlock(void *raw) {
     if (raw != NULL) {
         pthread_mutex_unlock((pthread_mutex_t *)raw);
     }
+}
+
+long long saq_std_time_now(void) {
+    return (long long)time(NULL);
+}
+
+void saq_std_sleep_ms(long long ms) {
+    if (ms < 0) {
+        ms = 0;
+    }
+    usleep((useconds_t)(ms * 1000));
+}
+
+unsigned long long saq_std_random_u64(void) {
+    return ((unsigned long long)rand() << 32) ^ (unsigned long long)rand();
+}
+
+void *saq_std_ptr_offset(void *ptr, long long offset) {
+    if (ptr == NULL) {
+        return NULL;
+    }
+    return (void *)((unsigned char *)ptr + offset);
+}
+
+int saq_ptr_is_null(void *ptr) {
+    return ptr == NULL;
+}
+
+long long saq_thread_id(void) {
+    return (long long)(uintptr_t)pthread_self();
+}
+
+long long saq_thread_handle_id(void *raw) {
+    if (raw == NULL) {
+        return 0;
+    }
+    SaqThreadHandle *handle = (SaqThreadHandle *)raw;
+    return handle->id;
+}
+
+long long saq_call_i64(long long (*fn_ptr)(long long), long long value) {
+    if (fn_ptr == NULL) {
+        return 0;
+    }
+    return fn_ptr(value);
+}
+
+SaqString saq_call_string(SaqString (*fn_ptr)(SaqString), SaqString arg) {
+    SaqString result = { NULL, 0 };
+    if (fn_ptr == NULL) {
+        return result;
+    }
+    return fn_ptr(arg);
+}
+
+void saq_thread_yield(void) {
+    sched_yield();
+}
+
+static int saq_saved_argc = 0;
+static char **saq_saved_argv = NULL;
+
+char *saq_process_args(unsigned long long *out_len) {
+#if defined(__APPLE__)
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+#else
+    int argc = 0;
+    char **argv = NULL;
+#endif
+    saq_saved_argc = argc;
+    saq_saved_argv = argv;
+    size_t total = 1;
+    for (int i = 0; i < argc; i++) {
+        total += strlen(argv[i]) + 1;
+    }
+    char *result = (char *)saq_alloc(total);
+    size_t used = 0;
+    for (int i = 0; i < argc; i++) {
+        size_t len = strlen(argv[i]);
+        memcpy(result + used, argv[i], len);
+        used += len;
+        result[used++] = '\n';
+    }
+    result[used] = '\0';
+    if (out_len != NULL) *out_len = used;
+    return result;
+}
+
+long long saq_arg_count(void) {
+#if defined(__APPLE__)
+    return (long long)*_NSGetArgc();
+#else
+    return (long long)saq_saved_argc;
+#endif
+}
+
+char *saq_arg_at(long long index, unsigned long long *out_len) {
+#if defined(__APPLE__)
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+#else
+    int argc = saq_saved_argc;
+    char **argv = saq_saved_argv;
+#endif
+    if (index < 0 || index >= argc || argv == NULL) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    const char *value = argv[index];
+    unsigned long long len = strlen(value);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, value, (size_t)len + 1);
+    return result;
+}
+
+char *saq_compress(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    uLong bound = compressBound((uLong)input_len);
+    char *result = (char *)saq_alloc(bound);
+    uLongf dest_len = bound;
+    int rc = compress2((Bytef *)result, &dest_len, (const Bytef *)input, (uLong)input_len, Z_DEFAULT_COMPRESSION);
+    if (rc != Z_OK) {
+        free(result);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    if (out_len != NULL) *out_len = (unsigned long long)dest_len;
+    return result;
+}
+
+char *saq_decompress(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned long long capacity = input_len * 10 + 1024;
+    if (capacity < 1024) capacity = 1024;
+    char *result = (char *)saq_alloc(capacity);
+    uLongf dest_len = (uLongf)capacity;
+    int rc = uncompress((Bytef *)result, &dest_len, (const Bytef *)input, (uLong)input_len);
+    if (rc != Z_OK) {
+        free(result);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    if (out_len != NULL) *out_len = (unsigned long long)dest_len;
+    return result;
+}
+
+char *saq_sha256(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(input, (CC_LONG)input_len, digest);
+    static const char hex[] = "0123456789abcdef";
+    unsigned long long out_size = CC_SHA256_DIGEST_LENGTH * 2;
+    char *result = (char *)saq_alloc(out_size + 1);
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        result[i * 2] = hex[digest[i] >> 4];
+        result[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+char *saq_sha512(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned char digest[CC_SHA512_DIGEST_LENGTH];
+    CC_SHA512(input, (CC_LONG)input_len, digest);
+    static const char hex[] = "0123456789abcdef";
+    unsigned long long out_size = CC_SHA512_DIGEST_LENGTH * 2;
+    char *result = (char *)saq_alloc(out_size + 1);
+    for (int i = 0; i < CC_SHA512_DIGEST_LENGTH; i++) {
+        result[i * 2] = hex[digest[i] >> 4];
+        result[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+char *saq_hmac_sha256(const char *key, unsigned long long key_len, const char *data, unsigned long long data_len, unsigned long long *out_len) {
+    unsigned char mac[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, key, (size_t)key_len, data, (size_t)data_len, mac);
+    static const char hex[] = "0123456789abcdef";
+    unsigned long long out_size = CC_SHA256_DIGEST_LENGTH * 2;
+    char *result = (char *)saq_alloc(out_size + 1);
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        result[i * 2] = hex[mac[i] >> 4];
+        result[i * 2 + 1] = hex[mac[i] & 15];
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+char *saq_str_line(const char *text, unsigned long long len, unsigned long long *out_len, long long index) {
+    unsigned long long start = 0;
+    unsigned long long line_no = 0;
+    while (line_no < (unsigned long long)index && start < len) {
+        if (text[start] == '\n') {
+            line_no++;
+        }
+        start++;
+    }
+    unsigned long long end = start;
+    while (end < len && text[end] != '\n') {
+        end++;
+    }
+    unsigned long long line_len = end - start;
+    if (out_len != NULL) *out_len = line_len;
+    char *result = (char *)saq_alloc(line_len + 1);
+    memcpy(result, text + start, (size_t)line_len);
+    result[line_len] = '\0';
+    return result;
+}
+
+unsigned long long saq_str_hash(const char *text, unsigned long long len) {
+    unsigned long long h = 0;
+    for (unsigned long long i = 0; i < len; i++) {
+        h = h * 31 + (unsigned char)text[i];
+    }
+    return h;
+}
+
+unsigned long long saq_hash_bytes(const char *text, unsigned long long len) {
+    unsigned long long h = 5381;
+    for (unsigned long long i = 0; i < len; i++) {
+        h = ((h << 5) + h) + (unsigned char)text[i];
+    }
+    return h;
+}
+
+long long saq_str_find_byte(const char *text, unsigned long long len, long long byte) {
+    for (unsigned long long i = 0; i < len; i++) {
+        if ((unsigned char)text[i] == (unsigned char)byte) {
+            return (long long)i;
+        }
+    }
+    return -1;
+}
+
+typedef struct {
+    void *data;
+    unsigned long long len;
+    unsigned long long cap;
+} SaqVector;
+
+void saq_buffer_append(SaqVector *v, const char *data, unsigned long long len) {
+    if (v == NULL || data == NULL || len == 0) {
+        return;
+    }
+    if (v->len + len > v->cap) {
+        unsigned long long new_cap = v->cap == 0 ? len : v->cap;
+        while (new_cap < v->len + len) {
+            new_cap *= 2;
+        }
+        void *new_data = realloc(v->data, (size_t)new_cap);
+        if (new_data == NULL) {
+            return;
+        }
+        v->data = new_data;
+        v->cap = new_cap;
+    }
+    memcpy((unsigned char *)v->data + v->len, data, (size_t)len);
+    v->len += len;
+}
+
+static int saq_http_parse_url(const char *url, unsigned long long url_len, char *host, size_t host_size, int *port, char *path, size_t path_size) {
+    char *copy = saq_path_copy(url, url_len);
+    if (copy == NULL) return 0;
+    char *p = copy;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    else if (strncmp(p, "https://", 8) == 0) p += 8;
+    char *slash = strchr(p, '/');
+    char *colon = strchr(p, ':');
+    if (colon != NULL && (slash == NULL || colon < slash)) {
+        size_t host_len = (size_t)(colon - p);
+        if (host_len >= host_size) host_len = host_size - 1;
+        memcpy(host, p, host_len);
+        host[host_len] = '\0';
+        *port = atoi(colon + 1);
+    } else {
+        size_t host_len = slash != NULL ? (size_t)(slash - p) : strlen(p);
+        if (host_len >= host_size) host_len = host_size - 1;
+        memcpy(host, p, host_len);
+        host[host_len] = '\0';
+        *port = 80;
+    }
+    if (slash != NULL) {
+        snprintf(path, path_size, "%s", slash);
+    } else {
+        strcpy(path, "/");
+    }
+    free(copy);
+    if (*port <= 0) *port = 80;
+    return 1;
+}
+
+char *saq_http_request(const char *method, const char *url, unsigned long long url_len, const char *body, unsigned long long body_len, unsigned long long *out_len) {
+    char host[256];
+    char path[2048];
+    int port = 80;
+    host[0] = '\0';
+    path[0] = '\0';
+    if (!saq_http_parse_url(url, url_len, host, sizeof(host), &port, path, sizeof(path))) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    struct hostent *he = gethostbyname(host);
+    if (he == NULL) {
+        close(sock);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sock);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    char header[4096];
+    int header_len = snprintf(header, sizeof(header),
+        "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: %llu\r\n\r\n",
+        method, path, host, (unsigned long long)body_len);
+    if (header_len < 0) header_len = 0;
+    send(sock, header, (size_t)header_len, 0);
+    if (body_len > 0 && body != NULL) {
+        send(sock, body, (size_t)body_len, 0);
+    }
+    size_t capacity = 4096;
+    size_t used = 0;
+    char *response = (char *)saq_alloc(capacity);
+    response[0] = '\0';
+    char chunk[4096];
+    ssize_t received;
+    while ((received = recv(sock, chunk, sizeof(chunk), 0)) > 0) {
+        if (used + (size_t)received + 1 > capacity) {
+            capacity *= 2;
+            char *new_response = (char *)saq_alloc(capacity);
+            memcpy(new_response, response, used);
+            free(response);
+            response = new_response;
+        }
+        memcpy(response + used, chunk, (size_t)received);
+        used += (size_t)received;
+        response[used] = '\0';
+    }
+    close(sock);
+    // extract body after blank line
+    char *body_start = NULL;
+    for (size_t i = 0; i + 3 < used; i++) {
+        if (response[i] == '\r' && response[i+1] == '\n' && response[i+2] == '\r' && response[i+3] == '\n') {
+            body_start = response + i + 4;
+            break;
+        }
+    }
+    if (body_start == NULL) {
+        body_start = response;
+    }
+    size_t body_size = used - (size_t)(body_start - response);
+    char *result = (char *)saq_alloc(body_size + 1);
+    memcpy(result, body_start, body_size);
+    result[body_size] = '\0';
+    free(response);
+    if (out_len != NULL) *out_len = body_size;
+    return result;
+}
+
+char *saq_http_get(const char *url, unsigned long long url_len, unsigned long long *out_len) {
+    return saq_http_request("GET", url, url_len, NULL, 0, out_len);
+}
+
+char *saq_http_post(const char *url, unsigned long long url_len, const char *body, unsigned long long body_len, unsigned long long *out_len) {
+    return saq_http_request("POST", url, url_len, body, body_len, out_len);
+}
+
+void saq_http_serve(long long port, void *handler_ptr) {
+    typedef SaqString (*SaqHandler)(SaqString);
+    SaqHandler handler = (SaqHandler)handler_ptr;
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) return;
+    int opt = 1;
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((unsigned short)port);
+    if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(server);
+        return;
+    }
+    if (listen(server, 16) != 0) {
+        close(server);
+        return;
+    }
+    for (;;) {
+        int client = accept(server, NULL, NULL);
+        if (client < 0) continue;
+        size_t capacity = 8192;
+        char *buffer = (char *)saq_alloc(capacity);
+        size_t used = 0;
+        ssize_t received;
+        while (used + 1 < capacity && (received = recv(client, buffer + used, capacity - used - 1, 0)) > 0) {
+            used += (size_t)received;
+            buffer[used] = '\0';
+            if (strstr(buffer, "\r\n\r\n") != NULL) {
+                break;
+            }
+        }
+        buffer[used] = '\0';
+        SaqString request = { buffer, (long long)used };
+        SaqString response = handler != NULL ? handler(request) : (SaqString){ NULL, 0 };
+        char header[256];
+        int header_len = snprintf(header, sizeof(header),
+            "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+            response.len);
+        if (header_len < 0) header_len = 0;
+        send(client, header, (size_t)header_len, 0);
+        if (response.len > 0 && response.ptr != NULL) {
+            send(client, response.ptr, (size_t)response.len, 0);
+            free(response.ptr);
+        }
+        close(client);
+    }
+}
+
+void *saq_dlopen(const char *path, unsigned long long path_len) {
+    char *copy = saq_path_copy(path, path_len);
+    void *handle = dlopen(copy, RTLD_NOW);
+    free(copy);
+    return handle;
+}
+
+void *saq_dlsym(void *handle, const char *symbol, unsigned long long symbol_len) {
+    char *copy = saq_path_copy(symbol, symbol_len);
+    void *result = dlsym(handle, copy);
+    free(copy);
+    return result;
+}
+
+long long saq_dlclose(void *handle) {
+    return dlclose(handle) == 0 ? 1 : 0;
+}
+
+char *saq_dlerror(unsigned long long *out_len) {
+    const char *error = dlerror();
+    if (error == NULL) error = "";
+    unsigned long long len = strlen(error);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, error, (size_t)len + 1);
+    return result;
+}
+
+int saq_ip_is_ipv4(const char *text, unsigned long long len) {
+    char *copy = saq_path_copy(text, len);
+    struct in_addr addr;
+    int ok = inet_pton(AF_INET, copy, &addr) == 1;
+    free(copy);
+    return ok;
+}
+
+int saq_ip_is_ipv6(const char *text, unsigned long long len) {
+    char *copy = saq_path_copy(text, len);
+    struct in6_addr addr;
+    int ok = inet_pton(AF_INET6, copy, &addr) == 1;
+    free(copy);
+    return ok;
+}
+
+int saq_ip_is_loopback(const char *text, unsigned long long len) {
+    char *copy = saq_path_copy(text, len);
+    struct in_addr addr4;
+    if (inet_pton(AF_INET, copy, &addr4) == 1) {
+        free(copy);
+        return (ntohl(addr4.s_addr) & 0xff000000u) == 0x7f000000u;
+    }
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, copy, &addr6) == 1) {
+        free(copy);
+        return IN6_IS_ADDR_LOOPBACK(&addr6);
+    }
+    free(copy);
+    return 0;
+}
+
+int saq_ip_is_private(const char *text, unsigned long long len) {
+    char *copy = saq_path_copy(text, len);
+    struct in_addr addr;
+    if (inet_pton(AF_INET, copy, &addr) == 1) {
+        unsigned int ip = ntohl(addr.s_addr);
+        free(copy);
+        if ((ip & 0xff000000u) == 0x0a000000u) return 1;
+        if ((ip & 0xfff00000u) == 0xac100000u) return 1;
+        if ((ip & 0xffff0000u) == 0xc0a80000u) return 1;
+        return 0;
+    }
+    free(copy);
+    return 0;
+}
+
+int saq_ip_is_multicast(const char *text, unsigned long long len) {
+    char *copy = saq_path_copy(text, len);
+    struct in_addr addr;
+    if (inet_pton(AF_INET, copy, &addr) == 1) {
+        unsigned int ip = ntohl(addr.s_addr);
+        free(copy);
+        return (ip & 0xf0000000u) == 0xe0000000u;
+    }
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, copy, &addr6) == 1) {
+        free(copy);
+        return (addr6.s6_addr[0] & 0xff) == 0xff;
+    }
+    free(copy);
+    return 0;
+}
+
+char *saq_dns_resolve(const char *host, unsigned long long host_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(host, host_len);
+    struct hostent *he = gethostbyname(copy);
+    free(copy);
+    if (he == NULL || he->h_addr_list == NULL || he->h_addr_list[0] == NULL) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    char buffer[INET6_ADDRSTRLEN];
+    if (he->h_addrtype == AF_INET) {
+        inet_ntop(AF_INET, he->h_addr_list[0], buffer, sizeof(buffer));
+    } else {
+        inet_ntop(AF_INET6, he->h_addr_list[0], buffer, sizeof(buffer));
+    }
+    unsigned long long len = strlen(buffer);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, buffer, (size_t)len + 1);
+    return result;
+}
+
+char *saq_str_to_upper(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    char *result = (char *)saq_alloc(input_len + 1);
+    for (unsigned long long i = 0; i < input_len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        result[i] = (char)c;
+    }
+    result[input_len] = '\0';
+    if (out_len != NULL) *out_len = input_len;
+    return result;
+}
+
+char *saq_str_to_lower(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    char *result = (char *)saq_alloc(input_len + 1);
+    for (unsigned long long i = 0; i < input_len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        result[i] = (char)c;
+    }
+    result[input_len] = '\0';
+    if (out_len != NULL) *out_len = input_len;
+    return result;
+}
+
+char *saq_str_trim(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned long long start = 0;
+    unsigned long long end = input_len;
+    while (start < end && (input[start] == ' ' || input[start] == '\\t' || input[start] == '\n' || input[start] == '\\r')) start++;
+    while (end > start && (input[end-1] == ' ' || input[end-1] == '\\t' || input[end-1] == '\n' || input[end-1] == '\\r')) end--;
+    unsigned long long len = end - start;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, input + start, (size_t)len);
+    result[len] = '\0';
+    if (out_len != NULL) *out_len = len;
+    return result;
+}
+
+char *saq_str_substring(const char *input, unsigned long long input_len, long long start, long long length, unsigned long long *out_len) {
+    if (start < 0) start = 0;
+    if (start > (long long)input_len) start = (long long)input_len;
+    if (length < 0) length = 0;
+    if ((unsigned long long)(start + length) > input_len) {
+        length = (long long)input_len - start;
+    }
+    if (length < 0) length = 0;
+    unsigned long long len = (unsigned long long)length;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, input + start, (size_t)len);
+    result[len] = '\0';
+    if (out_len != NULL) *out_len = len;
+    return result;
+}
+
+char *saq_str_replace(const char *input, unsigned long long input_len, const char *from, unsigned long long from_len, const char *to, unsigned long long to_len, unsigned long long *out_len) {
+    if (from_len == 0) {
+        unsigned long long len = input_len;
+        char *result = (char *)saq_alloc(len + 1);
+        memcpy(result, input, (size_t)len);
+        result[len] = '\0';
+        if (out_len != NULL) *out_len = len;
+        return result;
+    }
+    size_t capacity = input_len + 1;
+    char *result = (char *)saq_alloc(capacity);
+    unsigned long long used = 0;
+    unsigned long long i = 0;
+    while (i < input_len) {
+        if (i + from_len <= input_len && memcmp(input + i, from, (size_t)from_len) == 0) {
+            if (used + to_len + 1 > capacity) {
+                capacity = (used + to_len + 1) * 2;
+                char *new_result = (char *)saq_alloc(capacity);
+                memcpy(new_result, result, (size_t)used);
+                free(result);
+                result = new_result;
+            }
+            memcpy(result + used, to, (size_t)to_len);
+            used += to_len;
+            i += from_len;
+        } else {
+            if (used + 2 > capacity) {
+                capacity *= 2;
+                char *new_result = (char *)saq_alloc(capacity);
+                memcpy(new_result, result, (size_t)used);
+                free(result);
+                result = new_result;
+            }
+            result[used++] = input[i++];
+        }
+    }
+    result[used] = '\0';
+    if (out_len != NULL) *out_len = used;
+    return result;
+}
+
+void saq_str_copy_to(void *dst, const char *src, unsigned long long len) {
+    if (dst == NULL || src == NULL) return;
+    memcpy(dst, src, (size_t)len);
+}
+
+char *saq_str_concat(const char *a, unsigned long long a_len, const char *b, unsigned long long b_len, unsigned long long *out_len) {
+    unsigned long long total = a_len + b_len;
+    char *result = (char *)saq_alloc(total + 1);
+    memcpy(result, a, (size_t)a_len);
+    memcpy(result + a_len, b, (size_t)b_len);
+    result[total] = '\0';
+    if (out_len != NULL) *out_len = total;
+    return result;
+}
+
+char *saq_uname_info(unsigned long long *out_len) {
+    struct utsname info;
+    if (uname(&info) != 0) {
+        info.sysname[0] = '\0';
+        info.nodename[0] = '\0';
+        info.release[0] = '\0';
+        info.version[0] = '\0';
+        info.machine[0] = '\0';
+    }
+    size_t total = strlen(info.sysname) + strlen(info.nodename) + strlen(info.release) +
+                   strlen(info.version) + strlen(info.machine) + 5;
+    char *result = (char *)saq_alloc(total);
+    snprintf(result, total, "%s\n%s\n%s\n%s\n%s",
+             info.sysname, info.nodename, info.release, info.version, info.machine);
+    if (out_len != NULL) *out_len = strlen(result);
+    return result;
+}
+
+char *saq_net_interfaces(unsigned long long *out_len) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    size_t capacity = 1024;
+    size_t used = 0;
+    char *buffer = (char *)saq_alloc(capacity);
+    buffer[0] = '\0';
+    struct ifaddrs *ifa;
+    for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL) continue;
+        // only list each unique name once
+        char *existing = strstr(buffer, ifa->ifa_name);
+        if (existing != NULL && (existing == buffer || existing[-1] == '\n') &&
+            existing[strlen(ifa->ifa_name)] == '\n') {
+            continue;
+        }
+        size_t name_len = strlen(ifa->ifa_name);
+        if (used + name_len + 2 > capacity) {
+            capacity *= 2;
+            char *new_buffer = (char *)saq_alloc(capacity);
+            memcpy(new_buffer, buffer, used);
+            free(buffer);
+            buffer = new_buffer;
+        }
+        memcpy(buffer + used, ifa->ifa_name, name_len);
+        used += name_len;
+        buffer[used++] = '\n';
+        buffer[used] = '\0';
+    }
+    freeifaddrs(ifaddr);
+    if (out_len != NULL) *out_len = used;
+    return buffer;
+}
+
+char *saq_net_interface_addresses(const char *name, unsigned long long name_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(name, name_len);
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) {
+        free(copy);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    size_t capacity = 1024;
+    size_t used = 0;
+    char *buffer = (char *)saq_alloc(capacity);
+    buffer[0] = '\0';
+    struct ifaddrs *ifa;
+    for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, copy) != 0 || ifa->ifa_addr == NULL) continue;
+        char addr[128];
+        addr[0] = '\0';
+        if (ifa->ifa_addr->sa_family == AF_INET) {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr, addr, sizeof(addr));
+        } else if (ifa->ifa_addr->sa_family == AF_INET6) {
+            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr, addr, sizeof(addr));
+        }
+        if (addr[0] == '\0') continue;
+        size_t addr_len = strlen(addr);
+        if (used + addr_len + 2 > capacity) {
+            capacity *= 2;
+            char *new_buffer = (char *)saq_alloc(capacity);
+            memcpy(new_buffer, buffer, used);
+            free(buffer);
+            buffer = new_buffer;
+        }
+        memcpy(buffer + used, addr, addr_len);
+        used += addr_len;
+        buffer[used++] = '\n';
+        buffer[used] = '\0';
+    }
+    free(copy);
+    freeifaddrs(ifaddr);
+    if (out_len != NULL) *out_len = used;
+    return buffer;
+}
+
+int saq_net_interface_is_up(const char *name, unsigned long long name_len) {
+    char *copy = saq_path_copy(name, name_len);
+    struct ifaddrs *ifaddr = NULL;
+    int result = 0;
+    if (getifaddrs(&ifaddr) == 0) {
+        struct ifaddrs *ifa;
+        for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+            if (ifa->ifa_name != NULL && strcmp(ifa->ifa_name, copy) == 0) {
+                if (ifa->ifa_flags & IFF_UP) result = 1;
+                break;
+            }
+        }
+        freeifaddrs(ifaddr);
+    }
+    free(copy);
+    return result;
+}
+
+char *saq_net_interface_mac(const char *name, unsigned long long name_len, unsigned long long *out_len) {
+    char *empty = (char *)saq_alloc(1);
+    empty[0] = '\0';
+    if (out_len != NULL) *out_len = 0;
+    return empty;
+}
+
+char *saq_thread_name(unsigned long long *out_len) {
+    char buffer[256];
+    buffer[0] = '\0';
+    pthread_getname_np(pthread_self(), buffer, sizeof(buffer));
+    unsigned long long len = strlen(buffer);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, buffer, (size_t)len + 1);
+    return result;
+}
+
+void saq_thread_set_name(const char *name, unsigned long long name_len) {
+    char *copy = saq_path_copy(name, name_len);
+    if (copy != NULL) {
+        pthread_setname_np(copy);
+        free(copy);
+    }
+}
+
+void saq_mem_copy(void *dst, const void *src, long long size) {
+    if (dst == NULL || src == NULL || size <= 0) {
+        return;
+    }
+    memcpy(dst, src, (size_t)size);
+}
+
+void saq_mem_set(void *dst, long long value, long long size) {
+    if (dst == NULL || size <= 0) {
+        return;
+    }
+    memset(dst, (int)value, (size_t)size);
+}
+
+void saq_mem_zero(void *dst, long long size) {
+    if (dst == NULL || size <= 0) {
+        return;
+    }
+    memset(dst, 0, (size_t)size);
+}
+
+long long saq_mem_compare(const void *a, const void *b, long long size) {
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    if (size <= 0) {
+        return 0;
+    }
+    return (long long)memcmp(a, b, (size_t)size);
+}
+
+long long saq_parse_i64(const char *text, unsigned long long length) {
+    char *copy = saq_path_copy(text, length);
+    if (copy == NULL) {
+        return 0;
+    }
+    char *end = NULL;
+    long long value = strtoll(copy, &end, 10);
+    free(copy);
+    return value;
+}
+
+double saq_parse_f64(const char *text, unsigned long long length) {
+    char *copy = saq_path_copy(text, length);
+    if (copy == NULL) {
+        return 0.0;
+    }
+    char *end = NULL;
+    double value = strtod(copy, &end);
+    free(copy);
+    return value;
+}
+
+char *saq_f64_to_string(double value, unsigned long long *out_len) {
+    char buffer[64];
+    int written = snprintf(buffer, sizeof(buffer), "%.17g", value);
+    if (written < 0) written = 0;
+    if (out_len != NULL) *out_len = (unsigned long long)written;
+    char *result = (char *)saq_alloc((unsigned long long)written + 1);
+    memcpy(result, buffer, (size_t)written + 1);
+    return result;
+}
+
+char *saq_path_join(const char *a, unsigned long long a_len, const char *b, unsigned long long b_len, unsigned long long *out_len) {
+    char *left = saq_path_copy(a, a_len);
+    char *right = saq_path_copy(b, b_len);
+    size_t total = strlen(left) + strlen(right) + 2;
+    char *result = (char *)saq_alloc(total);
+    if (right[0] == '/') {
+        snprintf(result, total, "%s", right);
+    } else if (left[strlen(left)-1] == '/') {
+        snprintf(result, total, "%s%s", left, right);
+    } else {
+        snprintf(result, total, "%s/%s", left, right);
+    }
+    free(left);
+    free(right);
+    if (out_len != NULL) *out_len = strlen(result);
+    return result;
+}
+
+char *saq_path_dirname(const char *path, unsigned long long path_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(path, path_len);
+    char *slash = strrchr(copy, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        if (copy[0] == '\0') {
+            strcpy(copy, "/");
+        }
+    } else {
+        strcpy(copy, ".");
+    }
+    unsigned long long len = strlen(copy);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, copy, (size_t)len + 1);
+    free(copy);
+    return result;
+}
+
+char *saq_path_basename(const char *path, unsigned long long path_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(path, path_len);
+    char *slash = strrchr(copy, '/');
+    char *base = slash != NULL ? slash + 1 : copy;
+    unsigned long long len = strlen(base);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, base, (size_t)len + 1);
+    free(copy);
+    return result;
+}
+
+char *saq_path_extension(const char *path, unsigned long long path_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(path, path_len);
+    char *base = strrchr(copy, '/');
+    base = base != NULL ? base + 1 : copy;
+    char *dot = strrchr(base, '.');
+    char *result;
+    unsigned long long len = 0;
+    if (dot != NULL && dot != base) {
+        len = strlen(dot + 1);
+        result = (char *)saq_alloc(len + 1);
+        memcpy(result, dot + 1, (size_t)len + 1);
+    } else {
+        result = (char *)saq_alloc(1);
+        result[0] = '\0';
+    }
+    if (out_len != NULL) *out_len = len;
+    free(copy);
+    return result;
+}
+
+int saq_dir_create(const char *path, unsigned long long path_len) {
+    char *copy = saq_path_copy(path, path_len);
+    int ok = mkdir(copy, 0777) == 0 || errno == EEXIST;
+    free(copy);
+    return ok;
+}
+
+int saq_dir_remove(const char *path, unsigned long long path_len) {
+    char *copy = saq_path_copy(path, path_len);
+    int ok = rmdir(copy) == 0;
+    free(copy);
+    return ok;
+}
+
+int saq_file_remove(const char *path, unsigned long long path_len) {
+    char *copy = saq_path_copy(path, path_len);
+    int ok = remove(copy) == 0;
+    free(copy);
+    return ok;
+}
+
+int saq_file_rename(const char *old_path, unsigned long long old_len, const char *new_path, unsigned long long new_len) {
+    char *old_copy = saq_path_copy(old_path, old_len);
+    char *new_copy = saq_path_copy(new_path, new_len);
+    int ok = rename(old_copy, new_copy) == 0;
+    free(old_copy);
+    free(new_copy);
+    return ok;
+}
+
+char *saq_dir_list(const char *path, unsigned long long path_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(path, path_len);
+    DIR *dir = opendir(copy);
+    if (dir == NULL) {
+        free(copy);
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    size_t capacity = 1024;
+    size_t used = 0;
+    char *buffer = (char *)saq_alloc(capacity);
+    buffer[0] = '\0';
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        size_t name_len = strlen(entry->d_name);
+        if (used + name_len + 2 > capacity) {
+            capacity *= 2;
+            char *new_buffer = (char *)saq_alloc(capacity);
+            memcpy(new_buffer, buffer, used);
+            free(buffer);
+            buffer = new_buffer;
+        }
+        memcpy(buffer + used, entry->d_name, name_len);
+        used += name_len;
+        buffer[used++] = '\n';
+        buffer[used] = '\0';
+    }
+    closedir(dir);
+    free(copy);
+    if (out_len != NULL) *out_len = used;
+    return buffer;
+}
+
+int saq_is_dir(const char *path, unsigned long long path_len) {
+    char *copy = saq_path_copy(path, path_len);
+    struct stat st;
+    int ok = stat(copy, &st) == 0 && S_ISDIR(st.st_mode);
+    free(copy);
+    return ok;
+}
+
+int saq_file_append(const char *path, unsigned long long path_len, const char *data, unsigned long long data_len) {
+    char *copy = saq_path_copy(path, path_len);
+    FILE *file = fopen(copy, "ab");
+    free(copy);
+    if (file == NULL) {
+        return 0;
+    }
+    size_t written = fwrite(data, 1, (size_t)data_len, file);
+    int ok = fclose(file) == 0 && written == (size_t)data_len;
+    return ok;
+}
+
+char *saq_i64_to_string(long long value, unsigned long long *out_len) {
+    char buffer[64];
+    int written = snprintf(buffer, sizeof(buffer), "%lld", (long long)value);
+    if (written < 0) {
+        written = 0;
+    }
+    if (out_len != NULL) {
+        *out_len = (unsigned long long)written;
+    }
+    char *result = (char *)saq_alloc((unsigned long long)written + 1);
+    memcpy(result, buffer, (size_t)written + 1);
+    return result;
+}
+
+static const char saq_base64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+char *saq_base64_encode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned long long out_size = ((input_len + 2) / 3) * 4;
+    char *result = (char *)saq_alloc(out_size + 1);
+    unsigned long long i = 0, j = 0;
+    while (i < input_len) {
+        unsigned int octet_a = (unsigned char)input[i++];
+        unsigned int octet_b = i < input_len ? (unsigned char)input[i++] : 0;
+        unsigned int octet_c = i < input_len ? (unsigned char)input[i++] : 0;
+        unsigned int triple = (octet_a << 16) | (octet_b << 8) | octet_c;
+        result[j++] = saq_base64_table[(triple >> 18) & 63];
+        result[j++] = saq_base64_table[(triple >> 12) & 63];
+        result[j++] = i > input_len + 1 ? '=' : saq_base64_table[(triple >> 6) & 63];
+        result[j++] = i > input_len ? '=' : saq_base64_table[triple & 63];
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+static int saq_base64_value(char ch) {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+}
+
+char *saq_base64_decode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned long long capacity = input_len;
+    char *result = (char *)saq_alloc(capacity + 1);
+    unsigned long long i = 0, j = 0;
+    while (i < input_len) {
+        while (i < input_len && (input[i] == '\n' || input[i] == '\r' || input[i] == ' ')) i++;
+        if (i >= input_len) break;
+        int v0 = saq_base64_value(input[i++]);
+        while (i < input_len && (input[i] == '\n' || input[i] == '\r' || input[i] == ' ')) i++;
+        int v1 = i < input_len ? saq_base64_value(input[i++]) : -1;
+        while (i < input_len && (input[i] == '\n' || input[i] == '\r' || input[i] == ' ')) i++;
+        int v2 = i < input_len ? saq_base64_value(input[i]) : -1;
+        if (input[i] == '=') { v2 = -2; i++; } else if (v2 >= 0) { i++; }
+        while (i < input_len && (input[i] == '\n' || input[i] == '\r' || input[i] == ' ')) i++;
+        int v3 = i < input_len ? saq_base64_value(input[i]) : -1;
+        if (i < input_len && input[i] == '=') { v3 = -2; i++; } else if (v3 >= 0) { i++; }
+        if (v0 < 0 || v1 < 0) break;
+        unsigned int triple = (v0 << 18) | (v1 << 12) | ((v2 >= 0 ? v2 : 0) << 6) | (v3 >= 0 ? v3 : 0);
+        result[j++] = (char)((triple >> 16) & 255);
+        if (v2 != -2) result[j++] = (char)((triple >> 8) & 255);
+        if (v3 != -2) result[j++] = (char)(triple & 255);
+        if (v2 == -2 || v3 == -2) break;
+    }
+    result[j] = '\0';
+    if (out_len != NULL) *out_len = j;
+    return result;
+}
+
+char *saq_hex_encode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned long long out_size = input_len * 2;
+    char *result = (char *)saq_alloc(out_size + 1);
+    for (unsigned long long i = 0; i < input_len; i++) {
+        unsigned char byte = (unsigned char)input[i];
+        result[i * 2] = hex[byte >> 4];
+        result[i * 2 + 1] = hex[byte & 15];
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+char *saq_hex_decode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    if (input_len % 2 != 0) {
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    unsigned long long out_size = input_len / 2;
+    char *result = (char *)saq_alloc(out_size + 1);
+    for (unsigned long long i = 0; i < out_size; i++) {
+        char high = input[i * 2];
+        char low = input[i * 2 + 1];
+        int hv = (high >= '0' && high <= '9') ? high - '0' :
+                 (high >= 'a' && high <= 'f') ? high - 'a' + 10 :
+                 (high >= 'A' && high <= 'F') ? high - 'A' + 10 : 0;
+        int lv = (low >= '0' && low <= '9') ? low - '0' :
+                 (low >= 'a' && low <= 'f') ? low - 'a' + 10 :
+                 (low >= 'A' && low <= 'F') ? low - 'A' + 10 : 0;
+        result[i] = (char)((hv << 4) | lv);
+    }
+    result[out_size] = '\0';
+    if (out_len != NULL) *out_len = out_size;
+    return result;
+}
+
+char *saq_url_encode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    unsigned long long capacity = input_len * 3 + 1;
+    char *result = (char *)saq_alloc(capacity);
+    unsigned long long j = 0;
+    for (unsigned long long i = 0; i < input_len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            result[j++] = (char)c;
+        } else {
+            static const char hex[] = "0123456789ABCDEF";
+            result[j++] = '%';
+            result[j++] = hex[c >> 4];
+            result[j++] = hex[c & 15];
+        }
+    }
+    result[j] = '\0';
+    if (out_len != NULL) *out_len = j;
+    return result;
+}
+
+char *saq_url_decode(const char *input, unsigned long long input_len, unsigned long long *out_len) {
+    char *result = (char *)saq_alloc(input_len + 1);
+    unsigned long long j = 0;
+    for (unsigned long long i = 0; i < input_len; i++) {
+        if (input[i] == '%' && i + 2 < input_len) {
+            int high = (input[i+1] >= '0' && input[i+1] <= '9') ? input[i+1]-'0' :
+                      (input[i+1] >= 'a' && input[i+1] <= 'f') ? input[i+1]-'a'+10 :
+                      (input[i+1] >= 'A' && input[i+1] <= 'F') ? input[i+1]-'A'+10 : -1;
+            int low = (input[i+2] >= '0' && input[i+2] <= '9') ? input[i+2]-'0' :
+                     (input[i+2] >= 'a' && input[i+2] <= 'f') ? input[i+2]-'a'+10 :
+                     (input[i+2] >= 'A' && input[i+2] <= 'F') ? input[i+2]-'A'+10 : -1;
+            if (high >= 0 && low >= 0) {
+                result[j++] = (char)((high << 4) | low);
+                i += 2;
+            } else {
+                result[j++] = input[i];
+            }
+        } else if (input[i] == '+') {
+            result[j++] = ' ';
+        } else {
+            result[j++] = input[i];
+        }
+    }
+    result[j] = '\0';
+    if (out_len != NULL) *out_len = j;
+    return result;
+}
+
+int saq_str_contains(const char *haystack, unsigned long long haystack_len,
+                     const char *needle, unsigned long long needle_len) {
+    if (needle_len == 0) {
+        return 1;
+    }
+    if (needle_len > haystack_len) {
+        return 0;
+    }
+    for (unsigned long long i = 0; i + needle_len <= haystack_len; i++) {
+        if (memcmp(haystack + i, needle, (size_t)needle_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int saq_str_starts_with(const char *value, unsigned long long value_len,
+                        const char *prefix, unsigned long long prefix_len) {
+    if (prefix_len > value_len) {
+        return 0;
+    }
+    if (prefix_len == 0) {
+        return 1;
+    }
+    return memcmp(value, prefix, (size_t)prefix_len) == 0;
+}
+
+int saq_str_ends_with(const char *value, unsigned long long value_len,
+                      const char *suffix, unsigned long long suffix_len) {
+    if (suffix_len > value_len) {
+        return 0;
+    }
+    if (suffix_len == 0) {
+        return 1;
+    }
+    return memcmp(value + (value_len - suffix_len), suffix, (size_t)suffix_len) == 0;
+}
+
+char *saq_std_env_get(const char *name, unsigned long long name_len, unsigned long long *out_len) {
+    char *copy = saq_path_copy(name, name_len);
+    if (copy == NULL) {
+        if (out_len != NULL) *out_len = 0;
+        return NULL;
+    }
+    const char *value = getenv(copy);
+    free(copy);
+    if (value == NULL) {
+        if (out_len != NULL) *out_len = 0;
+        char *empty = (char *)saq_alloc(1);
+        empty[0] = '\0';
+        return empty;
+    }
+    unsigned long long len = strlen(value);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, value, (size_t)len + 1);
+    return result;
+}
+
+int saq_std_env_set(const char *name, unsigned long long name_len, const char *value, unsigned long long value_len) {
+    char *n = saq_path_copy(name, name_len);
+    char *v = saq_path_copy(value, value_len);
+    if (n == NULL || v == NULL) {
+        free(n);
+        free(v);
+        return 0;
+    }
+    int ok = setenv(n, v, 1) == 0;
+    free(n);
+    free(v);
+    return ok;
+}
+
+char *saq_std_os_name(unsigned long long *out_len) {
+#if defined(__APPLE__)
+    const char *name = "macos";
+#elif defined(_WIN32)
+    const char *name = "windows";
+#else
+    const char *name = "linux";
+#endif
+    unsigned long long len = strlen(name);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, name, (size_t)len + 1);
+    return result;
+}
+
+char *saq_std_hostname(unsigned long long *out_len) {
+    char buffer[256];
+    if (gethostname(buffer, sizeof(buffer)) != 0) {
+        buffer[0] = '\0';
+    }
+    unsigned long long len = strlen(buffer);
+    if (out_len != NULL) *out_len = len;
+    char *result = (char *)saq_alloc(len + 1);
+    memcpy(result, buffer, (size_t)len + 1);
+    return result;
 }
 
 typedef struct SaqChannelNode {

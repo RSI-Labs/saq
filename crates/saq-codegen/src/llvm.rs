@@ -298,10 +298,77 @@ impl<'a> Backend<'a> {
                 "saq_std_thread_join",
                 "declare i64 @saq_std_thread_join(ptr)",
             ),
+            ("saq_thread_id", "declare i64 @saq_thread_id()"),
+            ("saq_thread_yield", "declare void @saq_thread_yield()"),
+            ("saq_thread_name", "declare ptr @saq_thread_name(ptr)"),
+            ("saq_thread_set_name", "declare void @saq_thread_set_name(ptr, i64)"),
+            ("saq_thread_handle_id", "declare i64 @saq_thread_handle_id(ptr)"),
+            ("saq_call_i64", "declare i64 @saq_call_i64(ptr, i64)"),
+            ("saq_call_string", "declare {ptr, i64} @saq_call_string(ptr, {ptr, i64})"),
+            ("saq_process_args", "declare ptr @saq_process_args(ptr)"),
+            ("saq_arg_count", "declare i64 @saq_arg_count()"),
+            ("saq_arg_at", "declare ptr @saq_arg_at(i64, ptr)"),
+            ("sin", "declare double @sin(double)"),
+            ("cos", "declare double @cos(double)"),
+            ("tan", "declare double @tan(double)"),
+            ("exp", "declare double @exp(double)"),
+            ("log", "declare double @log(double)"),
+            ("pow", "declare double @pow(double, double)"),
             (
                 "saq_std_sandbox_run",
                 "declare i64 @saq_std_sandbox_run(ptr, i64, ptr)",
             ),
+            ("saq_std_time_now", "declare i64 @saq_std_time_now()"),
+            ("saq_std_sleep_ms", "declare void @saq_std_sleep_ms(i64)"),
+            ("saq_std_random_u64", "declare i64 @saq_std_random_u64()"),
+            (
+                "saq_std_ptr_offset",
+                "declare ptr @saq_std_ptr_offset(ptr, i64)",
+            ),
+            ("saq_ptr_is_null", "declare i32 @saq_ptr_is_null(ptr)"),
+            ("saq_mem_copy", "declare void @saq_mem_copy(ptr, ptr, i64)"),
+            ("saq_mem_set", "declare void @saq_mem_set(ptr, i64, i64)"),
+            ("saq_mem_zero", "declare void @saq_mem_zero(ptr, i64)"),
+            ("saq_mem_compare", "declare i64 @saq_mem_compare(ptr, ptr, i64)"),
+            (
+                "saq_std_env_get",
+                "declare ptr @saq_std_env_get(ptr, i64, ptr)",
+            ),
+            (
+                "saq_std_env_set",
+                "declare i32 @saq_std_env_set(ptr, i64, ptr, i64)",
+            ),
+            ("saq_std_os_name", "declare ptr @saq_std_os_name(ptr)"),
+            ("saq_std_hostname", "declare ptr @saq_std_hostname(ptr)"),
+            ("saq_uname_info", "declare ptr @saq_uname_info(ptr)"),
+            ("saq_ip_is_ipv4", "declare i32 @saq_ip_is_ipv4(ptr, i64)"),
+            ("saq_ip_is_ipv6", "declare i32 @saq_ip_is_ipv6(ptr, i64)"),
+            ("saq_ip_is_loopback", "declare i32 @saq_ip_is_loopback(ptr, i64)"),
+            ("saq_ip_is_private", "declare i32 @saq_ip_is_private(ptr, i64)"),
+            ("saq_ip_is_multicast", "declare i32 @saq_ip_is_multicast(ptr, i64)"),
+            ("saq_dns_resolve", "declare ptr @saq_dns_resolve(ptr, i64, ptr)"),
+            ("saq_net_interfaces", "declare ptr @saq_net_interfaces(ptr)"),
+            ("saq_net_interface_addresses", "declare ptr @saq_net_interface_addresses(ptr, i64, ptr)"),
+            ("saq_net_interface_is_up", "declare i32 @saq_net_interface_is_up(ptr, i64)"),
+            ("saq_net_interface_mac", "declare ptr @saq_net_interface_mac(ptr, i64, ptr)"),
+            ("saq_dlopen", "declare ptr @saq_dlopen(ptr, i64)"),
+            ("saq_dlsym", "declare ptr @saq_dlsym(ptr, ptr, i64)"),
+            ("saq_dlclose", "declare i64 @saq_dlclose(ptr)"),
+            ("saq_dlerror", "declare ptr @saq_dlerror(ptr)"),
+            ("saq_http_get", "declare ptr @saq_http_get(ptr, i64, ptr)"),
+            ("saq_http_post", "declare ptr @saq_http_post(ptr, i64, ptr, i64, ptr)"),
+            ("saq_http_serve", "declare void @saq_http_serve(i64, ptr)"),
+            ("saq_path_join", "declare ptr @saq_path_join(ptr, i64, ptr, i64, ptr)"),
+            ("saq_path_dirname", "declare ptr @saq_path_dirname(ptr, i64, ptr)"),
+            ("saq_path_basename", "declare ptr @saq_path_basename(ptr, i64, ptr)"),
+            ("saq_path_extension", "declare ptr @saq_path_extension(ptr, i64, ptr)"),
+            ("saq_dir_create", "declare i32 @saq_dir_create(ptr, i64)"),
+            ("saq_dir_remove", "declare i32 @saq_dir_remove(ptr, i64)"),
+            ("saq_file_remove", "declare i32 @saq_file_remove(ptr, i64)"),
+            ("saq_file_rename", "declare i32 @saq_file_rename(ptr, i64, ptr, i64)"),
+            ("saq_dir_list", "declare ptr @saq_dir_list(ptr, i64, ptr)"),
+            ("saq_file_append", "declare i32 @saq_file_append(ptr, i64, ptr, i64)"),
+            ("saq_is_dir", "declare i32 @saq_is_dir(ptr, i64)"),
             ("saq_std_mutex_new", "declare ptr @saq_std_mutex_new()"),
             (
                 "saq_std_mutex_lock",
@@ -483,6 +550,38 @@ impl<'a> Backend<'a> {
                 "saq_str_cmp",
                 "declare i32 @saq_str_cmp(ptr, i64, ptr, i64)",
             ),
+            ("saq_parse_i64", "declare i64 @saq_parse_i64(ptr, i64)"),
+            ("saq_parse_f64", "declare double @saq_parse_f64(ptr, i64)"),
+            ("saq_i64_to_string", "declare ptr @saq_i64_to_string(i64, ptr)"),
+            ("saq_f64_to_string", "declare ptr @saq_f64_to_string(double, ptr)"),
+            ("saq_str_clone", "declare ptr @saq_str_clone(ptr, i64)"),
+            ("saq_str_concat", "declare ptr @saq_str_concat(ptr, i64, ptr, i64, ptr)"),
+            ("saq_str_copy_to", "declare void @saq_str_copy_to(ptr, ptr, i64)"),
+            ("saq_str_find_byte", "declare i64 @saq_str_find_byte(ptr, i64, i64)"),
+            ("saq_str_line", "declare ptr @saq_str_line(ptr, i64, ptr, i64)"),
+            ("saq_str_hash", "declare i64 @saq_str_hash(ptr, i64)"),
+            ("saq_str_to_upper", "declare ptr @saq_str_to_upper(ptr, i64, ptr)"),
+            ("saq_str_to_lower", "declare ptr @saq_str_to_lower(ptr, i64, ptr)"),
+            ("saq_str_trim", "declare ptr @saq_str_trim(ptr, i64, ptr)"),
+            ("saq_str_replace", "declare ptr @saq_str_replace(ptr, i64, ptr, i64, ptr, i64, ptr)"),
+            ("saq_str_substring", "declare ptr @saq_str_substring(ptr, i64, i64, i64, ptr)"),
+            ("saq_hash_bytes", "declare i64 @saq_hash_bytes(ptr, i64)"),
+            ("saq_buffer_append", "declare void @saq_buffer_append(ptr, ptr, i64)"),
+            ("saq_base64_encode", "declare ptr @saq_base64_encode(ptr, i64, ptr)"),
+            ("saq_base64_decode", "declare ptr @saq_base64_decode(ptr, i64, ptr)"),
+            ("saq_hex_encode", "declare ptr @saq_hex_encode(ptr, i64, ptr)"),
+            ("saq_hex_decode", "declare ptr @saq_hex_decode(ptr, i64, ptr)"),
+            ("saq_url_encode", "declare ptr @saq_url_encode(ptr, i64, ptr)"),
+            ("saq_url_decode", "declare ptr @saq_url_decode(ptr, i64, ptr)"),
+            ("saq_sha256", "declare ptr @saq_sha256(ptr, i64, ptr)"),
+            ("saq_sha512", "declare ptr @saq_sha512(ptr, i64, ptr)"),
+            ("saq_hmac_sha256", "declare ptr @saq_hmac_sha256(ptr, i64, ptr, i64, ptr)"),
+            ("saq_compress", "declare ptr @saq_compress(ptr, i64, ptr)"),
+            ("saq_decompress", "declare ptr @saq_decompress(ptr, i64, ptr)"),
+            ("saq_str_contains", "declare i32 @saq_str_contains(ptr, i64, ptr, i64)"),
+            ("saq_str_starts_with", "declare i32 @saq_str_starts_with(ptr, i64, ptr, i64)"),
+            ("saq_str_ends_with", "declare i32 @saq_str_ends_with(ptr, i64, ptr, i64)"),
+            ("saq_i64_to_string", "declare ptr @saq_i64_to_string(i64, ptr)"),
             (
                 "saq_task_new",
                 "declare ptr @saq_task_new(ptr, ptr, i64, ptr, ptr)",
@@ -505,6 +604,32 @@ impl<'a> Backend<'a> {
                 "declare i64 @saq_live_allocations()",
             ),
             ("saq_str_clone", "declare ptr @saq_str_clone(ptr, i64)"),
+            ("saq_str_concat", "declare ptr @saq_str_concat(ptr, i64, ptr, i64, ptr)"),
+            ("saq_str_copy_to", "declare void @saq_str_copy_to(ptr, ptr, i64)"),
+            ("saq_str_find_byte", "declare i64 @saq_str_find_byte(ptr, i64, i64)"),
+            ("saq_str_line", "declare ptr @saq_str_line(ptr, i64, ptr, i64)"),
+            ("saq_str_hash", "declare i64 @saq_str_hash(ptr, i64)"),
+            ("saq_str_to_upper", "declare ptr @saq_str_to_upper(ptr, i64, ptr)"),
+            ("saq_str_to_lower", "declare ptr @saq_str_to_lower(ptr, i64, ptr)"),
+            ("saq_str_trim", "declare ptr @saq_str_trim(ptr, i64, ptr)"),
+            ("saq_str_replace", "declare ptr @saq_str_replace(ptr, i64, ptr, i64, ptr, i64, ptr)"),
+            ("saq_str_substring", "declare ptr @saq_str_substring(ptr, i64, i64, i64, ptr)"),
+            ("saq_hash_bytes", "declare i64 @saq_hash_bytes(ptr, i64)"),
+            ("saq_buffer_append", "declare void @saq_buffer_append(ptr, ptr, i64)"),
+            ("saq_base64_encode", "declare ptr @saq_base64_encode(ptr, i64, ptr)"),
+            ("saq_base64_decode", "declare ptr @saq_base64_decode(ptr, i64, ptr)"),
+            ("saq_hex_encode", "declare ptr @saq_hex_encode(ptr, i64, ptr)"),
+            ("saq_hex_decode", "declare ptr @saq_hex_decode(ptr, i64, ptr)"),
+            ("saq_url_encode", "declare ptr @saq_url_encode(ptr, i64, ptr)"),
+            ("saq_url_decode", "declare ptr @saq_url_decode(ptr, i64, ptr)"),
+            ("saq_sha256", "declare ptr @saq_sha256(ptr, i64, ptr)"),
+            ("saq_sha512", "declare ptr @saq_sha512(ptr, i64, ptr)"),
+            ("saq_hmac_sha256", "declare ptr @saq_hmac_sha256(ptr, i64, ptr, i64, ptr)"),
+            ("saq_compress", "declare ptr @saq_compress(ptr, i64, ptr)"),
+            ("saq_decompress", "declare ptr @saq_decompress(ptr, i64, ptr)"),
+            ("saq_str_contains", "declare i32 @saq_str_contains(ptr, i64, ptr, i64)"),
+            ("saq_str_starts_with", "declare i32 @saq_str_starts_with(ptr, i64, ptr, i64)"),
+            ("saq_str_ends_with", "declare i32 @saq_str_ends_with(ptr, i64, ptr, i64)"),
             ("saq_str_free", "declare void @saq_str_free(ptr)"),
             ("saq_rc_new", "declare ptr @saq_rc_new(i64, ptr, ptr)"),
             ("saq_rc_retain", "declare ptr @saq_rc_retain(ptr)"),
@@ -6280,6 +6405,87 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     ty: Ty::I64,
                 })
             }
+            Intrinsic::ThreadId => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_thread_id()"));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::ThreadYield => {
+                self.emit("call void @saq_thread_yield()");
+                Ok(Value::void())
+            }
+            Intrinsic::ThreadName => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_thread_name(ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::ThreadSetName => {
+                let name = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&name)?;
+                self.emit(&format!("call void @saq_thread_set_name(ptr {ptr}, i64 {len})"));
+                self.drop_string_value(&name)?;
+                Ok(Value::void())
+            }
+            Intrinsic::ProcessArgs => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_process_args(ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::ArgCount => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_arg_count()"));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::ArgAt => {
+                let index = self.gen_expr(&args[0])?;
+                let index = self.coerce_to_i64(&index)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_arg_at(i64 {index}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::ThreadHandleId => {
+                let handle = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_thread_handle_id(ptr {})", handle.repr));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::CallI64 => {
+                let func = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let value = self.coerce_to_i64(&value)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_call_i64(ptr {}, i64 {value})", func.repr));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::CallString => {
+                let func = self.gen_expr(&args[0])?;
+                let text = self.gen_expr(&args[1])?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call {{ptr, i64}} @saq_call_string(ptr {}, {{ptr, i64}} {})", func.repr, text.repr));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
             Intrinsic::MutexNew | Intrinsic::ChannelNew => {
                 let result = self.temp();
                 let symbol = if intrinsic == Intrinsic::MutexNew {
@@ -6302,6 +6508,246 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                 };
                 self.emit(&format!("call void @{symbol}(ptr {})", handle.repr));
                 Ok(Value::void())
+            }
+            Intrinsic::TimeNow => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_std_time_now()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::SleepMs => {
+                let ms = self.gen_expr(&args[0])?;
+                let ms = self.coerce_to_i64(&ms)?;
+                self.emit(&format!("call void @saq_std_sleep_ms(i64 {ms})"));
+                Ok(Value::void())
+            }
+            Intrinsic::RandomU64 => {
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_std_random_u64()"));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::U64,
+                })
+            }
+            Intrinsic::PtrIsNull => {
+                let ptr = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i32 @saq_ptr_is_null(ptr {})",
+                    ptr.repr
+                ));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                Ok(Value {
+                    repr: extended,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::NullPtr => {
+                let result = self.temp();
+                self.emit(&format!("{result} = inttoptr i64 0 to ptr"));
+                Ok(Value { repr: result, ty: Ty::Ptr(Box::new(Ty::U8)) })
+            }
+            Intrinsic::PtrOffset => {
+                let ptr = self.gen_expr(&args[0])?;
+                let offset = self.gen_expr(&args[1])?;
+                let offset = self.coerce_to_i64(&offset)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call ptr @saq_std_ptr_offset(ptr {}, i64 {offset})",
+                    ptr.repr
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::Ptr(Box::new(Ty::U8)),
+                })
+            }
+            Intrinsic::MemCopy => {
+                let dst = self.gen_expr(&args[0])?;
+                let src = self.gen_expr(&args[1])?;
+                let size = self.gen_expr(&args[2])?;
+                let size = self.coerce_to_i64(&size)?;
+                self.emit(&format!("call void @saq_mem_copy(ptr {}, ptr {}, i64 {size})", dst.repr, src.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::MemSet => {
+                let dst = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let value = self.coerce_to_i64(&value)?;
+                let size = self.gen_expr(&args[2])?;
+                let size = self.coerce_to_i64(&size)?;
+                self.emit(&format!("call void @saq_mem_set(ptr {}, i64 {value}, i64 {size})", dst.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::MemZero => {
+                let dst = self.gen_expr(&args[0])?;
+                let size = self.gen_expr(&args[1])?;
+                let size = self.coerce_to_i64(&size)?;
+                self.emit(&format!("call void @saq_mem_zero(ptr {}, i64 {size})", dst.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::MemCompare => {
+                let a = self.gen_expr(&args[0])?;
+                let b = self.gen_expr(&args[1])?;
+                let size = self.gen_expr(&args[2])?;
+                let size = self.coerce_to_i64(&size)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_mem_compare(ptr {}, ptr {}, i64 {size})", a.repr, b.repr));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::PtrMove => {
+                let element = result_ty.clone();
+                let llvm_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let ptr = self.gen_expr(&args[0])?;
+                let value = self.load_value(&element, &ptr.repr)?;
+                self.emit(&format!("store {llvm_ty} zeroinitializer, ptr {}", ptr.repr));
+                Ok(Value { repr: value.repr, ty: element })
+            }
+            Intrinsic::PtrRead => {
+                let element = result_ty.clone();
+                let layout = layout::layout(self.backend.program, &element, &self.subst, 0)?;
+                let size = layout.size.max(1);
+                let llvm_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let slot = self.alloca(&llvm_ty);
+                let ptr = self.gen_expr(&args[0])?;
+                self.emit(&format!(
+                    "call void @saq_mem_copy(ptr {slot}, ptr {}, i64 {size})",
+                    ptr.repr
+                ));
+                let value = self.load_value(&element, &slot)?;
+                Ok(Value {
+                    repr: value.repr,
+                    ty: element,
+                })
+            }
+            Intrinsic::PtrWrite => {
+                let value = self.gen_expr(&args[1])?;
+                let element = value.ty.clone();
+                let layout = layout::layout(self.backend.program, &element, &self.subst, 0)?;
+                let size = layout.size.max(1);
+                let llvm_ty = layout::llvm_ty(self.backend.program, &element, &self.subst)?;
+                let slot = self.alloca(&llvm_ty);
+                self.emit(&format!(
+                    "store {llvm_ty} {}, ptr {slot}",
+                    value.repr
+                ));
+                let ptr = self.gen_expr(&args[0])?;
+                self.emit(&format!(
+                    "call void @saq_mem_copy(ptr {}, ptr {slot}, i64 {size})",
+                    ptr.repr
+                ));
+                Ok(Value::void())
+            }
+            Intrinsic::EnvGet => {
+                let name = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&name)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_env_get(ptr {ptr}, i64 {len}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                self.drop_string_value(&name)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::EnvSet => {
+                let name = self.gen_expr(&args[0])?;
+                let value = self.gen_expr(&args[1])?;
+                let (nptr, nlen) = self.string_parts(&name)?;
+                let (vptr, vlen) = self.string_parts(&value)?;
+                let status = self.temp();
+                self.emit(&format!(
+                    "{status} = call i32 @saq_std_env_set(ptr {nptr}, i64 {nlen}, ptr {vptr}, i64 {vlen})"
+                ));
+                let exists = self.temp();
+                self.emit(&format!("{exists} = icmp ne i32 {status}, 0"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = zext i1 {exists} to i8"));
+                self.drop_string_value(&name)?;
+                self.drop_string_value(&value)?;
+                Ok(Value {
+                    repr: byte,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::OsName => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_os_name(ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::Hostname => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_std_hostname(ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::UnameInfo => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_uname_info(ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
             }
             Intrinsic::ChannelSend => {
                 let channel = self.gen_expr(&args[0])?;
@@ -7046,6 +7492,653 @@ impl<'a, 'b> FunctionGen<'a, 'b> {
                     repr: extended,
                     ty: Ty::Bool,
                 })
+            }
+            Intrinsic::StrCmp => {
+                let left = self.gen_expr(&args[0])?;
+                let right = self.gen_expr(&args[1])?;
+                let (left_ptr, left_len) = self.string_parts(&left)?;
+                let (right_ptr, right_len) = self.string_parts(&right)?;
+                let cmp = self.temp();
+                self.emit(&format!(
+                    "{cmp} = call i32 @saq_str_cmp(ptr {left_ptr}, i64 {left_len}, ptr {right_ptr}, i64 {right_len})"
+                ));
+                let result = self.temp();
+                self.emit(&format!("{result} = sext i32 {cmp} to i64"));
+                self.drop_string_value(&left)?;
+                self.drop_string_value(&right)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::StrClone => {
+                let text = self.gen_expr_no_move(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_str_clone(ptr {ptr}, i64 {len})"
+                ));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::StrContains => {
+                let left = self.gen_expr(&args[0])?;
+                let right = self.gen_expr(&args[1])?;
+                let (left_ptr, left_len) = self.string_parts(&left)?;
+                let (right_ptr, right_len) = self.string_parts(&right)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i32 @saq_str_contains(ptr {left_ptr}, i64 {left_len}, ptr {right_ptr}, i64 {right_len})"
+                ));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&left)?;
+                self.drop_string_value(&right)?;
+                Ok(Value {
+                    repr: extended,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::StrStarts => {
+                let value = self.gen_expr(&args[0])?;
+                let prefix = self.gen_expr(&args[1])?;
+                let (value_ptr, value_len) = self.string_parts(&value)?;
+                let (prefix_ptr, prefix_len) = self.string_parts(&prefix)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i32 @saq_str_starts_with(ptr {value_ptr}, i64 {value_len}, ptr {prefix_ptr}, i64 {prefix_len})"
+                ));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&value)?;
+                self.drop_string_value(&prefix)?;
+                Ok(Value {
+                    repr: extended,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::StrEnds => {
+                let value = self.gen_expr(&args[0])?;
+                let suffix = self.gen_expr(&args[1])?;
+                let (value_ptr, value_len) = self.string_parts(&value)?;
+                let (suffix_ptr, suffix_len) = self.string_parts(&suffix)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i32 @saq_str_ends_with(ptr {value_ptr}, i64 {value_len}, ptr {suffix_ptr}, i64 {suffix_len})"
+                ));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&value)?;
+                self.drop_string_value(&suffix)?;
+                Ok(Value {
+                    repr: extended,
+                    ty: Ty::Bool,
+                })
+            }
+            Intrinsic::Base64Encode | Intrinsic::Base64Decode | Intrinsic::HexEncode | Intrinsic::HexDecode | Intrinsic::UrlEncode | Intrinsic::UrlDecode => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let symbol = match intrinsic {
+                    Intrinsic::Base64Encode => "saq_base64_encode",
+                    Intrinsic::Base64Decode => "saq_base64_decode",
+                    Intrinsic::HexEncode => "saq_hex_encode",
+                    Intrinsic::HexDecode => "saq_hex_decode",
+                    Intrinsic::UrlEncode => "saq_url_encode",
+                    Intrinsic::UrlDecode => "saq_url_decode",
+                    _ => unreachable!(),
+                };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @{symbol}(ptr {ptr}, i64 {len}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                self.drop_string_value(&text)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::PathJoin => {
+                let a = self.gen_expr(&args[0])?;
+                let b = self.gen_expr(&args[1])?;
+                let (ap, al) = self.string_parts(&a)?;
+                let (bp, bl) = self.string_parts(&b)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_path_join(ptr {ap}, i64 {al}, ptr {bp}, i64 {bl}, ptr {out_len})"));
+                let len = self.temp();
+                self.emit(&format!("{len} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1"));
+                self.drop_string_value(&a)?;
+                self.drop_string_value(&b)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::PathDirname | Intrinsic::PathBasename | Intrinsic::PathExtension | Intrinsic::DirList => {
+                let path = self.gen_expr(&args[0])?;
+                let (pp, pl) = self.string_parts(&path)?;
+                let symbol = match intrinsic {
+                    Intrinsic::PathDirname => "saq_path_dirname",
+                    Intrinsic::PathBasename => "saq_path_basename",
+                    Intrinsic::PathExtension => "saq_path_extension",
+                    Intrinsic::DirList => "saq_dir_list",
+                    _ => unreachable!(),
+                };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @{symbol}(ptr {pp}, i64 {pl}, ptr {out_len})"));
+                let len = self.temp();
+                self.emit(&format!("{len} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1"));
+                self.drop_string_value(&path)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::DirCreate | Intrinsic::DirRemove | Intrinsic::FileRemove | Intrinsic::IsDir => {
+                let path = self.gen_expr(&args[0])?;
+                let (pp, pl) = self.string_parts(&path)?;
+                let symbol = match intrinsic {
+                    Intrinsic::DirCreate => "saq_dir_create",
+                    Intrinsic::DirRemove => "saq_dir_remove",
+                    Intrinsic::FileRemove => "saq_file_remove",
+                    Intrinsic::IsDir => "saq_is_dir",
+                    _ => unreachable!(),
+                };
+                let result = self.temp();
+                self.emit(&format!("{result} = call i32 @{symbol}(ptr {pp}, i64 {pl})"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&path)?;
+                Ok(Value { repr: extended, ty: Ty::Bool })
+            }
+            Intrinsic::FileRename => {
+                let old = self.gen_expr(&args[0])?;
+                let new = self.gen_expr(&args[1])?;
+                let (op, ol) = self.string_parts(&old)?;
+                let (np, nl) = self.string_parts(&new)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i32 @saq_file_rename(ptr {op}, i64 {ol}, ptr {np}, i64 {nl})"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&old)?;
+                self.drop_string_value(&new)?;
+                Ok(Value { repr: extended, ty: Ty::Bool })
+            }
+            Intrinsic::FileAppend => {
+                let path = self.gen_expr(&args[0])?;
+                let data = self.gen_expr(&args[1])?;
+                let (pp, pl) = self.string_parts(&path)?;
+                let (dp, dl) = self.string_parts(&data)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i32 @saq_file_append(ptr {pp}, i64 {pl}, ptr {dp}, i64 {dl})"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&path)?;
+                self.drop_string_value(&data)?;
+                Ok(Value { repr: extended, ty: Ty::Bool })
+            }
+            Intrinsic::ParseF64 => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call double @saq_parse_f64(ptr {ptr}, i64 {len})"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::F64 })
+            }
+            Intrinsic::F64ToString => {
+                let value = self.gen_expr(&args[0])?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_f64_to_string(double {}, ptr {out_len})", value.repr));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::Compress | Intrinsic::Decompress => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let symbol = if intrinsic == Intrinsic::Compress { "saq_compress" } else { "saq_decompress" };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @{symbol}(ptr {ptr}, i64 {len}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrFromBytes => {
+                let ptr = self.gen_expr(&args[0])?;
+                let len = self.gen_expr(&args[1])?;
+                let len = self.coerce_to_i64(&len)?;
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_str_clone(ptr {}, i64 {len})", ptr.repr));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {len}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::Sha256 | Intrinsic::Sha512 => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let symbol = if intrinsic == Intrinsic::Sha256 { "saq_sha256" } else { "saq_sha512" };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @{symbol}(ptr {ptr}, i64 {len}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::HmacSha256 => {
+                let key = self.gen_expr(&args[0])?;
+                let data = self.gen_expr(&args[1])?;
+                let (kptr, klen) = self.string_parts(&key)?;
+                let (dptr, dlen) = self.string_parts(&data)?;
+                let out_len = self.alloca("i64");
+                let result_data = self.temp();
+                self.emit(&format!("{result_data} = call ptr @saq_hmac_sha256(ptr {kptr}, i64 {klen}, ptr {dptr}, i64 {dlen}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {result_data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&key)?;
+                self.drop_string_value(&data)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrFindByte => {
+                let text = self.gen_expr(&args[0])?;
+                let byte = self.gen_expr(&args[1])?;
+                let byte = self.coerce_to_i64(&byte)?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_str_find_byte(ptr {ptr}, i64 {len}, i64 {byte})"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::StrLine => {
+                let text = self.gen_expr(&args[0])?;
+                let index = self.gen_expr(&args[1])?;
+                let index = self.coerce_to_i64(&index)?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_str_line(ptr {ptr}, i64 {len}, ptr {out_len}, i64 {index})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::BufferAppend => {
+                let buf = self.gen_expr(&args[0])?;
+                let text = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                self.emit(&format!("call void @saq_buffer_append(ptr {}, ptr {ptr}, i64 {len})", buf.repr));
+                self.drop_string_value(&text)?;
+                Ok(Value::void())
+            }
+            Intrinsic::StrHash => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_str_hash(ptr {ptr}, i64 {len})"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::U64 })
+            }
+            Intrinsic::HttpGet => {
+                let url = self.gen_expr(&args[0])?;
+                let (up, ul) = self.string_parts(&url)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_http_get(ptr {up}, i64 {ul}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&url)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::HttpPost => {
+                let url = self.gen_expr(&args[0])?;
+                let body = self.gen_expr(&args[1])?;
+                let (up, ul) = self.string_parts(&url)?;
+                let (bp, bl) = self.string_parts(&body)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_http_post(ptr {up}, i64 {ul}, ptr {bp}, i64 {bl}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&url)?;
+                self.drop_string_value(&body)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::HttpServe => {
+                let port = self.gen_expr(&args[0])?;
+                let port = self.coerce_to_i64(&port)?;
+                let handler = self.gen_expr(&args[1])?;
+                self.emit(&format!("call void @saq_http_serve(i64 {port}, ptr {})", handler.repr));
+                Ok(Value::void())
+            }
+            Intrinsic::HashBytes => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_hash_bytes(ptr {ptr}, i64 {len})"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::U64 })
+            }
+            Intrinsic::Dlopen => {
+                let path = self.gen_expr(&args[0])?;
+                let (pp, pl) = self.string_parts(&path)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call ptr @saq_dlopen(ptr {pp}, i64 {pl})"));
+                self.drop_string_value(&path)?;
+                Ok(Value { repr: result, ty: Ty::Ptr(Box::new(Ty::U8)) })
+            }
+            Intrinsic::Dlsym => {
+                let handle = self.gen_expr(&args[0])?;
+                let symbol = self.gen_expr(&args[1])?;
+                let (sp, sl) = self.string_parts(&symbol)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call ptr @saq_dlsym(ptr {}, ptr {sp}, i64 {sl})", handle.repr));
+                self.drop_string_value(&symbol)?;
+                Ok(Value { repr: result, ty: Ty::Ptr(Box::new(Ty::U8)) })
+            }
+            Intrinsic::Dlclose => {
+                let handle = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i64 @saq_dlclose(ptr {})", handle.repr));
+                Ok(Value { repr: result, ty: Ty::I64 })
+            }
+            Intrinsic::Dlerror => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_dlerror(ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::IpIsIpv4 | Intrinsic::IpIsIpv6 | Intrinsic::IpIsLoopback | Intrinsic::IpIsPrivate | Intrinsic::IpIsMulticast => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let symbol = match intrinsic {
+                    Intrinsic::IpIsIpv4 => "saq_ip_is_ipv4",
+                    Intrinsic::IpIsIpv6 => "saq_ip_is_ipv6",
+                    Intrinsic::IpIsLoopback => "saq_ip_is_loopback",
+                    Intrinsic::IpIsPrivate => "saq_ip_is_private",
+                    Intrinsic::IpIsMulticast => "saq_ip_is_multicast",
+                    _ => unreachable!(),
+                };
+                let result = self.temp();
+                self.emit(&format!("{result} = call i32 @{symbol}(ptr {ptr}, i64 {len})"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                Ok(Value { repr: extended, ty: Ty::Bool })
+            }
+            Intrinsic::DnsResolve => {
+                let host = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&host)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_dns_resolve(ptr {ptr}, i64 {len}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&host)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrToUpper | Intrinsic::StrToLower | Intrinsic::StrTrim => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let symbol = match intrinsic {
+                    Intrinsic::StrToUpper => "saq_str_to_upper",
+                    Intrinsic::StrToLower => "saq_str_to_lower",
+                    Intrinsic::StrTrim => "saq_str_trim",
+                    _ => unreachable!(),
+                };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @{symbol}(ptr {ptr}, i64 {len}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrSubstring => {
+                let text = self.gen_expr(&args[0])?;
+                let start = self.gen_expr(&args[1])?;
+                let start = self.coerce_to_i64(&start)?;
+                let length = self.gen_expr(&args[2])?;
+                let length = self.coerce_to_i64(&length)?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_str_substring(ptr {ptr}, i64 {len}, i64 {start}, i64 {length}, ptr {out_len})"));
+                let out_length = self.temp();
+                self.emit(&format!("{out_length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {out_length}, 1"));
+                self.drop_string_value(&text)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrReplace => {
+                let text = self.gen_expr(&args[0])?;
+                let from = self.gen_expr(&args[1])?;
+                let to = self.gen_expr(&args[2])?;
+                let (tp, tl) = self.string_parts(&text)?;
+                let (fp, fl) = self.string_parts(&from)?;
+                let (top, tol) = self.string_parts(&to)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_str_replace(ptr {tp}, i64 {tl}, ptr {fp}, i64 {fl}, ptr {top}, i64 {tol}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&text)?;
+                self.drop_string_value(&from)?;
+                self.drop_string_value(&to)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::StrCopyTo => {
+                let dst = self.gen_expr(&args[0])?;
+                let text = self.gen_expr(&args[1])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                self.emit(&format!("call void @saq_str_copy_to(ptr {}, ptr {ptr}, i64 {len})", dst.repr));
+                self.drop_string_value(&text)?;
+                Ok(Value::void())
+            }
+            Intrinsic::StrConcat => {
+                let a = self.gen_expr(&args[0])?;
+                let b = self.gen_expr(&args[1])?;
+                let (ap, al) = self.string_parts(&a)?;
+                let (bp, bl) = self.string_parts(&b)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_str_concat(ptr {ap}, i64 {al}, ptr {bp}, i64 {bl}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&a)?;
+                self.drop_string_value(&b)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::NetInterfaces => {
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @saq_net_interfaces(ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::NetInterfaceAddresses | Intrinsic::NetInterfaceMac => {
+                let name = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&name)?;
+                let symbol = if intrinsic == Intrinsic::NetInterfaceAddresses { "saq_net_interface_addresses" } else { "saq_net_interface_mac" };
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!("{data} = call ptr @{symbol}(ptr {ptr}, i64 {len}, ptr {out_len})"));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!("{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"));
+                let result = self.temp();
+                self.emit(&format!("{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"));
+                self.drop_string_value(&name)?;
+                Ok(Value { repr: result, ty: Ty::String })
+            }
+            Intrinsic::NetInterfaceIsUp => {
+                let name = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&name)?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call i32 @saq_net_interface_is_up(ptr {ptr}, i64 {len})"));
+                let byte = self.temp();
+                self.emit(&format!("{byte} = icmp ne i32 {result}, 0"));
+                let extended = self.temp();
+                self.emit(&format!("{extended} = zext i1 {byte} to i8"));
+                self.drop_string_value(&name)?;
+                Ok(Value { repr: extended, ty: Ty::Bool })
+            }
+            Intrinsic::ParseI64 => {
+                let text = self.gen_expr(&args[0])?;
+                let (ptr, len) = self.string_parts(&text)?;
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = call i64 @saq_parse_i64(ptr {ptr}, i64 {len})"
+                ));
+                self.drop_string_value(&text)?;
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::I64,
+                })
+            }
+            Intrinsic::I64ToString => {
+                let value = self.gen_expr(&args[0])?;
+                let value = self.coerce_to_i64(&value)?;
+                let out_len = self.alloca("i64");
+                let data = self.temp();
+                self.emit(&format!(
+                    "{data} = call ptr @saq_i64_to_string(i64 {value}, ptr {out_len})"
+                ));
+                let length = self.temp();
+                self.emit(&format!("{length} = load i64, ptr {out_len}"));
+                let pair = self.temp();
+                self.emit(&format!(
+                    "{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                ));
+                let result = self.temp();
+                self.emit(&format!(
+                    "{result} = insertvalue {{ ptr, i64 }} {pair}, i64 {length}, 1"
+                ));
+                Ok(Value {
+                    repr: result,
+                    ty: Ty::String,
+                })
+            }
+            Intrinsic::Sin | Intrinsic::Cos | Intrinsic::Tan | Intrinsic::Exp | Intrinsic::Log => {
+                let value = self.gen_expr(&args[0])?;
+                let result = self.temp();
+                let function = match intrinsic {
+                    Intrinsic::Sin => "sin",
+                    Intrinsic::Cos => "cos",
+                    Intrinsic::Tan => "tan",
+                    Intrinsic::Exp => "exp",
+                    Intrinsic::Log => "log",
+                    _ => unreachable!(),
+                };
+                self.emit(&format!("{result} = call double @{function}(double {})", value.repr));
+                Ok(Value { repr: result, ty: Ty::F64 })
+            }
+            Intrinsic::PowF64 => {
+                let base = self.gen_expr(&args[0])?;
+                let exp = self.gen_expr(&args[1])?;
+                let result = self.temp();
+                self.emit(&format!("{result} = call double @pow(double {}, double {})", base.repr, exp.repr));
+                Ok(Value { repr: result, ty: Ty::F64 })
             }
             Intrinsic::Sqrt | Intrinsic::Floor | Intrinsic::Ceil | Intrinsic::Abs => {
                 let value = self.gen_expr(&args[0])?;

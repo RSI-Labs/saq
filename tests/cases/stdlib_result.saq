@@ -1,0 +1,37 @@
+module test.stdlib_result;
+// expect: true
+// expect: 6
+// expect: 7
+// expect: 1
+// expect: 10
+// expect: 9
+// expect: 11
+// expect: 13
+import std.io;
+import std.result;
+import std.option;
+fn inc(x: i64) -> i64 effect pure { return x + 1; }
+fn to_int(s: string) -> i64 effect pure { return 1; }
+fn wrap2(x: i64) -> Result<i64, string> effect pure { return Result.Ok(x*2); }
+fn main() -> i64 {
+    let r: Result<i64, string> = Result.Ok(5i64);
+    print(std.result.is_ok<i64, string>(r)); print("\n");
+    let r2 = std.result.map<i64, i64, string>(Result.Ok(5i64), inc);
+    print(std.result.unwrap<i64, string>(r2)); print("\n");
+    let r3 = std.result.unwrap_or<i64, string>(Result.Err("e"), 7i64);
+    print(r3); print("\n");
+    let r4 = std.result.map_err<i64, string, i64>(Result.Err("e"), to_int);
+    print(std.result.unwrap_err<i64, i64>(r4)); print("\n");
+    let r5 = std.result.and_then<i64, i64, string>(Result.Ok(5i64), wrap2);
+    print(std.result.unwrap<i64, string>(r5)); print("\n");
+    let o = std.result.ok<i64, string>(Result.Ok(9i64));
+    print(std.option.unwrap<i64>(o)); print("\n");
+    let r6 = std.result.flatten<i64, string>(Result.Ok(Result.Ok(11i64)));
+    print(std.result.unwrap<i64, string>(r6)); print("\n");
+    let r7 = std.result.transpose<i64, string>(Result.Ok(Option.Some(13i64)));
+    match r7 {
+        Option.Some(rr) => { print(std.result.unwrap<i64,string>(rr)); print("\n"); },
+        Option.None => { print(0); print("\n"); },
+    }
+    return 0;
+}

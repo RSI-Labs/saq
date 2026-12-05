@@ -1,13 +1,105 @@
 module std.thread;
 
+import std.time;
+import std.collections;
+
 export struct Thread {
-    raw: *u8;
+    handle: *u8;
+    id: i64;
 }
 
 export fn spawn(worker: fn() -> i64) -> Thread effect [thread] {
-    return Thread { raw: __thread_spawn(worker) };
+    return Thread { handle: __thread_spawn(worker), id: 0 };
 }
 
-export fn join(handle: Thread) -> i64 effect [thread] {
-    return __thread_join(handle.raw);
+export fn current() -> Thread effect [thread, alloc] {
+    return Thread { handle: alloc<u8>(1), id: __thread_id() };
+}
+
+export fn id(thread: &Thread) -> i64 effect [thread] {
+    if thread.id != 0 {
+        return thread.id;
+    }
+    return __thread_handle_id(thread.handle);
+}
+
+export fn join(thread: Thread) -> i64 effect [thread] {
+    if __ptr_is_null(thread.handle) {
+        return 0;
+    }
+    return __thread_join(thread.handle);
+}
+
+export fn name() -> string effect [thread] {
+    return __thread_name();
+}
+
+export fn set_name(name: string) -> void effect [thread] {
+    __thread_set_name(name);
+}
+
+export fn yield_now() -> void effect [thread] {
+    __thread_yield();
+}
+
+export fn sleep_ms(ms: i64) -> void effect [time] {
+    std.time.sleep_ms(ms);
+}
+
+export struct ThreadPool {
+    workers: std.collections.Vector<Thread>;
+}
+
+export fn threadpool_new(worker_count: i64) -> ThreadPool effect [thread, alloc] {
+    let mut pool = ThreadPool { workers: std.collections.vector_new<Thread>() };
+    let _ = worker_count;
+    return pool;
+}
+
+export fn threadpool_execute(pool: &mut ThreadPool, worker: fn() -> i64) -> void effect [thread, alloc, unsafe] {
+    let thread_handle = spawn(worker);
+    std.collections.vector_push<Thread>(&mut pool.workers, thread_handle);
+}
+
+fn threadpool_join_all(pool: &mut ThreadPool, index: usize) -> void effect [thread, alloc, unsafe] {
+    if index >= pool.workers.len {
+        pool.workers.len = 0;
+        return;
+    }
+    let handle: Thread = std.collections.vector_get<Thread>(&pool.workers, index);
+    join(handle);
+    threadpool_join_all(pool, index + 1);
+}
+
+export fn threadpool_shutdown(pool: &mut ThreadPool) -> void effect [thread, alloc, unsafe] {
+    threadpool_join_all(pool, 0);
+}
+
+export fn threadpool_worker_count(pool: &ThreadPool) -> i64 effect pure {
+    return cast<i64>(pool.workers.len);
+}
+
+export struct Task {
+    thread: Thread;
+    cancelled: bool;
+}
+
+export fn task_spawn(worker: fn() -> i64) -> Task effect [thread] {
+    return Task { thread: spawn(worker), cancelled: false };
+}
+
+export fn task_join(task: Task) -> i64 effect [thread] {
+    return join(task.thread);
+}
+
+export fn task_cancel(task: &mut Task) -> void effect pure {
+    task.cancelled = true;
+}
+
+export fn task_is_finished(task: &Task) -> bool effect pure {
+    return false;
+}
+
+export fn task_result(task: Task) -> i64 effect [thread] {
+    return join(task.thread);
 }
