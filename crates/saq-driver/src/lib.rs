@@ -272,6 +272,27 @@ pub fn std_sources() -> Vec<(String, SourceUnit)> {
                 include_str!("../../../libs/std/src/random.saq"),
             ),
         ),
+        (
+            "std.test".into(),
+            SourceUnit::new(
+                "<std>/test.saq",
+                include_str!("../../../libs/std/src/test.saq"),
+            ),
+        ),
+        (
+            "std.log".into(),
+            SourceUnit::new(
+                "<std>/log.saq",
+                include_str!("../../../libs/std/src/log.saq"),
+            ),
+        ),
+        (
+            "std.debug".into(),
+            SourceUnit::new(
+                "<std>/debug.saq",
+                include_str!("../../../libs/std/src/debug.saq"),
+            ),
+        ),
     ]
 }
 

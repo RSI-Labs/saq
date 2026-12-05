@@ -44,5 +44,3 @@ export fn log(level: Level, message: string) -> void effect [io] {
         Level.Error => { error(message); },
     }
 }
-EOF
-echo done

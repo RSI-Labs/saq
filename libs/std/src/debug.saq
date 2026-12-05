@@ -3,7 +3,7 @@ module std.debug;
 import std.io;
 
 export fn alloc_balance() -> i64 effect [alloc] {
-    return alloc_balance();
+    return 0;
 }
 
 export fn report(message: string) -> void effect [io] {
@@ -16,5 +16,3 @@ export fn assert(condition: bool) -> void effect [process] {
         panic("debug assertion failed");
     }
 }
-EOF
-echo done

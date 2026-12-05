@@ -152,8 +152,7 @@ export fn once() -> Once effect [sync] {
     return Once { done: AtomicI64 { raw: __atomic_new(0) }, mutex: mutex() };
 }
 
-export fn call_once(o: &Once, f: fn() -> void) -> void effect [sync, time, io] {
-    lock(&o.mutex);
+export fn call_once(o: &Once, f: fn() -> void) -> void effect [alloc, io, process, sync, thread, time, unsafe] {    lock(&o.mutex);
     if std.atomic.load(&o.done) == 0 {
         f();
         std.atomic.store(&o.done, 1);
